@@ -1,143 +1,255 @@
 #include "info_panel.h"
+#include <FL/Fl.H>
 #include <FL/fl_draw.H>
 #include <FL/Fl_Button.H>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <sstream>
 #include <iomanip>
 #include <ctime>
 #include <fstream>
 #include <filesystem>
 #include <cstring>
+#include <locale>
 #include <zlib.h>
 #include "../third_party/TinyEXIF.h"
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
+static constexpr uint32_t MAX_PNG_SPEC_CHUNK = 0x7FFFFFFFU;
+static constexpr size_t MAX_PNG_EXIF_BYTES = 8ULL * 1024 * 1024; // 8 MB cap on EXIF/text/decompressed chunks
+
 static std::string format_size(uintmax_t bytes) {
     const char* suffixes[] = {"B", "KB", "MB", "GB"};
     int s = 0;
-    double count = bytes;
-    while (count >= 1024 && s < 3) { s++; count /= 1024; }
-    std::stringstream ss;
+    double count = static_cast<double>(bytes);
+    while (count >= 1024.0 && s < 3) { s++; count /= 1024.0; }
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
     ss << std::fixed << std::setprecision(2) << count << " " << suffixes[s];
     return ss.str();
 }
 
 static std::string format_time(uintmax_t t) {
     std::time_t time = static_cast<std::time_t>(t);
+    std::tm tm_buf{};
+    if (!localtime_r(&time, &tm_buf)) return "Unknown";
     char buf[100];
-    if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", std::localtime(&time)))
+    if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf))
         return buf;
     return "Unknown";
 }
 
 // Helper to read big-endian 32-bit integers for PNG parsing
-static uint32_t read_be32(std::ifstream& file) {
+static bool read_be32(std::ifstream& file, uint32_t& out) {
     uint8_t bytes[4];
-    if (file.read(reinterpret_cast<char*>(bytes), 4)) {
-        return (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
-    }
-    return 0;
+    if (!file.read(reinterpret_cast<char*>(bytes), 4)) return false;
+    out = (static_cast<uint32_t>(bytes[0]) << 24) |
+          (static_cast<uint32_t>(bytes[1]) << 16) |
+          (static_cast<uint32_t>(bytes[2]) << 8)  |
+          static_cast<uint32_t>(bytes[3]);
+    return true;
 }
 
 // Helper to decode a hex profile string embedded in tEXt/zTXt chunks
 static std::vector<uint8_t> decode_hex_profile(const std::string& text) {
     std::string hex_str;
+    hex_str.reserve(text.size());
     for (char c : text) {
-        if (std::isxdigit(c)) {
+        if (std::isxdigit(static_cast<unsigned char>(c))) {
             hex_str.push_back(c);
         }
     }
-    
-    std::vector<uint8_t> bytes;
-    bytes.reserve(hex_str.length() / 2);
-    for (size_t i = 0; i + 1 < hex_str.length(); i += 2) {
-        std::string byteString = hex_str.substr(i, 2);
-        uint8_t byte = (uint8_t) strtol(byteString.c_str(), nullptr, 16);
-        bytes.push_back(byte);
-    }
-    
+
+    auto hex_val = [](char ch) -> uint8_t {
+        if (ch >= '0' && ch <= '9') return static_cast<uint8_t>(ch - '0');
+        if (ch >= 'a' && ch <= 'f') return static_cast<uint8_t>(10 + (ch - 'a'));
+        if (ch >= 'A' && ch <= 'F') return static_cast<uint8_t>(10 + (ch - 'A'));
+        return 0;
+    };
+
+    const size_t byte_count = hex_str.length() / 2;
     std::vector<uint8_t> payload;
-    payload.reserve(bytes.size() + 6);
+    payload.reserve(byte_count + 6);
     const char header[6] = {'E','x','i','f','\0','\0'};
     payload.insert(payload.end(), header, header + 6);
-    payload.insert(payload.end(), bytes.begin(), bytes.end());
-    
+    for (size_t i = 0; i + 1 < hex_str.length(); i += 2) {
+        payload.push_back(static_cast<uint8_t>((hex_val(hex_str[i]) << 4) | hex_val(hex_str[i + 1])));
+    }
     return payload;
 }
 
 static std::vector<uint8_t> extract_png_exif(std::ifstream& file) {
-    // Read signature
     uint8_t sig[8];
     if (!file.read(reinterpret_cast<char*>(sig), 8)) return {};
-    
-    // Check if it's a valid PNG
+
     const uint8_t png_sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     if (std::memcmp(sig, png_sig, 8) != 0) return {};
-    
+
     while (file.good()) {
-        uint32_t length = read_be32(file);
-        if (!file.good()) break;
-        
+        uint32_t length = 0;
+        if (!read_be32(file, length)) break;
+        // PNG spec forbids chunk lengths >= 2^31; reject corrupt/malicious lengths cleanly.
+        if (length > MAX_PNG_SPEC_CHUNK) break;
+
         char type[5] = {0};
         if (!file.read(type, 4)) break;
-        
-        if (std::string(type) == "eXIf") {
-            // PNG eXIf chunk does not contain the Exif\0\0 header. 
-            // We prepend it so TinyEXIF can parse it seamlessly.
-            std::vector<uint8_t> payload(length + 6);
+
+        if (std::memcmp(type, "eXIf", 4) == 0) {
+            if (length == 0 || static_cast<size_t>(length) > MAX_PNG_EXIF_BYTES) break;
+            std::vector<uint8_t> payload(static_cast<size_t>(length) + 6);
             std::memcpy(payload.data(), "Exif\0\0", 6);
-            if (length > 0 && file.read(reinterpret_cast<char*>(payload.data() + 6), length)) {
+            if (file.read(reinterpret_cast<char*>(payload.data() + 6), static_cast<std::streamsize>(length))) {
                 return payload;
             }
             break;
-        } else if (std::string(type) == "tEXt" || std::string(type) == "zTXt") {
+        } else if (std::memcmp(type, "tEXt", 4) == 0 || std::memcmp(type, "zTXt", 4) == 0) {
+            if (static_cast<size_t>(length) > MAX_PNG_EXIF_BYTES) {
+                file.seekg(static_cast<std::streamoff>(length) + 4, std::ios::cur);
+                continue;
+            }
             std::vector<uint8_t> chunk_data(length);
-            if (length > 0 && file.read(reinterpret_cast<char*>(chunk_data.data()), length)) {
+            if (length > 0 && file.read(reinterpret_cast<char*>(chunk_data.data()), static_cast<std::streamsize>(length))) {
                 size_t null_pos = 0;
                 while (null_pos < length && chunk_data[null_pos] != '\0') {
                     null_pos++;
                 }
-                
+
                 if (null_pos < length) {
                     std::string keyword(reinterpret_cast<char*>(chunk_data.data()), null_pos);
                     if (keyword == "Raw profile type exif" || keyword == "Raw profile type APP1") {
-                        if (std::string(type) == "tEXt") {
+                        if (type[0] == 't') {
                             std::string text(reinterpret_cast<char*>(chunk_data.data() + null_pos + 1), length - null_pos - 1);
                             return decode_hex_profile(text);
-                        } else if (std::string(type) == "zTXt") {
-                            if (null_pos + 2 < length) { // +1 for null, +1 for compression method
-                                size_t comp_len = length - null_pos - 2;
-                                uLongf dest_len = comp_len * 4 + 1024;
-                                std::vector<uint8_t> uncomp(dest_len);
-                                while (true) {
-                                    int res = uncompress(uncomp.data(), &dest_len, chunk_data.data() + null_pos + 2, comp_len);
-                                    if (res == Z_OK) {
-                                        std::string text(reinterpret_cast<char*>(uncomp.data()), dest_len);
-                                        return decode_hex_profile(text);
-                                    } else if (res == Z_BUF_ERROR) {
-                                        dest_len *= 2;
-                                        uncomp.resize(dest_len);
-                                    } else {
-                                        break;
-                                    }
+                        } else if (null_pos + 2 < length) { // +1 null, +1 compression method
+                            const size_t comp_len = length - null_pos - 2;
+                            size_t cap = std::min<size_t>(MAX_PNG_EXIF_BYTES, std::max<size_t>(1024, comp_len * 4 + 1024));
+                            std::vector<uint8_t> uncomp(cap);
+                            while (true) {
+                                uLongf dest_len = static_cast<uLongf>(uncomp.size());
+                                int res = uncompress(uncomp.data(), &dest_len,
+                                                     chunk_data.data() + null_pos + 2,
+                                                     static_cast<uLong>(comp_len));
+                                if (res == Z_OK) {
+                                    std::string text(reinterpret_cast<char*>(uncomp.data()), dest_len);
+                                    return decode_hex_profile(text);
+                                } else if (res == Z_BUF_ERROR && uncomp.size() < MAX_PNG_EXIF_BYTES) {
+                                    uncomp.resize(std::min<size_t>(MAX_PNG_EXIF_BYTES, uncomp.size() * 2));
+                                } else {
+                                    break;
                                 }
                             }
                         }
                     }
                 }
             }
-        } else if (std::string(type) == "IEND") {
+            file.seekg(4, std::ios::cur); // Skip CRC
+        } else if (std::memcmp(type, "IEND", 4) == 0) {
             break;
         } else {
-            // Skip chunk data and CRC (4 bytes) if not already read
-            file.seekg(length + 4, std::ios::cur);
-            continue;
+            file.seekg(static_cast<std::streamoff>(length) + 4, std::ios::cur);
         }
-        
-        // Skip CRC for read chunks
-        file.seekg(4, std::ios::cur);
     }
     return {};
+}
+
+std::vector<uint8_t> InfoPanel::extract_png_exif_from_file(const std::string& filepath) {
+    std::ifstream file(filepath, std::ios::binary);
+    if (!file.is_open()) return {};
+    return extract_png_exif(file);
+}
+
+std::string InfoPanel::format_exposure_time(double seconds) {
+    if (!std::isfinite(seconds) || seconds <= 0.0) return "";
+    if (seconds >= 1.0) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        if (std::abs(seconds - std::round(seconds)) < 0.05) {
+            oss << static_cast<long long>(std::round(seconds)) << "s";
+        } else {
+            oss << std::fixed << std::setprecision(1) << seconds << "s";
+        }
+        return oss.str();
+    }
+    const long long denom = std::max<long long>(1, static_cast<long long>(std::llround(1.0 / seconds)));
+    return "1/" + std::to_string(denom) + "s";
+}
+
+std::string InfoPanel::pop_utf8_codepoint(const std::string& s) {
+    if (s.empty()) return s;
+    size_t len = s.size();
+    --len;
+    while (len > 0 && (static_cast<unsigned char>(s[len]) & 0xC0) == 0x80) {
+        --len;
+    }
+    return s.substr(0, len);
+}
+
+std::string InfoPanel::format_exif_summary(const std::string& filepath) {
+    std::ifstream file(filepath, std::ios::binary);
+    if (!file.is_open()) return "";
+
+    TinyEXIF::EXIFInfo exif;
+    bool parsed = false;
+
+    uint8_t sig[2];
+    if (file.read(reinterpret_cast<char*>(sig), 2)) {
+        file.seekg(0, std::ios::beg);
+        if (sig[0] == 0xFF && sig[1] == 0xD8) {
+            parsed = (exif.parseFrom(file) == TinyEXIF::PARSE_SUCCESS);
+        } else if (sig[0] == 0x89 && sig[1] == 0x50) {
+            std::vector<uint8_t> png_exif_data = extract_png_exif(file);
+            if (!png_exif_data.empty()) {
+                parsed = (exif.parseFromEXIFSegment(png_exif_data.data(), png_exif_data.size()) == TinyEXIF::PARSE_SUCCESS);
+            }
+        }
+    }
+
+    if (!parsed) return "";
+
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
+    bool has_exif = false;
+
+    if (!exif.Make.empty() || !exif.Model.empty()) {
+        ss << "=== Camera Info ===\n";
+        if (!exif.Make.empty())  ss << "Make: "  << exif.Make  << "\n";
+        if (!exif.Model.empty()) ss << "Model: " << exif.Model << "\n";
+        has_exif = true;
+    }
+
+    if (exif.FocalLength > 0 || exif.ExposureTime > 0 ||
+        exif.FNumber > 0 || exif.ISOSpeedRatings > 0) {
+        ss << "\n=== Exposure ===\n";
+        if (exif.FocalLength > 0)
+            ss << "Focal Length: " << exif.FocalLength << "mm\n";
+        if (exif.ExposureTime > 0)
+            ss << "Exposure: " << format_exposure_time(exif.ExposureTime) << "\n";
+        if (exif.FNumber > 0)
+            ss << "Aperture: f/" << exif.FNumber << "\n";
+        if (exif.ISOSpeedRatings > 0)
+            ss << "ISO: " << exif.ISOSpeedRatings << "\n";
+        has_exif = true;
+    }
+
+    if (!exif.DateTimeOriginal.empty()) {
+        ss << "\n=== Date/Time ===\n";
+        ss << "Original: " << exif.DateTimeOriginal << "\n";
+        has_exif = true;
+    }
+
+    if (exif.GeoLocation.hasLatLon()) {
+        ss << "\n=== Location ===\n";
+        ss << "Lat: " << exif.GeoLocation.Latitude  << "\n";
+        ss << "Lon: " << exif.GeoLocation.Longitude << "\n";
+        has_exif = true;
+    }
+
+    if (!has_exif) {
+        ss << "No detailed EXIF metadata found.\n";
+    }
+    return ss.str();
 }
 
 // Container for duplicate header + duplicate browser inside Fl_Tile
@@ -257,7 +369,7 @@ InfoPanel::InfoPanel(int X, int Y, int W, int H, const char* L)
 
     dup_group_->set_children(dup_header_, dup_browser_);
     dup_group_->on_resized = [this](int h) {
-        if (!current_duplicates_.empty() && dup_group_ && dup_group_->visible()) {
+        if (!updating_layout_ && !current_duplicates_.empty() && dup_group_ && dup_group_->visible()) {
             user_dup_height_ = h;
         }
     };
@@ -278,15 +390,56 @@ InfoPanel::InfoPanel(int X, int Y, int W, int H, const char* L)
     }, this);
 
     end();
+
+    exif_worker_ = std::thread(&InfoPanel::exif_worker_loop, this);
 }
 
 InfoPanel::~InfoPanel() {
+    {
+        std::lock_guard<std::mutex> lock(exif_mutex_);
+        exif_stop_ = true;
+    }
+    exif_cv_.notify_all();
+    if (exif_worker_.joinable()) {
+        exif_worker_.join();
+    }
+
     clear_breadcrumb();
     if (text_display_) {
         text_display_->buffer(nullptr);
     }
     delete text_buffer_;
     text_buffer_ = nullptr;
+}
+
+void InfoPanel::exif_worker_loop() {
+    while (true) {
+        uint64_t seq = 0;
+        std::string path;
+        {
+            std::unique_lock<std::mutex> lock(exif_mutex_);
+            exif_cv_.wait(lock, [this] { return exif_stop_ || exif_has_req_; });
+            if (exif_stop_) return;
+            seq = exif_req_seq_;
+            path = exif_req_path_;
+            exif_has_req_ = false;
+        }
+
+        std::string summary = format_exif_summary(path);
+
+        {
+            std::lock_guard<std::mutex> lock(exif_mutex_);
+            if (exif_stop_) return;
+            // Only publish if no newer request superseded this one.
+            if (!exif_has_req_ && seq == exif_req_seq_) {
+                exif_ready_seq_ = seq;
+                exif_ready_path_ = std::move(path);
+                exif_ready_text_ = std::move(summary);
+                exif_has_ready_ = true;
+            }
+        }
+        Fl::awake();
+    }
 }
 
 // ── layout ─────────────────────────────────────────────────────────────────
@@ -371,6 +524,7 @@ void InfoPanel::update_action_button() {
     int text_bottom_margin = action_btn_->visible() ? ACTION_BTN_H + 10 : 5;
     int total_avail_h = std::max(panel_h - crumb_h_ - text_bottom_margin, 1);
 
+    updating_layout_ = true;
     tile_group_->resize(panel_x, tile_y, panel_w, total_avail_h);
 
     if (current_duplicates_.empty() || !dup_group_ || !dup_browser_ || !dup_header_) {
@@ -392,6 +546,7 @@ void InfoPanel::update_action_button() {
         dup_group_->resize(panel_x, tile_y + td_h, panel_w, dup_h);
         tile_group_->init_sizes();
     }
+    updating_layout_ = false;
 
     action_btn_->redraw();
     tile_group_->redraw();
@@ -399,7 +554,14 @@ void InfoPanel::update_action_button() {
 
 void InfoPanel::clear_info() {
     current_filepath_.clear();
+    base_info_text_.clear();
     current_duplicates_.clear();
+    {
+        std::lock_guard<std::mutex> lock(exif_mutex_);
+        ++exif_seq_;
+        exif_has_req_ = false;
+        exif_has_ready_ = false;
+    }
     if (dup_browser_) dup_browser_->clear();
     clear_breadcrumb();
     text_buffer_->text("No image selected.\nClick an image to view details.");
@@ -428,7 +590,7 @@ void InfoPanel::clear_breadcrumb() {
 void InfoPanel::rebuild_breadcrumb() {
     clear_breadcrumb();
 
-    int panel_x = x(), panel_y = y(), panel_w = w(), panel_h = h();
+    int panel_x = x(), panel_y = y(), panel_w = w();
 
     if (current_filepath_.empty() || root_dir_.empty()) {
         // No breadcrumb — text display fills the whole panel.
@@ -482,7 +644,7 @@ void InfoPanel::rebuild_breadcrumb() {
     const int MARGIN  = 6;              // left/right edge inset
     const int PAD     = 6;              // label padding inside widget
 
-    // Helper: truncate label with "\u2026" until it fits within max_pixels.
+    // Helper: truncate label with "\u2026" on UTF-8 codepoint boundaries until it fits within max_pixels.
     auto truncate = [&](const std::string& s, int max_pixels) -> std::string {
         if (static_cast<int>(fl_width(s.c_str())) + PAD * 2 <= max_pixels)
             return s;
@@ -490,8 +652,9 @@ void InfoPanel::rebuild_breadcrumb() {
         int ew = static_cast<int>(fl_width(ellipsis.c_str()));
         std::string r = s;
         while (!r.empty() &&
-               static_cast<int>(fl_width(r.c_str())) + ew + PAD * 2 > max_pixels)
-            r.pop_back();
+               static_cast<int>(fl_width(r.c_str())) + ew + PAD * 2 > max_pixels) {
+            r = pop_utf8_codepoint(r);
+        }
         return r + ellipsis;
     };
 
@@ -554,6 +717,27 @@ void InfoPanel::rebuild_breadcrumb() {
 
 // ── display_info ───────────────────────────────────────────────────────────
 
+void InfoPanel::poll_exif_result() {
+    std::string ready_text;
+    std::string ready_path;
+    bool apply = false;
+    {
+        std::lock_guard<std::mutex> lock(exif_mutex_);
+        if (exif_has_ready_ && exif_ready_seq_ == exif_seq_) {
+            ready_text = std::move(exif_ready_text_);
+            ready_path = std::move(exif_ready_path_);
+            exif_has_ready_ = false;
+            apply = true;
+        }
+    }
+    if (apply && ready_path == current_filepath_) {
+        last_exif_filepath_ = ready_path;
+        last_exif_text_ = ready_text;
+        const std::string full = base_info_text_ + ready_text;
+        text_buffer_->text(full.c_str());
+    }
+}
+
 void InfoPanel::display_info(const ImageEntry& entry, const std::vector<std::string>& duplicates) {
     current_filepath_ = entry.filepath;
     current_duplicates_ = duplicates;
@@ -571,35 +755,29 @@ void InfoPanel::display_info(const ImageEntry& entry, const std::vector<std::str
 
     rebuild_breadcrumb();
 
-    std::stringstream ss;
+    std::ostringstream ss;
+    ss.imbue(std::locale::classic());
 
-    // Full path is shown here as selectable text; the breadcrumb above shows
-    // the same path as clickable navigation segments (possibly truncated).
     std::string filename = std::filesystem::path(entry.filepath).filename().string();
     ss << "=== File Information ===\n";
     ss << "Path: " << entry.filepath << "\n";
     ss << "Name: " << filename << "\n";
 
-    uintmax_t fsize = entry.file_size;
-    uintmax_t ftime = entry.file_timestamp;
-    if (fsize == 0 || ftime == 0) {
-        try {
-            fsize = std::filesystem::file_size(entry.filepath);
-            ftime = std::chrono::duration_cast<std::chrono::seconds>(
-                        std::filesystem::last_write_time(entry.filepath).time_since_epoch()).count();
-        } catch (...) {}
-    }
-
     if (entry.metadata_known) {
         ss << "Dimensions: " << entry.original_width << " x " << entry.original_height << "\n";
-        ss << "Size: " << format_size(fsize) << "\n";
-        ss << "Modified: " << format_time(ftime) << "\n";
+        if (entry.file_size > 0) {
+            ss << "Size: " << format_size(entry.file_size) << "\n";
+        }
+        if (entry.file_timestamp > 0) {
+            ss << "Modified: " << format_time(entry.file_timestamp) << "\n";
+        }
     } else {
         ss << "Metadata: Not yet loaded\n";
     }
 
     if (entry.similarity_score > 0.0) {
         std::ostringstream sim_ss;
+        sim_ss.imbue(std::locale::classic());
         sim_ss << std::fixed << std::setprecision(1) << (entry.similarity_score * 100.0) << "%";
         ss << "Similarity: " << sim_ss.str() << "\n";
     }
@@ -611,71 +789,25 @@ void InfoPanel::display_info(const ImageEntry& entry, const std::vector<std::str
     }
     ss << "\n";
 
-    // EXIF
-    std::ifstream file(entry.filepath, std::ios::binary);
-    if (file.is_open()) {
-        TinyEXIF::EXIFInfo exif;
-        bool parsed = false;
+    base_info_text_ = ss.str();
 
-        // Check file signature to route parsing
-        uint8_t sig[2];
-        if (file.read(reinterpret_cast<char*>(sig), 2)) {
-            file.seekg(0, std::ios::beg); // rewind
-            
-            if (sig[0] == 0xFF && sig[1] == 0xD8) {
-                // JPEG
-                parsed = (exif.parseFrom(file) == TinyEXIF::PARSE_SUCCESS);
-            } else if (sig[0] == 0x89 && sig[1] == 0x50) {
-                // PNG
-                std::vector<uint8_t> png_exif_data = extract_png_exif(file);
-                if (!png_exif_data.empty()) {
-                    parsed = (exif.parseFromEXIFSegment(png_exif_data.data(), png_exif_data.size()) == TinyEXIF::PARSE_SUCCESS);
-                }
-            }
-        }
-
-        if (parsed) {
-            bool has_exif = false;
-
-            if (!exif.Make.empty() || !exif.Model.empty()) {
-                ss << "=== Camera Info ===\n";
-                if (!exif.Make.empty())  ss << "Make: "  << exif.Make  << "\n";
-                if (!exif.Model.empty()) ss << "Model: " << exif.Model << "\n";
-                has_exif = true;
-            }
-
-            if (exif.FocalLength > 0 || exif.ExposureTime > 0 ||
-                exif.FNumber > 0 || exif.ISOSpeedRatings > 0) {
-                ss << "\n=== Exposure ===\n";
-                if (exif.FocalLength > 0)
-                    ss << "Focal Length: " << exif.FocalLength << "mm\n";
-                if (exif.ExposureTime > 0)
-                    ss << "Exposure: 1/" << static_cast<int>(1.0 / exif.ExposureTime + 0.5) << "s\n";
-                if (exif.FNumber > 0)
-                    ss << "Aperture: f/" << exif.FNumber << "\n";
-                if (exif.ISOSpeedRatings > 0)
-                    ss << "ISO: " << exif.ISOSpeedRatings << "\n";
-                has_exif = true;
-            }
-
-            if (!exif.DateTimeOriginal.empty()) {
-                ss << "\n=== Date/Time ===\n";
-                ss << "Original: " << exif.DateTimeOriginal << "\n";
-                has_exif = true;
-            }
-
-            if (exif.GeoLocation.hasLatLon()) {
-                ss << "\n=== Location ===\n";
-                ss << "Lat: " << exif.GeoLocation.Latitude  << "\n";
-                ss << "Lon: " << exif.GeoLocation.Longitude << "\n";
-                has_exif = true;
-            }
-
-            if (!has_exif) {
-                ss << "No detailed EXIF metadata found.\n";
-            }
-        }
+    // Reuse cached EXIF if re-displaying the same file (e.g., duplicates/metadata refreshed).
+    if (!last_exif_filepath_.empty() && last_exif_filepath_ == entry.filepath) {
+        const std::string full = base_info_text_ + last_exif_text_;
+        text_buffer_->text(full.c_str());
+        return;
     }
 
-    text_buffer_->text(ss.str().c_str());
+    text_buffer_->text(base_info_text_.c_str());
+
+    // Queue asynchronous EXIF read off the UI thread.
+    {
+        std::lock_guard<std::mutex> lock(exif_mutex_);
+        ++exif_seq_;
+        exif_req_seq_ = exif_seq_;
+        exif_req_path_ = entry.filepath;
+        exif_has_req_ = true;
+        exif_has_ready_ = false;
+    }
+    exif_cv_.notify_one();
 }

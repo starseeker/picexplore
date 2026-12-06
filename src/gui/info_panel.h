@@ -10,6 +10,10 @@
 #include <string>
 #include <functional>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
 #include "image_store.h"
 
 class InfoPanel : public Fl_Group {
@@ -18,9 +22,16 @@ public:
     virtual ~InfoPanel();
 
     void display_info(const ImageEntry& entry, const std::vector<std::string>& duplicates = {});
+    void poll_exif_result();
     void clear_info();
     void set_font_size(int size);
     int  get_font_size() const { return font_size_; }
+
+    // Safe, testable EXIF/PNG/formatting helpers (no UI dependency).
+    static std::vector<uint8_t> extract_png_exif_from_file(const std::string& filepath);
+    static std::string format_exif_summary(const std::string& filepath);
+    static std::string format_exposure_time(double seconds);
+    static std::string pop_utf8_codepoint(const std::string& s);
 
     // Set the root directory (launch-time path). Segments above this are never shown.
     void set_root_dir(const std::string& root);
@@ -65,11 +76,30 @@ private:
     Fl_Hold_Browser* dup_browser_ = nullptr;
     std::vector<std::string> current_duplicates_;
     int              user_dup_height_ = 0;
+    bool             updating_layout_ = false;
 
     int              font_size_ = 12;
     std::string      root_dir_;
     std::string      current_filepath_; // path of last selected image
+    std::string      base_info_text_;
+    std::string      last_exif_filepath_;
+    std::string      last_exif_text_;
     bool             is_single_image_mode_ = false;
+
+    // Background EXIF reader (keeps disk I/O off the FLTK UI thread)
+    std::thread             exif_worker_;
+    std::mutex              exif_mutex_;
+    std::condition_variable exif_cv_;
+    bool                    exif_stop_ = false;
+    uint64_t                exif_seq_ = 0;
+    uint64_t                exif_req_seq_ = 0;
+    std::string             exif_req_path_;
+    bool                    exif_has_req_ = false;
+    uint64_t                exif_ready_seq_ = 0;
+    std::string             exif_ready_path_;
+    std::string             exif_ready_text_;
+    bool                    exif_has_ready_ = false;
+    void                    exif_worker_loop();
 
     Fl_Button*       action_btn_;
     static const int ACTION_BTN_H = 30;

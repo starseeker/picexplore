@@ -81,40 +81,32 @@ add_library(lmdb STATIC ${LMDB_DIR}/mdb.c ${LMDB_DIR}/midl.c)
 target_include_directories(lmdb PUBLIC ${LMDB_DIR})
 target_compile_definitions(lmdb PRIVATE MDB_MAXKEYSIZE=511)
 
-# Test programs
-enable_testing()
-add_subdirectory(tests)
-
-# Single unified picexplore executable
-add_executable(picexplore
-    src/main.cpp
-    src/cli/cli_scan.cpp
-    src/cli/pdf.cpp
-    src/gui/main_window.cpp
-    src/gui/virtual_viewport.cpp
-    src/gui/scan_coordinator.cpp
-    src/gui/thumbnail_pipeline.cpp
-    src/gui/image_store.cpp
-    src/gui/layout_engine.cpp
-    src/gui/info_panel.cpp
-    src/gui/full_res_loader.cpp
-    src/gui/tile_manager.cpp
-    src/gui/inotify_watcher.cpp
-    src/gui/file_type_colors.cpp
-    src/gui/app_settings.cpp
-    src/gui/pdf_export_dialog.cpp
-    src/database.cpp
-    src/sift_feature.cpp
-    src/utils.cpp
+# Third-party compiled libraries (built without strict project warnings)
+add_library(picexplore_third_party STATIC
     third_party/TinyEXIF.cpp
     third_party/vlsift/vl_sift.cpp
 )
+target_include_directories(picexplore_third_party PUBLIC
+    ${CMAKE_SOURCE_DIR}/third_party
+    ${VLSIFT_DIR}
+)
+target_compile_definitions(picexplore_third_party PUBLIC TINYEXIF_NO_XMP_SUPPORT)
+target_compile_options(picexplore_third_party PRIVATE -g -O2)
 
-target_include_directories(picexplore PRIVATE
+# Core non-GUI library (shared by CLI, GUI, and unit tests)
+add_library(picexplore_core STATIC
+    src/database.cpp
+    src/sift_feature.cpp
+    src/utils.cpp
+    src/gui/app_settings.cpp
+)
+target_include_directories(picexplore_core PUBLIC
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/src/cli
     ${CMAKE_SOURCE_DIR}/src/gui
     ${CMAKE_SOURCE_DIR}
+)
+target_include_directories(picexplore_core SYSTEM PUBLIC
     ${XXHASH_DIR}
     ${STB_DIR}
     ${LMDB_DIR}
@@ -128,9 +120,8 @@ target_include_directories(picexplore PRIVATE
     ${WEBP_INCLUDE_DIRS}
     ${TIFF_INCLUDE_DIRS}
 )
-
-target_link_libraries(picexplore
-    picexplore_fltk
+target_link_libraries(picexplore_core PUBLIC
+    picexplore_third_party
     xxhash
     lmdb
     ${JPEG_LIBRARIES}
@@ -139,11 +130,55 @@ target_link_libraries(picexplore
     ${WEBP_LIBRARIES}
     ${TIFF_LIBRARIES}
 )
-
-target_compile_definitions(picexplore PRIVATE
+target_compile_definitions(picexplore_core PUBLIC
     _LARGEFILE64_SOURCE
     _FILE_OFFSET_BITS=64
     TINYEXIF_NO_XMP_SUPPORT
 )
+target_compile_options(picexplore_core PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)
 
-target_compile_options(picexplore PRIVATE -g -O2)
+# Shared application services (catalog, layout, pipelines, PDF, watcher)
+add_library(picexplore_services STATIC
+    src/cli/cli_scan.cpp
+    src/cli/pdf.cpp
+    src/gui/image_store.cpp
+    src/gui/layout_engine.cpp
+    src/gui/file_type_colors.cpp
+    src/gui/scan_coordinator.cpp
+    src/gui/thumbnail_pipeline.cpp
+    src/gui/full_res_loader.cpp
+    src/gui/tile_manager.cpp
+    src/gui/inotify_watcher.cpp
+)
+target_link_libraries(picexplore_services PUBLIC
+    picexplore_core
+    picexplore_fltk
+)
+target_compile_options(picexplore_services PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)
+
+# GUI presentation components (shared by main executable and GUI tests)
+add_library(picexplore_ui STATIC
+    src/gui/main_window.cpp
+    src/gui/thumbnail_scheduler.cpp
+    src/gui/virtual_viewport.cpp
+    src/gui/info_panel.cpp
+    src/gui/pdf_export_dialog.cpp
+)
+target_link_libraries(picexplore_ui PUBLIC
+    picexplore_services
+    picexplore_fltk
+)
+target_compile_options(picexplore_ui PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)
+
+# Test programs
+enable_testing()
+add_subdirectory(tests)
+
+# Single unified picexplore executable
+add_executable(picexplore
+    src/main.cpp
+)
+target_link_libraries(picexplore PRIVATE
+    picexplore_ui
+)
+target_compile_options(picexplore PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)

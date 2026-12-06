@@ -2,6 +2,7 @@
 #include "inotify_watcher.h"
 #include "pdf_export_dialog.h"
 #include "../database.h"
+#include "../view_config.h"
 #include <FL/Fl.H>
 #include <FL/Fl_Output.H>
 #include <FL/Fl_Menu_Bar.H>
@@ -31,7 +32,70 @@ static constexpr int MENU_H = 25;
 static constexpr int TOP_H = 61;
 static constexpr int STATUS_H = 20;
 static constexpr int SCROLL_W = 20;
-static constexpr int INFO_W   = 250;
+
+namespace {
+
+enum class MenuAction : uintptr_t {
+    NONE = 0,
+    SORT_ALPHA_ASC,
+    SORT_ALPHA_DESC,
+    SORT_SIZE_ASC,
+    SORT_SIZE_DESC,
+    SORT_DATE_ASC,
+    SORT_DATE_DESC,
+    SORT_AREA_ASC,
+    SORT_AREA_DESC,
+    SORT_DUP_DESC,
+    SORT_DUP_ASC,
+    SORT_SIFT_FAST,
+    SORT_SIFT_ACCURATE,
+    SIFT_RES_256,
+    SIFT_RES_512,
+    ZOOM_IN,
+    ZOOM_OUT,
+    ZOOM_RESET,
+    TOGGLE_MINIMAP,
+    TOGGLE_INFO_PANEL,
+    INFO_FONT_11,
+    INFO_FONT_14,
+    INFO_FONT_18,
+    INFO_FONT_24,
+    INFO_FONT_CUSTOM,
+    RESET_DIR_FILTER,
+    LAYOUT_JUSTIFIED,
+    LAYOUT_TREEMAP,
+    LAYOUT_HIER_TREEMAP,
+    METRIC_FILE_SIZE,
+    METRIC_PIXEL_AREA,
+    METRIC_DUP_COUNT,
+    METRIC_EQUAL_SIZE,
+    STYLE_FILE_COLORS,
+    STYLE_ALL_THUMBS,
+    STYLE_CUSHION,
+    EXIT_VIEWER,
+    TOGGLE_DEDUP_FLAT,
+    THRESH_1,
+    THRESH_6,
+    THRESH_8,
+    THRESH_12,
+    THRESH_16,
+    THRESH_24,
+    THRESH_32,
+    THRESH_CUSTOM,
+    FILE_OPEN_DIR,
+    FILE_SAVE_WIN_SIZE,
+    FILE_EXIT,
+    FILE_GC_DB,
+    FILE_RESCAN,
+    FILE_EXPORT_PDF,
+    VIEW_SAVE_CONFIG,
+};
+
+inline void* menu_action_data(MenuAction action) {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(action));
+}
+
+} // namespace
 
 void FileTypeLegendWidget::draw() {
     if (!visible()) return;
@@ -96,30 +160,18 @@ MainWindow::MainWindow(int w, int h, const char* title, const std::string& direc
         info_panel_width_ = settings_.info_panel_width;
     }
 
-    std::string l_lower = settings_.default_layout;
-    for (char& c : l_lower) c = std::tolower(c);
-    if (l_lower == "justified" || l_lower == "grid") {
-        active_layout_ = LayoutEngine::LayoutType::JUSTIFIED;
-    } else if (l_lower == "treemap" || l_lower == "flat-treemap" || l_lower == "flat_treemap" || l_lower == "flat") {
-        active_layout_ = LayoutEngine::LayoutType::TREEMAP;
-    } else {
-        active_layout_ = LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP;
+    if (!view_config::parse_layout_type(settings_.default_layout, active_layout_)) {
+        const std::string l_lower = view_config::to_lower_ascii(settings_.default_layout);
+        active_layout_ = (l_lower == "flat")
+            ? LayoutEngine::LayoutType::TREEMAP
+            : LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP;
     }
 
-    std::string m_lower = settings_.default_treemap_metric;
-    for (char& c : m_lower) c = std::tolower(c);
-    if (m_lower == "pixel-area" || m_lower == "pixel_area" || m_lower == "area" || m_lower == "pixels") {
-        treemap_metric_ = LayoutEngine::TreemapMetric::PIXEL_AREA;
-    } else if (m_lower == "duplicate-count" || m_lower == "duplicate_count" || m_lower == "duplicates") {
-        treemap_metric_ = LayoutEngine::TreemapMetric::DUPLICATE_COUNT;
-    } else if (m_lower == "equal-size" || m_lower == "equal_size" || m_lower == "equal") {
-        treemap_metric_ = LayoutEngine::TreemapMetric::EQUAL_SIZE;
-    } else {
+    if (!view_config::parse_treemap_metric(settings_.default_treemap_metric, treemap_metric_)) {
         treemap_metric_ = LayoutEngine::TreemapMetric::FILE_SIZE;
     }
 
-    std::string s_lower = settings_.default_treemap_style;
-    for (char& c : s_lower) c = std::tolower(c);
+    const std::string s_lower = view_config::to_lower_ascii(settings_.default_treemap_style);
     if (s_lower == "cushion" || s_lower == "cushion-treemap" || s_lower == "cushion_treemap") {
         treemap_style_ = VirtualViewport::TreemapRenderStyle::CUSHION_TREEMAP;
     } else if (s_lower == "file-type-colors" || s_lower == "file_type_colors" || s_lower == "colors") {
@@ -454,8 +506,8 @@ void MainWindow::start() {
             img_w > 0 && img_h > 0) {
             open_single_image_on_start_ = false;
             std::string hash;
-            if (!db_ || !db_->is_open() || !db_->get_valid_hash_for_path(single_path, hash)) {
-                compute_file_hash(single_path, hash);
+            if (db_ && db_->is_open()) {
+                db_->get_valid_hash_for_path(single_path, hash);
             }
             double ar = static_cast<double>(img_w) / img_h;
             size_t idx = store_.add_image(single_path, ar, img_w, img_h, stamp.size,
@@ -480,36 +532,42 @@ void MainWindow::enter_single_image_mode(size_t raw_idx, const std::string& file
     if (full_res_loader_) full_res_loader_->cancel();
     pre_viewer_filter_ = directory_filter_;
     viewport_->enter_single_image(raw_idx);
-    
+
     auto& entry = store_.get(raw_idx);
-    long long pixels = (long long)entry.original_width * entry.original_height;
-    
-    int screen_dim = std::max(w(), h());
-    int max_overview_size = entry.original_width > 0 ? std::min((int)entry.original_width, 2048) : 2048;
+    const int64_t pixels = static_cast<int64_t>(entry.original_width) * entry.original_height;
+
+    const int screen_dim = std::max(w(), h());
+    const int orig_max = std::max(entry.original_width, entry.original_height);
+    const int desired_overview = (orig_max > 0)
+        ? std::min(orig_max, std::max(screen_dim, 1024))
+        : std::max(screen_dim, 1024);
+    const ThumbQuality target_quality = canonical_thumb_quality(std::min(2048, desired_overview));
 
     current_selected_filepath_ = filepath;
-    auto dups = reconcile_and_get_duplicates(entry.content_hash, filepath);
-    info_panel_->display_info(entry, dups);
-
-    ThumbQuality target_quality = static_cast<ThumbQuality>(std::max(max_overview_size, screen_dim));
-    if (static_cast<int>(entry.scaled.quality) < static_cast<int>(target_quality) || entry.scaled.rgb_data.empty()) {
-        entry.last_requested_generation = current_generation_;
-        queue_thumbnail(raw_idx, filepath, entry.content_hash, target_quality, true, current_generation_, 0, 0, store_.get(raw_idx).revision);
+    if (info_panel_visible_) {
+        auto dups = reconcile_and_get_duplicates(entry.content_hash, filepath);
+        info_panel_->display_info(entry, dups);
     }
 
-    if (pixels > 64000000 || entry.original_width > 8192 || entry.original_height > 8192) {
-        // For very large images, use tile manager
-        if (entry.content_hash.empty()) {
-            if (!db_ || !db_->is_open() || !db_->get_valid_hash_for_path(filepath, entry.content_hash)) {
-                compute_file_hash(filepath, entry.content_hash);
-            }
+    if (static_cast<int>(entry.scaled.quality) < static_cast<int>(target_quality) || entry.scaled.rgb_data.empty()) {
+        entry.last_requested_generation = scheduler_.generation();
+        queue_thumbnail(raw_idx, filepath, entry.content_hash, target_quality, true,
+                        scheduler_.generation(), 0, 0, entry.revision);
+    }
+
+    const bool wants_tiles = (pixels > 64000000LL || entry.original_width > 8192 || entry.original_height > 8192);
+    const bool use_tiles = wants_tiles && probe_image(filepath).supports_tiles;
+
+    if (use_tiles && tile_manager_) {
+        // Look up cached hash from LMDB only; if absent, TileManager hashes off the UI thread.
+        if (entry.content_hash.empty() && db_ && db_->is_open()) {
+            db_->get_valid_hash_for_path(filepath, entry.content_hash);
         }
         std::string label = "  Viewing: " + std::filesystem::path(filepath).filename().string() + "  [Generating Map...]";
         statusbar_->copy_label(label.c_str());
         viewport_->set_tile_manager(tile_manager_, entry.content_hash, entry.original_width, entry.original_height);
         tile_manager_->request_tiles(raw_idx, filepath, entry.content_hash, entry.revision, viewer_request_);
-    } else {
-        // Normal image
+    } else if (full_res_loader_) {
         viewport_->set_tile_manager(nullptr, "", entry.original_width, entry.original_height);
         full_res_loader_->request(raw_idx, filepath, entry.revision, viewer_request_);
         std::string filename = std::filesystem::path(filepath).filename().string();
@@ -563,13 +621,10 @@ void MainWindow::navigate_single_image(int delta) {
            !store_.contains(layout_result_.boxes[next_pos].image_index)) next_pos += delta > 0 ? 1 : -1;
     if (next_pos < 0 || next_pos >= static_cast<int>(layout_result_.boxes.size())) return;
     size_t next_raw_idx = layout_result_.boxes[next_pos].image_index;
-    const auto& next_entry = store_.get(next_raw_idx);
+    const std::string next_path = store_.get(next_raw_idx).filepath;
 
-    current_selected_filepath_ = next_entry.filepath;
     viewport_->set_selected_image(next_raw_idx);
-    auto dups = reconcile_and_get_duplicates(next_entry.content_hash, next_entry.filepath);
-    info_panel_->display_info(next_entry, dups);
-    enter_single_image_mode(next_raw_idx, next_entry.filepath);
+    enter_single_image_mode(next_raw_idx, next_path);
 }
 
 void MainWindow::exit_single_image_mode() {
@@ -599,7 +654,7 @@ void MainWindow::exit_single_image_mode() {
         scrollbar_->resize(content_w, TOP_H, SCROLL_W, vp_h);
     }
     
-    last_visible_.clear();
+    scheduler_.invalidate_view(pipeline_);
     update_statusbar();
     rebuild_menu();
     recompute_layout();
@@ -633,9 +688,7 @@ void MainWindow::apply_directory_filter(const std::string& dir) {
         directory_filter_ = normalize_path(dir);
     }
 
-    current_generation_++;
-    if (pipeline_) pipeline_->set_generation(current_generation_);
-    last_visible_.clear();
+    scheduler_.invalidate_view(pipeline_);
     zoom_anchor_valid_ = false;
     zoom_anchor_pending_ = false;
     layout_dirty_ = true;
@@ -647,9 +700,7 @@ void MainWindow::apply_directory_filter(const std::string& dir) {
 
 void MainWindow::reset_directory_filter() {
     directory_filter_.clear();
-    current_generation_++;
-    if (pipeline_) pipeline_->set_generation(current_generation_);
-    last_visible_.clear();
+    scheduler_.invalidate_view(pipeline_);
     zoom_anchor_valid_ = false;
     zoom_anchor_pending_ = false;
     layout_dirty_ = true;
@@ -716,11 +767,9 @@ void MainWindow::switch_directory(const std::string& new_dir) {
 
     store_.clear();
     pending_db_build_.clear();
-    background_to_queue_.clear();
+    scheduler_.reset();
     db_build_total_ = 0;
     scan_complete_ = false;
-    current_generation_++;
-    last_visible_.clear();
     zoom_anchor_valid_ = false;
     zoom_anchor_pending_ = false;
     layout_dirty_ = true;
@@ -743,9 +792,7 @@ void MainWindow::set_hierarchy_thumbnail_threshold(double threshold) {
     hierarchy_thumbnail_threshold_ = threshold;
     viewport_->set_hierarchy_thumbnail_threshold(threshold);
 
-    current_generation_++;
-    if (pipeline_) pipeline_->set_generation(current_generation_);
-    last_visible_.clear();
+    scheduler_.invalidate_view(pipeline_);
     layout_dirty_ = true;
     rebuild_menu();
     recompute_layout(true);
@@ -1001,9 +1048,7 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
         int dedup_flag = FL_MENU_TOGGLE | (deduplicate_flat_views_ ? FL_MENU_VALUE : 0);
         items.push_back({"Deduplicate Copies in Flat Views", 0, dedup_flag, [this]() {
             deduplicate_flat_views_ = !deduplicate_flat_views_;
-            current_generation_++;
-            if (pipeline_) pipeline_->set_generation(current_generation_);
-            last_visible_.clear();
+            scheduler_.invalidate_view(pipeline_);
             layout_dirty_ = true;
             rebuild_menu();
             recompute_layout(true);
@@ -1015,12 +1060,11 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
 
     if (items.empty()) return;
 
-    std::vector<Fl_Menu_Item> fl_items(items.size() + 1);
-    memset(fl_items.data(), 0, sizeof(Fl_Menu_Item) * (items.size() + 1));
+    std::vector<Fl_Menu_Item> fl_items(items.size() + 1, Fl_Menu_Item{});
 
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].is_submenu_end) {
-            fl_items[i] = { nullptr };
+            fl_items[i] = Fl_Menu_Item{};
             continue;
         }
         fl_items[i].text = items[i].text.c_str();
@@ -1032,7 +1076,7 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
         };
         fl_items[i].user_data_ = &items[i].callback;
     }
-    fl_items[items.size()] = { nullptr };
+    fl_items[items.size()] = Fl_Menu_Item{};
 
     const Fl_Menu_Item* picked = fl_items.data()->popup(screen_x, screen_y, nullptr, nullptr, nullptr);
     if (picked && picked->user_data()) {
@@ -1180,12 +1224,12 @@ void MainWindow::rebuild_menu() {
     menubar_->clear();
 
     // File menu (placed to the left of Sort)
-    menubar_->add("File/Open Directory...", FL_CTRL | 'o', menu_cb, (void*)50, 0);
-    menubar_->add("File/Rescan and Retry", FL_F + 5, menu_cb, (void*)58, 0);
-    menubar_->add("File/Export as PDF...",  FL_CTRL | 'e', menu_cb, (void*)60, 0);
-    menubar_->add("File/Save Window Size",  0,             menu_cb, (void*)51, FL_MENU_TOGGLE | (settings_.save_window_size ? FL_MENU_VALUE : 0));
-    menubar_->add("File/Garbage Collect Database", 0,      menu_cb, (void*)53, 0);
-    menubar_->add("File/Exit",              FL_CTRL | 'q', menu_cb, (void*)52, 0);
+    menubar_->add("File/Open Directory...", FL_CTRL | 'o', menu_cb, menu_action_data(MenuAction::FILE_OPEN_DIR), 0);
+    menubar_->add("File/Rescan and Retry", FL_F + 5, menu_cb, menu_action_data(MenuAction::FILE_RESCAN), 0);
+    menubar_->add("File/Export as PDF...",  FL_CTRL | 'e', menu_cb, menu_action_data(MenuAction::FILE_EXPORT_PDF), 0);
+    menubar_->add("File/Save Window Size",  0,             menu_cb, menu_action_data(MenuAction::FILE_SAVE_WIN_SIZE), FL_MENU_TOGGLE | (settings_.save_window_size ? FL_MENU_VALUE : 0));
+    menubar_->add("File/Garbage Collect Database", 0,      menu_cb, menu_action_data(MenuAction::FILE_GC_DB), 0);
+    menubar_->add("File/Exit",              FL_CTRL | 'q', menu_cb, menu_action_data(MenuAction::FILE_EXIT), 0);
 
     bool is_single = (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE);
     bool is_flat_treemap = (active_layout_ == LayoutEngine::LayoutType::TREEMAP);
@@ -1194,44 +1238,42 @@ void MainWindow::rebuild_menu() {
     int font_sz = info_panel_ ? info_panel_->get_font_size() : 14;
 
     if (is_single) {
-        menubar_->add("View/Exit Viewer (Esc)", FL_Escape, menu_cb, (void*)30);
-        menubar_->add("View/Save View Config",  0,         menu_cb, (void*)70, 0);
-        menubar_->add("View/Information Panel", 0, menu_cb, (void*)10, FL_MENU_TOGGLE | (info_panel_visible_ ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Small (11pt)",   0, menu_cb, (void*)11, FL_MENU_RADIO | (font_sz == 11 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Medium (14pt)",  0, menu_cb, (void*)12, FL_MENU_RADIO | (font_sz == 14 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Large (18pt)",   0, menu_cb, (void*)13, FL_MENU_RADIO | (font_sz == 18 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/X-Large (24pt)", 0, menu_cb, (void*)14, FL_MENU_RADIO | (font_sz == 24 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Custom...",      0, menu_cb, (void*)15, 0);
-        menubar_->add("View/Reset Directory Filter", FL_CTRL | 'r', menu_cb, (void*)16, 0);
+        menubar_->add("View/Exit Viewer (Esc)", FL_Escape, menu_cb, menu_action_data(MenuAction::EXIT_VIEWER));
+        menubar_->add("View/Save View Config",  0,         menu_cb, menu_action_data(MenuAction::VIEW_SAVE_CONFIG), 0);
+        menubar_->add("View/Information Panel", 0, menu_cb, menu_action_data(MenuAction::TOGGLE_INFO_PANEL), FL_MENU_TOGGLE | (info_panel_visible_ ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Small (11pt)",   0, menu_cb, menu_action_data(MenuAction::INFO_FONT_11), FL_MENU_RADIO | (font_sz == 11 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Medium (14pt)",  0, menu_cb, menu_action_data(MenuAction::INFO_FONT_14), FL_MENU_RADIO | (font_sz == 14 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Large (18pt)",   0, menu_cb, menu_action_data(MenuAction::INFO_FONT_18), FL_MENU_RADIO | (font_sz == 18 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/X-Large (24pt)", 0, menu_cb, menu_action_data(MenuAction::INFO_FONT_24), FL_MENU_RADIO | (font_sz == 24 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Custom...",      0, menu_cb, menu_action_data(MenuAction::INFO_FONT_CUSTOM), 0);
+        menubar_->add("View/Reset Directory Filter", FL_CTRL | 'r', menu_cb, menu_action_data(MenuAction::RESET_DIR_FILTER), 0);
         update_navigation();
-    menubar_->redraw();
+        menubar_->redraw();
         return;
     }
 
     if (is_treemap) {
-        // Sort menu for Treemap mode: sizing metrics (File Size, Pixel Area, Duplicate Count, Equal Size)
         int val_fs = (treemap_metric_ == LayoutEngine::TreemapMetric::FILE_SIZE) ? FL_MENU_VALUE : 0;
         int val_pa = (treemap_metric_ == LayoutEngine::TreemapMetric::PIXEL_AREA) ? FL_MENU_VALUE : 0;
         int val_dc = (treemap_metric_ == LayoutEngine::TreemapMetric::DUPLICATE_COUNT) ? FL_MENU_VALUE : 0;
         int val_eq = (treemap_metric_ == LayoutEngine::TreemapMetric::EQUAL_SIZE) ? FL_MENU_VALUE : 0;
 
-        menubar_->add("Size tiles by/File Size",       0, menu_cb, (void*)22, FL_MENU_RADIO | val_fs);
-        menubar_->add("Size tiles by/Pixel Area",      0, menu_cb, (void*)23, FL_MENU_RADIO | val_pa);
-        menubar_->add("Size tiles by/Duplicate Count", 0, menu_cb, (void*)29, FL_MENU_RADIO | val_dc);
-        menubar_->add("Size tiles by/Equal Size",      0, menu_cb, (void*)24, FL_MENU_RADIO | val_eq);
+        menubar_->add("Size tiles by/File Size",       0, menu_cb, menu_action_data(MenuAction::METRIC_FILE_SIZE), FL_MENU_RADIO | val_fs);
+        menubar_->add("Size tiles by/Pixel Area",      0, menu_cb, menu_action_data(MenuAction::METRIC_PIXEL_AREA), FL_MENU_RADIO | val_pa);
+        menubar_->add("Size tiles by/Duplicate Count", 0, menu_cb, menu_action_data(MenuAction::METRIC_DUP_COUNT), FL_MENU_RADIO | val_dc);
+        menubar_->add("Size tiles by/Equal Size",      0, menu_cb, menu_action_data(MenuAction::METRIC_EQUAL_SIZE), FL_MENU_RADIO | val_eq);
 
-        // View menu for Treemap mode
-        menubar_->add("View/Layout/Justified Grid",       FL_CTRL | '1', menu_cb, (void*)20, FL_MENU_RADIO);
-        menubar_->add("View/Layout/Flat Treemap",         FL_CTRL | '2', menu_cb, (void*)21, FL_MENU_RADIO | (is_flat_treemap ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Layout/Hierarchical Treemap", FL_CTRL | '3', menu_cb, (void*)27, FL_MENU_RADIO | (is_hier_treemap ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Save View Config",            0,             menu_cb, (void*)70, 0);
+        menubar_->add("View/Layout/Justified Grid",       FL_CTRL | '1', menu_cb, menu_action_data(MenuAction::LAYOUT_JUSTIFIED), FL_MENU_RADIO);
+        menubar_->add("View/Layout/Flat Treemap",         FL_CTRL | '2', menu_cb, menu_action_data(MenuAction::LAYOUT_TREEMAP), FL_MENU_RADIO | (is_flat_treemap ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Layout/Hierarchical Treemap", FL_CTRL | '3', menu_cb, menu_action_data(MenuAction::LAYOUT_HIER_TREEMAP), FL_MENU_RADIO | (is_hier_treemap ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Save View Config",            0,             menu_cb, menu_action_data(MenuAction::VIEW_SAVE_CONFIG), 0);
 
         int val_at = (treemap_style_ == VirtualViewport::TreemapRenderStyle::ALL_THUMBNAILS) ? FL_MENU_VALUE : 0;
         int val_ct = (treemap_style_ == VirtualViewport::TreemapRenderStyle::CUSHION_TREEMAP) ? FL_MENU_VALUE : 0;
         int val_fc = (treemap_style_ == VirtualViewport::TreemapRenderStyle::FILE_TYPE_COLORS) ? FL_MENU_VALUE : 0;
-        menubar_->add("View/Treemap Style/All Thumbnails",   0, menu_cb, (void*)26, FL_MENU_RADIO | val_at);
-        menubar_->add("View/Treemap Style/Cushion Treemap",  0, menu_cb, (void*)28, FL_MENU_RADIO | val_ct);
-        menubar_->add("View/Treemap Style/File Type Colors", 0, menu_cb, (void*)25, FL_MENU_RADIO | val_fc);
+        menubar_->add("View/Treemap Style/All Thumbnails",   0, menu_cb, menu_action_data(MenuAction::STYLE_ALL_THUMBS), FL_MENU_RADIO | val_at);
+        menubar_->add("View/Treemap Style/Cushion Treemap",  0, menu_cb, menu_action_data(MenuAction::STYLE_CUSHION), FL_MENU_RADIO | val_ct);
+        menubar_->add("View/Treemap Style/File Type Colors", 0, menu_cb, menu_action_data(MenuAction::STYLE_FILE_COLORS), FL_MENU_RADIO | val_fc);
 
         int th = static_cast<int>(std::round(hierarchy_thumbnail_threshold_));
         int val_th1  = (th <= 1)  ? FL_MENU_VALUE : 0;
@@ -1242,23 +1284,23 @@ void MainWindow::rebuild_menu() {
         int val_th24 = (th == 24) ? FL_MENU_VALUE : 0;
         int val_th32 = (th == 32) ? FL_MENU_VALUE : 0;
 
-        menubar_->add("View/Hierarchy Thumbnail Threshold/All (Visible Pixels)", 0, menu_cb, (void*)40, FL_MENU_RADIO | val_th1);
-        menubar_->add("View/Hierarchy Thumbnail Threshold/Dense (6px)",       0, menu_cb, (void*)41, FL_MENU_RADIO | val_th6);
-        menubar_->add("View/Hierarchy Thumbnail Threshold/Default (8px)",     0, menu_cb, (void*)42, FL_MENU_RADIO | val_th8);
-        menubar_->add("View/Hierarchy Thumbnail Threshold/Balanced (12px)",   0, menu_cb, (void*)43, FL_MENU_RADIO | val_th12);
-        menubar_->add("View/Hierarchy Thumbnail Threshold/Coarse (16px)",     0, menu_cb, (void*)44, FL_MENU_RADIO | val_th16);
-        menubar_->add("View/Hierarchy Thumbnail Threshold/Large (24px)",      0, menu_cb, (void*)45, FL_MENU_RADIO | val_th24);
-        menubar_->add("View/Hierarchy Thumbnail Threshold/Very Large (32px)", 0, menu_cb, (void*)46, FL_MENU_RADIO | val_th32);
-        menubar_->add("View/Hierarchy Thumbnail Threshold/Custom...",         0, menu_cb, (void*)47, 0);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/All (Visible Pixels)", 0, menu_cb, menu_action_data(MenuAction::THRESH_1), FL_MENU_RADIO | val_th1);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/Dense (6px)",       0, menu_cb, menu_action_data(MenuAction::THRESH_6), FL_MENU_RADIO | val_th6);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/Default (8px)",     0, menu_cb, menu_action_data(MenuAction::THRESH_8), FL_MENU_RADIO | val_th8);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/Balanced (12px)",   0, menu_cb, menu_action_data(MenuAction::THRESH_12), FL_MENU_RADIO | val_th12);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/Coarse (16px)",     0, menu_cb, menu_action_data(MenuAction::THRESH_16), FL_MENU_RADIO | val_th16);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/Large (24px)",      0, menu_cb, menu_action_data(MenuAction::THRESH_24), FL_MENU_RADIO | val_th24);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/Very Large (32px)", 0, menu_cb, menu_action_data(MenuAction::THRESH_32), FL_MENU_RADIO | val_th32);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/Custom...",         0, menu_cb, menu_action_data(MenuAction::THRESH_CUSTOM), 0);
 
-        menubar_->add("View/Deduplicate Copies in Flat Views", 0, menu_cb, (void*)35, FL_MENU_TOGGLE | (deduplicate_flat_views_ ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Information Panel", 0, menu_cb, (void*)10, FL_MENU_TOGGLE | (info_panel_visible_ ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Small (11pt)",   0, menu_cb, (void*)11, FL_MENU_RADIO | (font_sz == 11 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Medium (14pt)",  0, menu_cb, (void*)12, FL_MENU_RADIO | (font_sz == 14 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Large (18pt)",   0, menu_cb, (void*)13, FL_MENU_RADIO | (font_sz == 18 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/X-Large (24pt)", 0, menu_cb, (void*)14, FL_MENU_RADIO | (font_sz == 24 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Custom...",      0, menu_cb, (void*)15, 0);
-        menubar_->add("View/Reset Directory Filter", FL_CTRL | 'r', menu_cb, (void*)16, 0);
+        menubar_->add("View/Deduplicate Copies in Flat Views", 0, menu_cb, menu_action_data(MenuAction::TOGGLE_DEDUP_FLAT), FL_MENU_TOGGLE | (deduplicate_flat_views_ ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Information Panel", 0, menu_cb, menu_action_data(MenuAction::TOGGLE_INFO_PANEL), FL_MENU_TOGGLE | (info_panel_visible_ ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Small (11pt)",   0, menu_cb, menu_action_data(MenuAction::INFO_FONT_11), FL_MENU_RADIO | (font_sz == 11 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Medium (14pt)",  0, menu_cb, menu_action_data(MenuAction::INFO_FONT_14), FL_MENU_RADIO | (font_sz == 14 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Large (18pt)",   0, menu_cb, menu_action_data(MenuAction::INFO_FONT_18), FL_MENU_RADIO | (font_sz == 18 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/X-Large (24pt)", 0, menu_cb, menu_action_data(MenuAction::INFO_FONT_24), FL_MENU_RADIO | (font_sz == 24 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Custom...",      0, menu_cb, menu_action_data(MenuAction::INFO_FONT_CUSTOM), 0);
+        menubar_->add("View/Reset Directory Filter", FL_CTRL | 'r', menu_cb, menu_action_data(MenuAction::RESET_DIR_FILTER), 0);
     } else {
         // Justified Grid mode
         int val_az  = (current_sort_criteria_ == ImageStore::SortCriteria::ALPHABETICAL    && sort_ascending_)  ? FL_MENU_VALUE : 0;
@@ -1277,40 +1319,40 @@ void MainWindow::rebuild_menu() {
         int val_s256 = (sift_thumbnail_size_ == 256) ? FL_MENU_VALUE : 0;
         int val_s512 = (sift_thumbnail_size_ == 512) ? FL_MENU_VALUE : 0;
 
-        menubar_->add("Sort/Alphabetical (A-Z)",            0, menu_cb, (void*)1,  FL_MENU_RADIO | val_az);
-        menubar_->add("Sort/Alphabetical (Z-A)",            0, menu_cb, (void*)2,  FL_MENU_RADIO | val_za);
-        menubar_->add("Sort/Duplicate Count (Most First)",   0, menu_cb, (void*)36, FL_MENU_RADIO | val_dcm);
-        menubar_->add("Sort/Duplicate Count (Fewest First)", 0, menu_cb, (void*)37, FL_MENU_RADIO | val_dcf);
-        menubar_->add("Sort/File Size (Smallest)",          0, menu_cb, (void*)3,  FL_MENU_RADIO | val_fss);
-        menubar_->add("Sort/File Size (Largest)",           0, menu_cb, (void*)4,  FL_MENU_RADIO | val_fsl);
-        menubar_->add("Sort/Pixel Area (Smallest)",         0, menu_cb, (void*)17, FL_MENU_RADIO | val_pas);
-        menubar_->add("Sort/Pixel Area (Largest)",          0, menu_cb, (void*)18, FL_MENU_RADIO | val_pal);
-        menubar_->add("Sort/Date (Oldest)",                 0, menu_cb, (void*)5,  FL_MENU_RADIO | val_do);
-        menubar_->add("Sort/Date (Newest)",                 0, menu_cb, (void*)6,  FL_MENU_RADIO | val_dn);
-        menubar_->add("Sort/SIFT Similarity (Fast)",          0, menu_cb, (void*)54, FL_MENU_RADIO | val_simf);
-        menubar_->add("Sort/SIFT Similarity (High Accuracy)", 0, menu_cb, (void*)55, FL_MENU_RADIO | val_sima);
-        menubar_->add("Sort/SIFT Resolution/Standard (256px)",   0, menu_cb, (void*)56, FL_MENU_RADIO | val_s256);
-        menubar_->add("Sort/SIFT Resolution/Fine Detail (512px)", 0, menu_cb, (void*)57, FL_MENU_RADIO | val_s512);
+        menubar_->add("Sort/Alphabetical (A-Z)",            0, menu_cb, menu_action_data(MenuAction::SORT_ALPHA_ASC),  FL_MENU_RADIO | val_az);
+        menubar_->add("Sort/Alphabetical (Z-A)",            0, menu_cb, menu_action_data(MenuAction::SORT_ALPHA_DESC), FL_MENU_RADIO | val_za);
+        menubar_->add("Sort/Duplicate Count (Most First)",   0, menu_cb, menu_action_data(MenuAction::SORT_DUP_DESC),  FL_MENU_RADIO | val_dcm);
+        menubar_->add("Sort/Duplicate Count (Fewest First)", 0, menu_cb, menu_action_data(MenuAction::SORT_DUP_ASC),   FL_MENU_RADIO | val_dcf);
+        menubar_->add("Sort/File Size (Smallest)",          0, menu_cb, menu_action_data(MenuAction::SORT_SIZE_ASC),   FL_MENU_RADIO | val_fss);
+        menubar_->add("Sort/File Size (Largest)",           0, menu_cb, menu_action_data(MenuAction::SORT_SIZE_DESC),  FL_MENU_RADIO | val_fsl);
+        menubar_->add("Sort/Pixel Area (Smallest)",         0, menu_cb, menu_action_data(MenuAction::SORT_AREA_ASC),   FL_MENU_RADIO | val_pas);
+        menubar_->add("Sort/Pixel Area (Largest)",          0, menu_cb, menu_action_data(MenuAction::SORT_AREA_DESC),  FL_MENU_RADIO | val_pal);
+        menubar_->add("Sort/Date (Oldest)",                 0, menu_cb, menu_action_data(MenuAction::SORT_DATE_ASC),   FL_MENU_RADIO | val_do);
+        menubar_->add("Sort/Date (Newest)",                 0, menu_cb, menu_action_data(MenuAction::SORT_DATE_DESC),  FL_MENU_RADIO | val_dn);
+        menubar_->add("Sort/SIFT Similarity (Fast)",          0, menu_cb, menu_action_data(MenuAction::SORT_SIFT_FAST), FL_MENU_RADIO | val_simf);
+        menubar_->add("Sort/SIFT Similarity (High Accuracy)", 0, menu_cb, menu_action_data(MenuAction::SORT_SIFT_ACCURATE), FL_MENU_RADIO | val_sima);
+        menubar_->add("Sort/SIFT Resolution/Standard (256px)",   0, menu_cb, menu_action_data(MenuAction::SIFT_RES_256), FL_MENU_RADIO | val_s256);
+        menubar_->add("Sort/SIFT Resolution/Fine Detail (512px)", 0, menu_cb, menu_action_data(MenuAction::SIFT_RES_512), FL_MENU_RADIO | val_s512);
 
-        menubar_->add("View/Layout/Justified Grid",       FL_CTRL | '1', menu_cb, (void*)20, FL_MENU_RADIO | FL_MENU_VALUE);
-        menubar_->add("View/Layout/Flat Treemap",         FL_CTRL | '2', menu_cb, (void*)21, FL_MENU_RADIO);
-        menubar_->add("View/Layout/Hierarchical Treemap", FL_CTRL | '3', menu_cb, (void*)27, FL_MENU_RADIO);
-        menubar_->add("View/Save View Config",            0,             menu_cb, (void*)70, 0);
+        menubar_->add("View/Layout/Justified Grid",       FL_CTRL | '1', menu_cb, menu_action_data(MenuAction::LAYOUT_JUSTIFIED), FL_MENU_RADIO | FL_MENU_VALUE);
+        menubar_->add("View/Layout/Flat Treemap",         FL_CTRL | '2', menu_cb, menu_action_data(MenuAction::LAYOUT_TREEMAP), FL_MENU_RADIO);
+        menubar_->add("View/Layout/Hierarchical Treemap", FL_CTRL | '3', menu_cb, menu_action_data(MenuAction::LAYOUT_HIER_TREEMAP), FL_MENU_RADIO);
+        menubar_->add("View/Save View Config",            0,             menu_cb, menu_action_data(MenuAction::VIEW_SAVE_CONFIG), 0);
 
-        menubar_->add("View/Zoom In (Ctrl+Wheel Up)",    FL_CTRL | '=', menu_cb, (void*)7);
-        menubar_->add("View/Zoom Out (Ctrl+Wheel Down)", FL_CTRL | '-', menu_cb, (void*)8);
-        menubar_->add("View/Reset Zoom",                 FL_CTRL | '0', menu_cb, (void*)9);
-        menubar_->add("View/Navigator (Minimap)",        0,             menu_cb, (void*)19, FL_MENU_TOGGLE | (viewport_->show_minimap() ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Deduplicate Copies in Flat Views", 0,       menu_cb, (void*)35, FL_MENU_TOGGLE | (deduplicate_flat_views_ ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Information Panel",          0,             menu_cb, (void*)10, FL_MENU_TOGGLE | (info_panel_visible_ ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Zoom In (Ctrl+Wheel Up)",    FL_CTRL | '=', menu_cb, menu_action_data(MenuAction::ZOOM_IN));
+        menubar_->add("View/Zoom Out (Ctrl+Wheel Down)", FL_CTRL | '-', menu_cb, menu_action_data(MenuAction::ZOOM_OUT));
+        menubar_->add("View/Reset Zoom",                 FL_CTRL | '0', menu_cb, menu_action_data(MenuAction::ZOOM_RESET));
+        menubar_->add("View/Navigator (Minimap)",        0,             menu_cb, menu_action_data(MenuAction::TOGGLE_MINIMAP), FL_MENU_TOGGLE | (viewport_->show_minimap() ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Deduplicate Copies in Flat Views", 0,       menu_cb, menu_action_data(MenuAction::TOGGLE_DEDUP_FLAT), FL_MENU_TOGGLE | (deduplicate_flat_views_ ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Information Panel",          0,             menu_cb, menu_action_data(MenuAction::TOGGLE_INFO_PANEL), FL_MENU_TOGGLE | (info_panel_visible_ ? FL_MENU_VALUE : 0));
 
-        menubar_->add("View/Info Panel Font Size/Small (11pt)",   0, menu_cb, (void*)11, FL_MENU_RADIO | (font_sz == 11 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Medium (14pt)",  0, menu_cb, (void*)12, FL_MENU_RADIO | (font_sz == 14 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Large (18pt)",   0, menu_cb, (void*)13, FL_MENU_RADIO | (font_sz == 18 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/X-Large (24pt)", 0, menu_cb, (void*)14, FL_MENU_RADIO | (font_sz == 24 ? FL_MENU_VALUE : 0));
-        menubar_->add("View/Info Panel Font Size/Custom...",      0, menu_cb, (void*)15, 0);
+        menubar_->add("View/Info Panel Font Size/Small (11pt)",   0, menu_cb, menu_action_data(MenuAction::INFO_FONT_11), FL_MENU_RADIO | (font_sz == 11 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Medium (14pt)",  0, menu_cb, menu_action_data(MenuAction::INFO_FONT_14), FL_MENU_RADIO | (font_sz == 14 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Large (18pt)",   0, menu_cb, menu_action_data(MenuAction::INFO_FONT_18), FL_MENU_RADIO | (font_sz == 18 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/X-Large (24pt)", 0, menu_cb, menu_action_data(MenuAction::INFO_FONT_24), FL_MENU_RADIO | (font_sz == 24 ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Info Panel Font Size/Custom...",      0, menu_cb, menu_action_data(MenuAction::INFO_FONT_CUSTOM), 0);
 
-        menubar_->add("View/Reset Directory Filter", FL_CTRL | 'r', menu_cb, (void*)16, 0);
+        menubar_->add("View/Reset Directory Filter", FL_CTRL | 'r', menu_cb, menu_action_data(MenuAction::RESET_DIR_FILTER), 0);
     }
 
     update_navigation();
@@ -1327,6 +1369,7 @@ void MainWindow::timer_cb(void* data) {
 
 void MainWindow::poll_events() {
     poll_similarity();
+    if (info_panel_) info_panel_->poll_exif_result();
     bool need_redraw = false;
     bool status_dirty = false;
     std::vector<size_t> changed;
@@ -1367,22 +1410,25 @@ void MainWindow::poll_events() {
                                           ev.image.width, ev.image.height,
                                           ev.image.file_size, ev.image.file_timestamp,
                                           ev.image.content_hash, ev.image.stamp);
-            
-            store_.get(idx).best_quality = ev.image.best_quality;
+            auto& entry = store_.get(idx);
+            // Never downgrade best_quality on an existing entry whose revision didn't change.
+            if (prev_rev == 0 || entry.revision != prev_rev ||
+                static_cast<int>(ev.image.best_quality) > static_cast<int>(entry.best_quality)) {
+                entry.best_quality = ev.image.best_quality;
+            }
             if (open_single_image_on_start_ && explicit_files_.size() == 1) {
                 open_single_image_on_start_ = false;
                 enter_single_image_mode(idx, ev.image.filepath);
             } else if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE &&
-                       viewport_->current_single_image() == idx && store_.get(idx).revision != prev_rev) {
+                       viewport_->current_single_image() == idx && entry.revision != prev_rev) {
                 enter_single_image_mode(idx, ev.image.filepath);
             }
             layout_dirty_ = true;
             status_dirty = true;
             
-            if (ev.image.best_quality == ThumbQuality::NONE) {
+            if (entry.best_quality == ThumbQuality::NONE) {
                 if (pending_db_build_.insert(idx).second) db_build_total_++;
-                
-                background_to_queue_.insert(idx);
+                scheduler_.enqueue_background(idx);
             }
         } else if (ev.type == UpdateEvent::Type::SCAN_PROGRESS) {
             status_dirty = true;
@@ -1392,16 +1438,18 @@ void MainWindow::poll_events() {
                                  ev.thumb.width, ev.thumb.height);
             changed.push_back(ev.thumb.image_index);
             need_redraw = true;
+            scheduler_.on_thumbnail_fulfilled(ev.thumb.image_index);
             if (pending_db_build_.erase(ev.thumb.image_index) > 0) {
                 status_dirty = true;
             }
         } else if (ev.type == UpdateEvent::Type::THUMB_RGB_READY) {
             if (!store_.contains(ev.thumb_rgb.image_index)) continue;
             auto& entry = store_.get(ev.thumb_rgb.image_index);
-            if (entry.content_hash.empty() && !ev.thumb_rgb.content_hash.empty()) {
+            const bool hash_newly_known = entry.content_hash.empty() && !ev.thumb_rgb.content_hash.empty();
+            if (hash_newly_known) {
                 entry.content_hash = ev.thumb_rgb.content_hash;
             }
-            if (current_selected_filepath_ == entry.filepath && info_panel_visible_) {
+            if (hash_newly_known && current_selected_filepath_ == entry.filepath && info_panel_visible_) {
                 auto dups = reconcile_and_get_duplicates(entry.content_hash, entry.filepath);
                 info_panel_->display_info(entry, dups);
             }
@@ -1410,20 +1458,20 @@ void MainWindow::poll_events() {
                                      ev.thumb_rgb.width, ev.thumb_rgb.height, ev.thumb_rgb.generation);
             changed.push_back(ev.thumb_rgb.image_index);
             need_redraw = true;
+            scheduler_.on_thumbnail_fulfilled(ev.thumb_rgb.image_index);
             if (pending_db_build_.erase(ev.thumb_rgb.image_index) > 0) {
                 status_dirty = true;
             }
-            // Always update statusbar in single image mode to clear any "Generating" text
             if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE &&
                 viewport_->current_single_image() == ev.thumb_rgb.image_index) {
                 status_dirty = true;
             }
         } else if (ev.type == UpdateEvent::Type::THUMB_FAILED) {
-            // Mark the entry as FAILED in the ImageStore
             store_.set_thumbnail(ev.failed.image_index, ev.failed.filepath, ThumbQuality::FAILED, nullptr, 0, 0, 0);
             if (!ev.message.empty()) { background_error_ = ev.message + "  (F5 to retry)"; status_dirty = true; }
             changed.push_back(ev.failed.image_index);
             need_redraw = true;
+            scheduler_.on_thumbnail_fulfilled(ev.failed.image_index);
             if (pending_db_build_.erase(ev.failed.image_index) > 0) {
                 status_dirty = true;
             }
@@ -1445,8 +1493,20 @@ void MainWindow::poll_events() {
         } else if (ev.type == UpdateEvent::Type::TILE_AVAILABLE) {
             need_redraw = true;
         } else if (ev.type == UpdateEvent::Type::TILES_READY) {
-            if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE &&
-                viewport_->current_single_image() == ev.job.image_id) viewport_->mark_full_res_ready();
+            if (store_.contains(ev.job.image_id)) {
+                auto& entry = store_.get(ev.job.image_id);
+                if (!ev.message.empty() && entry.content_hash.empty()) {
+                    entry.content_hash = ev.message;
+                }
+                if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE &&
+                    viewport_->current_single_image() == ev.job.image_id) {
+                    if (!ev.message.empty()) {
+                        viewport_->set_tile_manager(tile_manager_, ev.message,
+                                                    entry.original_width, entry.original_height);
+                    }
+                    viewport_->mark_full_res_ready();
+                }
+            }
             status_dirty = true;
         } else if (ev.type == UpdateEvent::Type::TILE_GENERATION_PROGRESS) {
             if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE &&
@@ -1470,6 +1530,7 @@ void MainWindow::poll_events() {
             const size_t removed_id = store_.find_by_filepath(ev.deletion.filepath);
             store_.remove_image(ev.deletion.filepath);
             pending_db_build_.erase(removed_id);
+            scheduler_.remove(removed_id);
             if (viewport_->get_selected_image() == removed_id) {
                 viewport_->set_selected_image(static_cast<size_t>(-1));
                 current_selected_filepath_.clear();
@@ -1491,6 +1552,7 @@ void MainWindow::poll_events() {
                 (viewed_id == source_id || viewed_id == replaced_id);
             store_.rename_image(ev.rename.old_filepath, ev.rename.new_filepath);
             pending_db_build_.erase(replaced_id);
+            scheduler_.remove(replaced_id);
             if (current_selected_filepath_ == ev.rename.old_filepath || current_selected_filepath_ == ev.rename.new_filepath) {
                 current_selected_filepath_ = ev.rename.new_filepath;
                 viewport_->set_selected_image(source_id);
@@ -1499,14 +1561,17 @@ void MainWindow::poll_events() {
             layout_dirty_ = true;
             status_dirty = true;
         } else if (ev.type == UpdateEvent::Type::SCAN_COMPLETE) {
-            std::cout << "Scan complete." << std::endl;
+            const bool first_complete = !scan_complete_;
             scan_complete_ = true;
-            status_dirty = true;
-            if (store_.size() > 0 &&
-                current_sort_criteria_ != ImageStore::SortCriteria::SIMILARITY_FAST &&
-                current_sort_criteria_ != ImageStore::SortCriteria::SIMILARITY_ACCURATE) {
-                store_.sort_entries(current_sort_criteria_, sort_ascending_);
-                layout_dirty_ = true;
+            if (first_complete || ev.scan_complete.changed) {
+                std::cout << "Scan complete." << std::endl;
+                status_dirty = true;
+                if (store_.size() > 0 &&
+                    current_sort_criteria_ != ImageStore::SortCriteria::SIMILARITY_FAST &&
+                    current_sort_criteria_ != ImageStore::SortCriteria::SIMILARITY_ACCURATE) {
+                    store_.sort_entries(current_sort_criteria_, sort_ascending_);
+                    layout_dirty_ = true;
+                }
             }
         } else if (ev.type == UpdateEvent::Type::GC_PROGRESS) {
             std::string msg = "  Garbage Collecting: Checked " + std::to_string(ev.gc.checked) +
@@ -1531,17 +1596,8 @@ void MainWindow::poll_events() {
         }
     }
 
-    // Admission control leaves excess background work as catalog IDs, not jobs
-    // holding buffers; foreground misses are retried after capacity becomes free.
-    for (int admitted = 0; pipeline_ && scan_complete_ && admitted < 16 && !background_to_queue_.empty(); ++admitted) {
-        auto it = background_to_queue_.begin();
-        const auto id = *it;
-        if (!store_.contains(id)) { background_to_queue_.erase(it); continue; }
-        const auto& entry = store_.get(id);
-        if (!pipeline_->request_thumbnail(id, entry.filepath, entry.content_hash, ThumbQuality::LARGE,
-                false, 0, 0, 0, entry.revision)) break;
-        background_to_queue_.erase(it);
-    }
+    // Admission control leaves excess background work as catalog IDs, not jobs holding buffers.
+    scheduler_.admit_background(store_, pipeline_, scan_complete_, 16);
     if (watch_status_until_ != std::chrono::steady_clock::time_point{} &&
         std::chrono::steady_clock::now() >= watch_status_until_) {
         watch_status_until_ = {};
@@ -1590,9 +1646,7 @@ void MainWindow::poll_events() {
 void MainWindow::set_layout_mode(LayoutEngine::LayoutType type) {
     if (active_layout_ == type) return;
     active_layout_ = type;
-    current_generation_++;
-    if (pipeline_) pipeline_->set_generation(current_generation_);
-    last_visible_.clear();
+    scheduler_.invalidate_view(pipeline_);
     zoom_anchor_valid_ = false;
     zoom_anchor_pending_ = false;
     layout_dirty_ = true;
@@ -1608,9 +1662,7 @@ void MainWindow::set_treemap_metric(LayoutEngine::TreemapMetric metric) {
     if (treemap_metric_ == metric) return;
     treemap_metric_ = metric;
     if (active_layout_ == LayoutEngine::LayoutType::TREEMAP || active_layout_ == LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP) {
-        current_generation_++;
-        if (pipeline_) pipeline_->set_generation(current_generation_);
-        last_visible_.clear();
+        scheduler_.invalidate_view(pipeline_);
         layout_dirty_ = true;
         rebuild_menu();
         recompute_layout(true);
@@ -1620,9 +1672,7 @@ void MainWindow::set_treemap_metric(LayoutEngine::TreemapMetric metric) {
 void MainWindow::set_treemap_style(VirtualViewport::TreemapRenderStyle style) {
     if (treemap_style_ == style) return;
     treemap_style_ = style;
-    current_generation_++;
-    if (pipeline_) pipeline_->set_generation(current_generation_);
-    last_visible_.clear();
+    scheduler_.invalidate_view(pipeline_);
     viewport_->set_treemap_render_style(style);
     rebuild_menu();
     resize(x(), y(), w(), h());
@@ -1632,56 +1682,19 @@ void MainWindow::set_treemap_style(VirtualViewport::TreemapRenderStyle style) {
 }
 
 void MainWindow::recompute_layout(bool reprioritize) {
-    auto indexed = store_.get_filtered_aspects(directory_filter_);
-
-    // In flat layouts (Flat Treemap and Justified Grid), deduplicate by unique content_hash if enabled.
-    // Because indexed is already in the order of the active sort criteria, keeping the first match
-    // for each hash automatically ranks the best representative matching the sort criteria.
-    std::vector<std::pair<size_t, double>> flat_items;
-    bool is_flat = (active_layout_ == LayoutEngine::LayoutType::JUSTIFIED || active_layout_ == LayoutEngine::LayoutType::TREEMAP);
-
-    if (is_flat && deduplicate_flat_views_) {
-        std::unordered_set<std::string> seen_hashes;
-        flat_items.reserve(indexed.size());
-
-        for (const auto& [raw_idx, ar] : indexed) {
-            const auto& entry = store_.get(raw_idx);
-
-            if (!entry.content_hash.empty()) {
-                if (seen_hashes.insert(entry.content_hash).second) {
-                    flat_items.emplace_back(raw_idx, ar);
-                }
-            } else {
-                // If content_hash is not yet computed, treat as unique
-                flat_items.emplace_back(raw_idx, ar);
-            }
-        }
-    } else {
-        flat_items = indexed;
-    }
+    const bool is_flat = (active_layout_ == LayoutEngine::LayoutType::JUSTIFIED ||
+                          active_layout_ == LayoutEngine::LayoutType::TREEMAP);
 
     if (active_layout_ == LayoutEngine::LayoutType::TREEMAP) {
         if (treemap_metric_ == LayoutEngine::TreemapMetric::DUPLICATE_COUNT) {
             store_.ensure_duplicate_counts();
         }
-
+        auto flat_items = store_.get_filtered_aspects(directory_filter_, deduplicate_flat_views_);
         std::vector<TreemapItem> items;
         items.reserve(flat_items.size());
         for (const auto& [raw_idx, ar] : flat_items) {
             const auto& entry = store_.get(raw_idx);
-            double weight = 1.0;
-            if (treemap_metric_ == LayoutEngine::TreemapMetric::FILE_SIZE) {
-                weight = entry.file_size > 0 ? static_cast<double>(entry.file_size) : 1024.0;
-            } else if (treemap_metric_ == LayoutEngine::TreemapMetric::PIXEL_AREA) {
-                weight = (entry.original_width > 0 && entry.original_height > 0)
-                            ? static_cast<double>(entry.original_width) * entry.original_height
-                            : 10000.0;
-            } else if (treemap_metric_ == LayoutEngine::TreemapMetric::DUPLICATE_COUNT) {
-                weight = entry.duplicate_count > 0 ? static_cast<double>(entry.duplicate_count) : 1.0;
-            } else {
-                weight = 1.0;
-            }
-            items.push_back(TreemapItem{raw_idx, weight, ar});
+            items.push_back(TreemapItem{raw_idx, view_config::compute_treemap_weight(entry, treemap_metric_), ar});
         }
 
         layout_result_ = layout_engine_.compute_treemap(items, viewport_->w(), viewport_->h(), 2.0);
@@ -1692,24 +1705,13 @@ void MainWindow::recompute_layout(bool reprioritize) {
         if (treemap_metric_ == LayoutEngine::TreemapMetric::DUPLICATE_COUNT) {
             store_.ensure_duplicate_counts();
         }
-
+        auto indexed = store_.get_filtered_aspects(directory_filter_, false);
         std::vector<HierarchicalTreemapItem> items;
         items.reserve(indexed.size());
         for (const auto& [raw_idx, ar] : indexed) {
             const auto& entry = store_.get(raw_idx);
-            double weight = 1.0;
-            if (treemap_metric_ == LayoutEngine::TreemapMetric::FILE_SIZE) {
-                weight = entry.file_size > 0 ? static_cast<double>(entry.file_size) : 1024.0;
-            } else if (treemap_metric_ == LayoutEngine::TreemapMetric::PIXEL_AREA) {
-                weight = (entry.original_width > 0 && entry.original_height > 0)
-                            ? static_cast<double>(entry.original_width) * entry.original_height
-                            : 10000.0;
-            } else if (treemap_metric_ == LayoutEngine::TreemapMetric::DUPLICATE_COUNT) {
-                weight = entry.duplicate_count > 0 ? static_cast<double>(entry.duplicate_count) : 1.0;
-            } else {
-                weight = 1.0;
-            }
-            items.push_back(HierarchicalTreemapItem{raw_idx, entry.filepath, weight, ar});
+            items.push_back(HierarchicalTreemapItem{
+                raw_idx, entry.filepath, view_config::compute_treemap_weight(entry, treemap_metric_), ar});
         }
 
         layout_result_ = layout_engine_.compute_hierarchical_treemap(
@@ -1719,6 +1721,7 @@ void MainWindow::recompute_layout(bool reprioritize) {
         viewport_->set_scroll_offset(0);
         scrollbar_->value(0, viewport_->h(), 0, viewport_->h());
     } else {
+        auto flat_items = store_.get_filtered_aspects(directory_filter_, is_flat && deduplicate_flat_views_);
         layout_result_ = layout_engine_.compute_justified(flat_items, viewport_->content_width(), target_height_);
         viewport_->set_layout(&layout_result_);
         
@@ -1849,232 +1852,28 @@ void MainWindow::capture_zoom_anchor(int vx, int vy, bool from_cursor) {
 void MainWindow::reprioritize_thumbnails() {
     if (viewport_->current_mode() != VirtualViewport::ViewMode::GRID) return;
 
-    auto visible = viewport_->get_visible_indices();
-    store_.mark_visible(visible);
-    
-    if (active_layout_ == LayoutEngine::LayoutType::TREEMAP || active_layout_ == LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP) {
-        bool all_thumbs = (treemap_style_ == VirtualViewport::TreemapRenderStyle::ALL_THUMBNAILS);
-        double min_size = (hierarchy_thumbnail_threshold_ <= 1.0) ? 1.0 : (all_thumbs ? hierarchy_thumbnail_threshold_ : (hierarchy_thumbnail_threshold_ * 2.0));
+    ThumbnailScheduler::ViewState state;
+    state.layout = active_layout_;
+    state.treemap_metric = treemap_metric_;
+    state.treemap_style = treemap_style_;
+    state.directory_filter = directory_filter_;
+    state.target_height = target_height_;
+    state.hierarchy_thumbnail_threshold = hierarchy_thumbnail_threshold_;
+    state.viewport_w = viewport_->w();
+    state.viewport_h = viewport_->h();
 
-        bool view_changed = (viewport_->w() != last_viewport_width_ ||
-                             viewport_->h() != last_viewport_height_ ||
-                             visible.size() != last_visible_.size() ||
-                             active_layout_ != last_active_layout_ ||
-                             directory_filter_ != last_directory_filter_ ||
-                             treemap_metric_ != last_treemap_metric_ ||
-                             treemap_style_ != last_treemap_style_);
-        
-        if (!view_changed) {
-            for (const auto& box : layout_result_.boxes) {
-                if (box.w < min_size || box.h < min_size) continue;
-                const auto& entry = store_.get(box.image_index);
-                double max_dim = std::max(box.w, box.h);
-                ThumbQuality needed = (max_dim <= 64) ? ThumbQuality::SMALL :
-                                      (max_dim <= 128) ? ThumbQuality::MEDIUM :
-                                      (max_dim <= 256) ? ThumbQuality::LARGE :
-                                      (max_dim <= 512) ? ThumbQuality::XLARGE :
-                                      (max_dim <= 1024) ? static_cast<ThumbQuality>(1024) : ThumbQuality::FULL;
-
-                int current_max_res = 0;
-                if (!entry.square_thumb.rgb_data.empty()) {
-                    current_max_res = std::max(current_max_res, std::max(entry.square_thumb.width, entry.square_thumb.height));
-                }
-                if (entry.best_quality != ThumbQuality::NONE && !entry.scaled.rgb_data.empty()) {
-                    current_max_res = std::max(current_max_res, std::max(entry.scaled.width, entry.scaled.height));
-                }
-                if (entry.best_quality != ThumbQuality::NONE && !entry.decoded.rgb_data.empty()) {
-                    current_max_res = std::max(current_max_res, std::max(entry.decoded.width, entry.decoded.height));
-                }
-
-                bool needs_upgrade = (current_max_res < static_cast<int>(needed));
-                bool missing = (current_max_res == 0);
-
-                if ((needs_upgrade || missing) && entry.last_requested_generation < current_generation_) {
-                    view_changed = true;
-                    break;
-                }
-            }
-        }
-
-        if (view_changed) {
-            current_generation_++;
-            if (pipeline_) pipeline_->set_generation(current_generation_);
-            last_visible_ = visible;
-            last_target_height_ = 0.0;
-            last_viewport_width_ = viewport_->w();
-            last_viewport_height_ = viewport_->h();
-            last_active_layout_ = active_layout_;
-            last_directory_filter_ = directory_filter_;
-            last_treemap_metric_ = treemap_metric_;
-            last_treemap_style_ = treemap_style_;
-        }
-
-        struct ReqItem {
-            size_t idx;
-            double w;
-            double h;
-            double area;
-        };
-        std::vector<ReqItem> req_items;
-        req_items.reserve(layout_result_.boxes.size());
-
-        for (const auto& box : layout_result_.boxes) {
-            if (box.w >= min_size && box.h >= min_size) {
-                req_items.push_back({box.image_index, box.w, box.h, box.w * box.h});
-            }
-        }
-
-        std::sort(req_items.begin(), req_items.end(), [](const ReqItem& a, const ReqItem& b) {
-            return a.area > b.area;
-        });
-
-        size_t max_treemap_requests = (hierarchy_thumbnail_threshold_ <= 1.0) ? 100000 : 4000;
-        size_t count = 0;
-        for (const auto& item : req_items) {
-            if (++count > max_treemap_requests) break;
-            const auto& entry = store_.get(item.idx);
-            double max_dim = std::max(item.w, item.h);
-            ThumbQuality needed = (max_dim <= 64) ? ThumbQuality::SMALL :
-                                  (max_dim <= 128) ? ThumbQuality::MEDIUM :
-                                  (max_dim <= 256) ? ThumbQuality::LARGE :
-                                  (max_dim <= 512) ? ThumbQuality::XLARGE :
-                                  (max_dim <= 1024) ? static_cast<ThumbQuality>(1024) : ThumbQuality::FULL;
-
-            int current_max_res = 0;
-            if (!entry.square_thumb.rgb_data.empty()) {
-                current_max_res = std::max(current_max_res, std::max(entry.square_thumb.width, entry.square_thumb.height));
-            }
-            if (entry.best_quality != ThumbQuality::NONE && !entry.scaled.rgb_data.empty()) {
-                current_max_res = std::max(current_max_res, std::max(entry.scaled.width, entry.scaled.height));
-            }
-            if (entry.best_quality != ThumbQuality::NONE && !entry.decoded.rgb_data.empty()) {
-                current_max_res = std::max(current_max_res, std::max(entry.decoded.width, entry.decoded.height));
-            }
-
-            bool needs_upgrade = (current_max_res < static_cast<int>(needed));
-            bool missing = (current_max_res == 0);
-
-            if (all_thumbs && max_dim <= 128) {
-                if (missing && entry.last_requested_generation < current_generation_) {
-                    store_.get(item.idx).last_requested_generation = current_generation_;
-                    ThumbQuality sq_q = (max_dim <= 64.0) ? ThumbQuality::SQUARE_64 : ThumbQuality::SQUARE_128;
-                    queue_thumbnail(item.idx, entry.filepath, entry.content_hash,
-                                                 sq_q, true, current_generation_,
-                                                 static_cast<int>(item.w), static_cast<int>(item.h), store_.get(item.idx).revision);
-                }
-            } else {
-                if ((needs_upgrade || missing) && entry.last_requested_generation < current_generation_) {
-                    store_.get(item.idx).last_requested_generation = current_generation_;
-                    ThumbQuality req_quality = std::max(needed, entry.best_quality);
-                    queue_thumbnail(item.idx, entry.filepath, entry.content_hash,
-                                                 req_quality, true, current_generation_,
-                                                 static_cast<int>(item.w), static_cast<int>(item.h), store_.get(item.idx).revision);
-                }
-            }
-        }
-        return;
+    auto visible_indices = viewport_->get_visible_indices();
+    std::vector<LayoutEngine::LayoutResult::Box> visible_boxes;
+    std::vector<LayoutEngine::LayoutResult::Box> prefetch_boxes;
+    if (active_layout_ == LayoutEngine::LayoutType::JUSTIFIED) {
+        visible_boxes = viewport_->get_visible_boxes(0);
+        prefetch_boxes = viewport_->get_visible_boxes(viewport_->h() * 2);
     }
 
-    bool view_changed = false;
-    if (visible.size() != last_visible_.size() || 
-        target_height_ != last_target_height_ ||
-        viewport_->w() != last_viewport_width_) {
-        view_changed = true;
-    } else {
-        for (size_t i = 0; i < visible.size(); ++i) {
-            if (visible[i] != last_visible_[i]) {
-                view_changed = true;
-                break;
-            }
-            
-            const auto& entry = store_.get(visible[i]);
-            double layout_w = entry.aspect_ratio * target_height_;
-            bool size_mismatch = (entry.scaled.layout_width == 0 ||
-                                  std::abs(entry.scaled.layout_width - (int)layout_w) > 5);
-            
-            // Re-calculate basic needed quality for the check
-            ThumbQuality needed = ThumbQuality::SMALL;
-            if (layout_w <= 64)       needed = ThumbQuality::SMALL;
-            else if (layout_w <= 128) needed = ThumbQuality::MEDIUM;
-            else if (layout_w <= 256) needed = ThumbQuality::LARGE;
-            else if (layout_w <= 512) needed = ThumbQuality::XLARGE;
-            else if (layout_w <= 1024) needed = static_cast<ThumbQuality>(1024);
-            else                      needed = ThumbQuality::FULL;
-            
-            bool needs_upgrade = (entry.scaled.quality < needed);
-            
-            if ((entry.best_quality == ThumbQuality::NONE || entry.scaled.rgb_data.empty() || size_mismatch || needs_upgrade) &&
-                entry.last_requested_generation < current_generation_) {
-                view_changed = true;
-                break;
-            }
-        }
-    }
-    
-    if (!view_changed) return;
-    
-    current_generation_++;
-    if (pipeline_) pipeline_->set_generation(current_generation_);
-    last_visible_ = visible;
-    last_target_height_ = target_height_;
-    last_viewport_width_ = viewport_->w();
-    
-    auto visible_boxes = viewport_->get_visible_boxes(0);
-    
-    for (const auto& box : visible_boxes) {
-        size_t idx = box.image_index;
-        const auto& entry = store_.get(idx);
-        
-        double layout_w = box.w;
-        double layout_h = box.h;
-        
-        ThumbQuality needed = ThumbQuality::SMALL;
-        if (layout_w <= 64)       needed = ThumbQuality::SMALL;
-        else if (layout_w <= 128) needed = ThumbQuality::MEDIUM;
-        else if (layout_w <= 256) needed = ThumbQuality::LARGE;
-        else if (layout_w <= 512) needed = ThumbQuality::XLARGE;
-        else if (layout_w <= 1024) needed = static_cast<ThumbQuality>(1024);
-        else                      needed = ThumbQuality::FULL;
-        
-        bool size_mismatch = (entry.scaled.layout_width  != static_cast<int>(layout_w) ||
-                              entry.scaled.layout_height != static_cast<int>(layout_h));
-        bool needs_upgrade = (entry.scaled.quality < needed);
-        
-        bool missing_or_mismatch = (entry.best_quality == ThumbQuality::NONE || entry.scaled.rgb_data.empty() || size_mismatch || needs_upgrade);
-        
-        if (missing_or_mismatch) {
-            store_.get(idx).last_requested_generation = current_generation_;
-            ThumbQuality req_quality = std::max(needed, entry.best_quality);
-            queue_thumbnail(idx, entry.filepath, entry.content_hash,
-                                         req_quality, true, current_generation_,
-                                         static_cast<int>(layout_w), static_cast<int>(layout_h), store_.get(idx).revision);
-        }
-    }
-    
-    // Prefetch thumbnails just outside the viewport (e.g. +/- 2 screens)
-    auto prefetch_boxes = viewport_->get_visible_boxes(viewport_->h() * 2);
-    std::unordered_set<size_t> visible_set(visible.begin(), visible.end());
-    
-    for (const auto& box : prefetch_boxes) {
-        size_t idx = box.image_index;
-        if (visible_set.count(idx)) continue;
-        
-        const auto& entry = store_.get(idx);
-        double layout_w = box.w;
-        double layout_h = box.h;
-        
-        // Prefetch base thumbnails
-        ThumbQuality needed = ThumbQuality::LARGE;
-        bool size_mismatch = (entry.scaled.layout_width  != static_cast<int>(layout_w) ||
-                              entry.scaled.layout_height != static_cast<int>(layout_h));
-        bool missing_or_mismatch = (entry.best_quality == ThumbQuality::NONE || entry.scaled.rgb_data.empty() || size_mismatch);
-        
-        if (missing_or_mismatch && entry.last_requested_generation < current_generation_) {
-            store_.get(idx).last_requested_generation = current_generation_;
-            queue_thumbnail(idx, entry.filepath, entry.content_hash,
-                                         needed, false, current_generation_,
-                                         static_cast<int>(layout_w), static_cast<int>(layout_h), store_.get(idx).revision);
-        }
+    if (scheduler_.reprioritize(store_, pipeline_, state, layout_result_,
+                                visible_indices, visible_boxes, prefetch_boxes)) {
+        reprioritize_pending_ = true;
+        last_resize_time_ = std::chrono::steady_clock::now();
     }
 }
 
@@ -2218,56 +2017,56 @@ void MainWindow::scroll_cb(Fl_Widget* w, void* data) {
 void MainWindow::menu_cb(Fl_Widget* w, void* data) {
     MainWindow* win = static_cast<MainWindow*>(w->window());
     if (!win) return;
-    
-    int choice = (int)(intptr_t)data;
-    
-    ImageStore::SortCriteria criteria;
+
+    const MenuAction action = static_cast<MenuAction>(reinterpret_cast<uintptr_t>(data));
+    bool apply_sort = false;
+    ImageStore::SortCriteria criteria = ImageStore::SortCriteria::ALPHABETICAL;
     bool ascending = true;
-    
-    switch (choice) {
-        case 1: criteria = ImageStore::SortCriteria::ALPHABETICAL; ascending = true;  break;
-        case 2: criteria = ImageStore::SortCriteria::ALPHABETICAL; ascending = false; break;
-        case 3: criteria = ImageStore::SortCriteria::FILE_SIZE;    ascending = true;  break;
-        case 4: criteria = ImageStore::SortCriteria::FILE_SIZE;    ascending = false; break;
-        case 5: criteria = ImageStore::SortCriteria::TIMESTAMP;    ascending = true;  break;
-        case 6: criteria = ImageStore::SortCriteria::TIMESTAMP;    ascending = false; break;
-        case 17: criteria = ImageStore::SortCriteria::PIXEL_AREA;  ascending = true;  break;
-        case 18: criteria = ImageStore::SortCriteria::PIXEL_AREA;  ascending = false; break;
-        case 36: criteria = ImageStore::SortCriteria::DUPLICATE_COUNT; ascending = false; break;
-        case 37: criteria = ImageStore::SortCriteria::DUPLICATE_COUNT; ascending = true;  break;
-        case 20: win->set_layout_mode(LayoutEngine::LayoutType::JUSTIFIED); break;
-        case 21: win->set_layout_mode(LayoutEngine::LayoutType::TREEMAP); break;
-        case 27: win->set_layout_mode(LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP); break;
-        case 22: win->set_treemap_metric(LayoutEngine::TreemapMetric::FILE_SIZE); break;
-        case 23: win->set_treemap_metric(LayoutEngine::TreemapMetric::PIXEL_AREA); break;
-        case 29: win->set_treemap_metric(LayoutEngine::TreemapMetric::DUPLICATE_COUNT); break;
-        case 24: win->set_treemap_metric(LayoutEngine::TreemapMetric::EQUAL_SIZE); break;
-        case 25: win->set_treemap_style(VirtualViewport::TreemapRenderStyle::FILE_TYPE_COLORS); break;
-        case 26: win->set_treemap_style(VirtualViewport::TreemapRenderStyle::ALL_THUMBNAILS); break;
-        case 28: win->set_treemap_style(VirtualViewport::TreemapRenderStyle::CUSHION_TREEMAP); break;
-        case 7:
+
+    switch (action) {
+        case MenuAction::SORT_ALPHA_ASC:  criteria = ImageStore::SortCriteria::ALPHABETICAL;    ascending = true;  apply_sort = true; break;
+        case MenuAction::SORT_ALPHA_DESC: criteria = ImageStore::SortCriteria::ALPHABETICAL;    ascending = false; apply_sort = true; break;
+        case MenuAction::SORT_SIZE_ASC:   criteria = ImageStore::SortCriteria::FILE_SIZE;       ascending = true;  apply_sort = true; break;
+        case MenuAction::SORT_SIZE_DESC:  criteria = ImageStore::SortCriteria::FILE_SIZE;       ascending = false; apply_sort = true; break;
+        case MenuAction::SORT_DATE_ASC:   criteria = ImageStore::SortCriteria::TIMESTAMP;       ascending = true;  apply_sort = true; break;
+        case MenuAction::SORT_DATE_DESC:  criteria = ImageStore::SortCriteria::TIMESTAMP;       ascending = false; apply_sort = true; break;
+        case MenuAction::SORT_AREA_ASC:   criteria = ImageStore::SortCriteria::PIXEL_AREA;      ascending = true;  apply_sort = true; break;
+        case MenuAction::SORT_AREA_DESC:  criteria = ImageStore::SortCriteria::PIXEL_AREA;      ascending = false; apply_sort = true; break;
+        case MenuAction::SORT_DUP_DESC:   criteria = ImageStore::SortCriteria::DUPLICATE_COUNT; ascending = false; apply_sort = true; break;
+        case MenuAction::SORT_DUP_ASC:    criteria = ImageStore::SortCriteria::DUPLICATE_COUNT; ascending = true;  apply_sort = true; break;
+        case MenuAction::LAYOUT_JUSTIFIED:    win->set_layout_mode(LayoutEngine::LayoutType::JUSTIFIED); break;
+        case MenuAction::LAYOUT_TREEMAP:      win->set_layout_mode(LayoutEngine::LayoutType::TREEMAP); break;
+        case MenuAction::LAYOUT_HIER_TREEMAP: win->set_layout_mode(LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP); break;
+        case MenuAction::METRIC_FILE_SIZE:    win->set_treemap_metric(LayoutEngine::TreemapMetric::FILE_SIZE); break;
+        case MenuAction::METRIC_PIXEL_AREA:   win->set_treemap_metric(LayoutEngine::TreemapMetric::PIXEL_AREA); break;
+        case MenuAction::METRIC_DUP_COUNT:    win->set_treemap_metric(LayoutEngine::TreemapMetric::DUPLICATE_COUNT); break;
+        case MenuAction::METRIC_EQUAL_SIZE:   win->set_treemap_metric(LayoutEngine::TreemapMetric::EQUAL_SIZE); break;
+        case MenuAction::STYLE_FILE_COLORS:   win->set_treemap_style(VirtualViewport::TreemapRenderStyle::FILE_TYPE_COLORS); break;
+        case MenuAction::STYLE_ALL_THUMBS:    win->set_treemap_style(VirtualViewport::TreemapRenderStyle::ALL_THUMBNAILS); break;
+        case MenuAction::STYLE_CUSHION:       win->set_treemap_style(VirtualViewport::TreemapRenderStyle::CUSHION_TREEMAP); break;
+        case MenuAction::ZOOM_IN:
             win->capture_zoom_anchor(win->viewport_->w() / 2, win->viewport_->h() / 2, false);
             win->target_height_ = std::min(win->target_height_ * 1.2, 800.0);
             win->recompute_layout(true);
             break;
-        case 8:
+        case MenuAction::ZOOM_OUT:
             win->capture_zoom_anchor(win->viewport_->w() / 2, win->viewport_->h() / 2, false);
             win->target_height_ = std::max(win->target_height_ / 1.2,  50.0);
             win->recompute_layout(true);
             break;
-        case 9:
+        case MenuAction::ZOOM_RESET:
             win->capture_zoom_anchor(win->viewport_->w() / 2, win->viewport_->h() / 2, false);
             win->target_height_ = 150.0;
             win->recompute_layout(true);
             break;
-        case 10:
+        case MenuAction::TOGGLE_INFO_PANEL:
             win->toggle_info_panel();
             break;
-        case 11: win->info_panel_->set_font_size(11); win->rebuild_menu(); break;
-        case 12: win->info_panel_->set_font_size(14); win->rebuild_menu(); break;
-        case 13: win->info_panel_->set_font_size(18); win->rebuild_menu(); break;
-        case 14: win->info_panel_->set_font_size(24); win->rebuild_menu(); break;
-        case 15: {
+        case MenuAction::INFO_FONT_11: win->info_panel_->set_font_size(11); win->rebuild_menu(); break;
+        case MenuAction::INFO_FONT_14: win->info_panel_->set_font_size(14); win->rebuild_menu(); break;
+        case MenuAction::INFO_FONT_18: win->info_panel_->set_font_size(18); win->rebuild_menu(); break;
+        case MenuAction::INFO_FONT_24: win->info_panel_->set_font_size(24); win->rebuild_menu(); break;
+        case MenuAction::INFO_FONT_CUSTOM: {
             const char* val = fl_input("Enter font size (8\u201348):", "14");
             if (val) {
                 int sz = std::atoi(val);
@@ -2280,39 +2079,37 @@ void MainWindow::menu_cb(Fl_Widget* w, void* data) {
             }
             break;
         }
-        case 16: win->reset_directory_filter(); break;
-        case 19: {
+        case MenuAction::RESET_DIR_FILTER: win->reset_directory_filter(); break;
+        case MenuAction::TOGGLE_MINIMAP: {
             bool enabled = !win->viewport_->show_minimap();
             win->viewport_->set_show_minimap(enabled);
             win->rebuild_menu();
             break;
         }
-        case 30:
+        case MenuAction::EXIT_VIEWER:
             win->exit_single_image_mode();
             return;
-        case 35: {
+        case MenuAction::TOGGLE_DEDUP_FLAT: {
             win->deduplicate_flat_views_ = !win->deduplicate_flat_views_;
-            win->current_generation_++;
-            if (win->pipeline_) win->pipeline_->set_generation(win->current_generation_);
-            win->last_visible_.clear();
+            win->scheduler_.invalidate_view(win->pipeline_);
             win->layout_dirty_ = true;
             win->rebuild_menu();
             win->recompute_layout(true);
             break;
         }
-        case 50:
+        case MenuAction::FILE_OPEN_DIR:
             win->open_directory_dialog();
             return;
-        case 58:
+        case MenuAction::FILE_RESCAN:
             win->rescan_and_retry();
             return;
-        case 60:
+        case MenuAction::FILE_EXPORT_PDF:
             win->open_pdf_export_dialog();
             return;
-        case 70:
+        case MenuAction::VIEW_SAVE_CONFIG:
             win->save_view_config();
             return;
-        case 51:
+        case MenuAction::FILE_SAVE_WIN_SIZE:
             win->settings_.save_window_size = !win->settings_.save_window_size;
             if (win->settings_.save_window_size) {
                 win->settings_.window_width = win->w();
@@ -2325,20 +2122,20 @@ void MainWindow::menu_cb(Fl_Widget* w, void* data) {
             win->settings_.save();
             win->rebuild_menu();
             return;
-        case 53:
+        case MenuAction::FILE_GC_DB:
             win->start_garbage_collection();
             return;
-        case 52:
+        case MenuAction::FILE_EXIT:
             win->hide();
             return;
-        case 40: win->set_hierarchy_thumbnail_threshold(1.0); break;
-        case 41: win->set_hierarchy_thumbnail_threshold(6.0); break;
-        case 42: win->set_hierarchy_thumbnail_threshold(8.0); break;
-        case 43: win->set_hierarchy_thumbnail_threshold(12.0); break;
-        case 44: win->set_hierarchy_thumbnail_threshold(16.0); break;
-        case 45: win->set_hierarchy_thumbnail_threshold(24.0); break;
-        case 46: win->set_hierarchy_thumbnail_threshold(32.0); break;
-        case 47: {
+        case MenuAction::THRESH_1:  win->set_hierarchy_thumbnail_threshold(1.0); break;
+        case MenuAction::THRESH_6:  win->set_hierarchy_thumbnail_threshold(6.0); break;
+        case MenuAction::THRESH_8:  win->set_hierarchy_thumbnail_threshold(8.0); break;
+        case MenuAction::THRESH_12: win->set_hierarchy_thumbnail_threshold(12.0); break;
+        case MenuAction::THRESH_16: win->set_hierarchy_thumbnail_threshold(16.0); break;
+        case MenuAction::THRESH_24: win->set_hierarchy_thumbnail_threshold(24.0); break;
+        case MenuAction::THRESH_32: win->set_hierarchy_thumbnail_threshold(32.0); break;
+        case MenuAction::THRESH_CUSTOM: {
             std::string def_val = std::to_string((int)std::round(win->hierarchy_thumbnail_threshold_));
             const char* val = fl_input("Enter minimum thumbnail threshold in pixels (1\u2013128):", def_val.c_str());
             if (val) {
@@ -2351,32 +2148,32 @@ void MainWindow::menu_cb(Fl_Widget* w, void* data) {
             }
             break;
         }
-        case 54: {
+        case MenuAction::SORT_SIFT_FAST: {
             std::string q = win->current_selected_filepath_;
             if (q.empty() && win->store_.size() > 0) q = win->store_.at_position(0).filepath;
             if (!q.empty()) win->sort_by_sift_similarity(q, false);
             return;
         }
-        case 55: {
+        case MenuAction::SORT_SIFT_ACCURATE: {
             std::string q = win->current_selected_filepath_;
             if (q.empty() && win->store_.size() > 0) q = win->store_.at_position(0).filepath;
             if (!q.empty()) win->sort_by_sift_similarity(q, true);
             return;
         }
-        case 56: {
+        case MenuAction::SIFT_RES_256:
             win->sift_thumbnail_size_ = 256;
             win->rebuild_menu();
             return;
-        }
-        case 57: {
+        case MenuAction::SIFT_RES_512:
             win->sift_thumbnail_size_ = 512;
             win->rebuild_menu();
             return;
-        }
-        default: return;
+        case MenuAction::NONE:
+        default:
+            return;
     }
-    
-    if ((choice >= 1 && choice <= 6) || choice == 17 || choice == 18 || choice == 36 || choice == 37) {
+
+    if (apply_sort) {
         win->current_sort_criteria_ = criteria;
         win->sort_ascending_ = ascending;
         win->cancel_similarity();
@@ -2445,9 +2242,7 @@ void MainWindow::poll_similarity() {
     if (applied) {
         current_selected_filepath_ = store_.get(sift_query_id_).filepath;
         viewport_->set_selected_image(sift_query_id_);
-        current_generation_++;
-        if (pipeline_) pipeline_->set_generation(current_generation_);
-        last_visible_.clear();
+        scheduler_.invalidate_view(pipeline_);
         zoom_anchor_valid_ = false;
         zoom_anchor_pending_ = false;
         layout_dirty_ = true;
@@ -2607,7 +2402,8 @@ void MainWindow::start_garbage_collection() {
 }
 
 void MainWindow::open_pdf_export_dialog() {
-    PDFExportDialog::show_dialog(store_, db_path_, active_layout_, treemap_metric_, directory_, directory_filter_);
+    PDFExportDialog::show_dialog(store_, db_path_, active_layout_, treemap_metric_,
+                                 directory_, directory_filter_, deduplicate_flat_views_);
 }
 
 void MainWindow::save_view_config() {
@@ -2691,8 +2487,7 @@ std::string MainWindow::get_sort_order_string() const {
 }
 
 void MainWindow::apply_sort_order_string(const std::string& order_str) {
-    std::string s = order_str;
-    for (char& c : s) c = std::tolower(c);
+    const std::string s = view_config::to_lower_ascii(order_str);
 
     if (s == "alphabetical-desc" || s == "name-desc" || s == "za" || s == "z-a") {
         current_sort_criteria_ = ImageStore::SortCriteria::ALPHABETICAL;
@@ -2732,8 +2527,9 @@ void MainWindow::apply_sort_order_string(const std::string& order_str) {
 
 bool MainWindow::queue_thumbnail(size_t id, const std::string& path, const std::string& hash,
         ThumbQuality quality, bool urgent, uint64_t generation, int w, int h, uint64_t revision) {
-    if (pipeline_ && pipeline_->request_thumbnail(id, path, hash, quality, urgent, generation, w, h, revision)) return true;
-    if (store_.contains(id)) store_.get(id).last_requested_generation = 0;
+    if (scheduler_.queue_thumbnail(store_, pipeline_, id, path, hash, quality, urgent, generation, w, h, revision)) {
+        return true;
+    }
     if (urgent) {
         reprioritize_pending_ = true;
         last_resize_time_ = std::chrono::steady_clock::now();
@@ -2790,15 +2586,15 @@ void MainWindow::rescan_and_retry() {
     stop_session();
     background_error_.clear();
     statusbar_->tooltip(nullptr);
-    pending_db_build_.clear(); background_to_queue_.clear(); db_build_total_ = 0;
+    pending_db_build_.clear();
+    scheduler_.reset();
+    db_build_total_ = 0;
     scan_complete_ = false;
-    ++current_generation_;
     for (auto image : store_.order()) {
         auto& entry = store_.get(image);
         entry.last_requested_generation = 0;
         if (entry.best_quality == ThumbQuality::FAILED) entry.best_quality = ThumbQuality::NONE;
     }
-    last_visible_.clear();
     start();
     if (viewing && store_.contains(id)) enter_single_image_mode(id, store_.get(id).filepath);
     else { layout_dirty_ = true; recompute_layout(true); }

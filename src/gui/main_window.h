@@ -8,6 +8,7 @@
 #include "virtual_viewport.h"
 #include "scan_coordinator.h"
 #include "thumbnail_pipeline.h"
+#include "thumbnail_scheduler.h"
 #include "info_panel.h"
 #include "full_res_loader.h"
 #include "tile_manager.h"
@@ -105,10 +106,10 @@ private:
     int  drag_start_x_ = 0;
     int  drag_start_info_w_ = 0;
 
-    // Database build progress tracking
+    // Database build progress tracking & thumbnail scheduling
     int db_build_total_ = 0;
     std::unordered_set<size_t> pending_db_build_;
-    std::unordered_set<size_t> background_to_queue_;
+    ThumbnailScheduler scheduler_;
     bool queue_thumbnail(size_t id, const std::string& path, const std::string& hash,
         ThumbQuality quality, bool urgent, uint64_t generation = 0, int w = 0, int h = 0, uint64_t revision = 1);
     bool scan_complete_ = false;
@@ -175,15 +176,6 @@ private:
     void sort_by_sift_similarity(const std::string& query_filepath, bool high_accuracy);
 
     bool layout_dirty_ = true;
-    
-    std::vector<size_t> last_visible_;
-    double last_target_height_ = 0.0;
-    int last_viewport_width_ = 0;
-    int last_viewport_height_ = 0;
-    LayoutEngine::LayoutType last_active_layout_ = LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP;
-    std::string last_directory_filter_;
-    LayoutEngine::TreemapMetric last_treemap_metric_ = LayoutEngine::TreemapMetric::FILE_SIZE;
-    VirtualViewport::TreemapRenderStyle last_treemap_style_ = VirtualViewport::TreemapRenderStyle::ALL_THUMBNAILS;
     double target_height_ = 150.0;
     bool zoom_anchor_valid_ = false;
     bool zoom_anchor_pending_ = false;
@@ -195,7 +187,6 @@ private:
     int last_zoom_scroll_offset_ = -1;
     bool last_zoom_from_cursor_ = false;
     std::chrono::steady_clock::time_point last_zoom_time_{};
-    uint64_t current_generation_ = 0;
     bool reprioritize_pending_ = false;
     std::chrono::steady_clock::time_point last_resize_time_;
     std::chrono::steady_clock::time_point last_layout_recompute_time_;

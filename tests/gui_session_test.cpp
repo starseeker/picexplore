@@ -134,6 +134,116 @@ struct MainWindowTestAccess {
         delete[] row;
     }
 
+    static void info_panel_and_scheduler_hardening(const std::string& base) {
+        // 1. InfoPanel malformed PNG EXIF safety (uint32 overflow 0xFFFFFFFC & >8MB chunk)
+        {
+            const std::string bad_png = base + "/malformed_exif.png";
+            std::ofstream out(bad_png, std::ios::binary);
+            const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+            const uint8_t overflow_len[4] = {0xFF, 0xFF, 0xFF, 0xFC};
+            out.write(reinterpret_cast<const char*>(sig), 8);
+            out.write(reinterpret_cast<const char*>(overflow_len), 4);
+            out.write("eXIf", 4);
+            out.close();
+            assert(InfoPanel::extract_png_exif_from_file(bad_png).empty());
+
+            const std::string huge_png = base + "/huge_exif.png";
+            std::ofstream out2(huge_png, std::ios::binary);
+            const uint8_t huge_len[4] = {0x02, 0x00, 0x00, 0x00}; // 32 MB > 8 MB cap
+            out2.write(reinterpret_cast<const char*>(sig), 8);
+            out2.write(reinterpret_cast<const char*>(huge_len), 4);
+            out2.write("eXIf", 4);
+            out2.close();
+            assert(InfoPanel::extract_png_exif_from_file(huge_png).empty());
+        }
+
+        // 2. Exposure time formatting (>= 1s and < 1s) & UTF-8 codepoint boundary truncation
+        assert(InfoPanel::format_exposure_time(2.5) == "2.5s");
+        assert(InfoPanel::format_exposure_time(2.0) == "2s");
+        assert(InfoPanel::format_exposure_time(1.0 / 125.0) == "1/125s");
+        const std::string utf8 = "ab\xC3\xA9"; // "abé" (2-byte UTF-8)
+        assert(InfoPanel::pop_utf8_codepoint(utf8) == "ab");
+        const std::string emoji = "x\xF0\x9F\x93\x81"; // "x📁" (4-byte UTF-8)
+        assert(InfoPanel::pop_utf8_codepoint(emoji) == "x");
+
+        // 3. ThumbnailScheduler >512 visible treemap tiles must NOT livelock generation on refill
+        {
+            MainWindow window(800, 600, "Scheduler test", base + "/a", base + "/cache.db");
+            window.active_layout_ = LayoutEngine::LayoutType::TREEMAP;
+            window.viewport_->resize(0, 0, 800, 600);
+            window.start();
+            for (int i = 0; i < 650; ++i) {
+                window.store_.add_image(base + "/a/t_" + std::to_string(i) + ".jpg", 1.0, 200, 200, 10000);
+            }
+            window.recompute_layout(true);
+            const uint64_t gen_after_first = window.scheduler_.generation();
+            assert(gen_after_first > 0);
+            // Calling reprioritize again with identical view state must refill without bumping generation.
+            window.reprioritize_thumbnails();
+            assert(window.scheduler_.generation() == gen_after_first);
+            window.hide();
+        }
+    }
+
+    static void high_zoom_clipped_tiles_and_pan_clamp(const std::string& base) {
+        MainWindow window(640, 480, "High zoom", base + "/a", base + "/cache.db");
+        window.viewport_->resize(0, 0, 400, 300);
+        const std::string img_path = base + "/a/big_zoom.png";
+        std::vector<uint8_t> rgb(1024 * 512 * 3, 180);
+        assert(stbi_write_png(img_path.c_str(), 1024, 512, 3, rgb.data(), 1024 * 3));
+        std::string hash;
+        assert(compute_file_hash(img_path, hash));
+
+        const auto id = window.store_.add_image(img_path, 2.0, 1024, 512);
+        window.store_.get(id).content_hash = hash;
+        TileManager tile_mgr(window.update_queue_);
+        tile_mgr.init(base);
+        tile_mgr.request_tiles(id, img_path, hash);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!tile_mgr.are_tiles_ready(hash)) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        while (!tile_mgr.get_tile(hash, 0, 0, 0) || !tile_mgr.get_tile(hash, 0, 0, 1)) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        window.viewport_->enter_single_image(id);
+        window.viewport_->set_tile_manager(&tile_mgr, hash, 1024, 512);
+        window.viewport_->mark_full_res_ready();
+        window.viewport_->show_minimap_ = false;
+
+        // 16x zoom: unclipped 512x512 tile would allocate 8192x8192x3 = 201 MB.
+        // Clipped rendering must keep draw_tmp_buf_ bounded to the 400x300 viewport (<= 360 KB).
+        window.viewport_->zoom_ = 16.0f;
+        window.viewport_->pan_x_ = 0.0f;
+        window.viewport_->pan_y_ = 0.0f;
+        Fl_Image_Surface surface(400, 300);
+        surface.set_current();
+        surface.draw(window.viewport_);
+        Fl_Display_Device::display_device()->set_current();
+        assert(window.viewport_->draw_tmp_buf_.size() <= 400u * 300u * 3u);
+
+        // Coarse pyramid LOD rendering at 0.5x zoom (selects level 1)
+        window.viewport_->zoom_ = 0.5f;
+        window.viewport_->clamp_pan();
+        surface.set_current();
+        surface.draw(window.viewport_);
+        auto* px = fl_read_image(nullptr, 200, 150, 1, 1);
+        Fl_Display_Device::display_device()->set_current();
+        assert(px && px[0] > 150 && px[1] > 150 && px[2] > 150);
+        delete[] px;
+
+        // Bounded pan clamping
+        window.viewport_->zoom_ = 1.0f;
+        window.viewport_->pan_x_ = 5000.0f;
+        window.viewport_->pan_y_ = -5000.0f;
+        window.viewport_->clamp_pan();
+        assert(window.viewport_->pan_x_ == 0.0f);
+        assert(window.viewport_->pan_y_ == 300.0f - 512.0f);
+    }
+
     static void external_editor(const std::string& base) {
         auto args1 = split_command_args("gimp -n", "/tmp/my photo.jpg");
         assert(args1.size() == 3 && args1[0] == "gimp" && args1[1] == "-n" && args1[2] == "/tmp/my photo.jpg");
@@ -456,6 +566,8 @@ int main() {
     MainWindowTestAccess::dense_treemap(base);
     MainWindowTestAccess::zoom_anchor_scroll(base);
     MainWindowTestAccess::tile_seams(base);
+    MainWindowTestAccess::high_zoom_clipped_tiles_and_pan_clamp(base);
+    MainWindowTestAccess::info_panel_and_scheduler_hardening(base);
     MainWindowTestAccess::external_editor(base);
     MainWindowTestAccess::scan_scope_modes(base);
     std::filesystem::remove_all(base);
