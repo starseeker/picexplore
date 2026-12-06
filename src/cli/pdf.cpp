@@ -35,6 +35,7 @@
 #include "stb_image.h"
 #include "stb_image_resize2.h"
 #include "pdfimg.hpp"
+#include "../view_config.h"
 #include "../gui/file_type_colors.h"
 
 namespace fs = std::filesystem;
@@ -191,11 +192,14 @@ void PDFGenerator::draw_cushion(std::vector<uint8_t>& buffer, int buf_w, int buf
 }
 
 void PDFGenerator::draw_text_simple(std::vector<uint8_t>& buffer, int buf_w, int buf_h,
-                                    int x, int y, const std::string& text, uint8_t r, uint8_t g, uint8_t b, int scale) {
+                                    int x, int y, const std::string& text, uint8_t r, uint8_t g, uint8_t b,
+                                    int scale, int max_x) {
     if (scale <= 0) scale = 1;
+    const int limit_x = (max_x >= 0) ? std::min(buf_w, max_x) : buf_w;
     int cur_x = x;
 
     for (char c : text) {
+        if (cur_x + 5 * scale > limit_x) break;
         char upper = (c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c;
         if (upper < 32 || upper > 95) upper = ' ';
         int idx = upper - 32;
@@ -229,8 +233,8 @@ std::vector<std::vector<size_t>> PDFGenerator::calculate_justified_pagination(
     layout_cfg.pr = std::max(0, options.pad_right);
     layout_cfg.pt = 0;
     layout_cfg.pb = 0;
-    layout_cfg.sh = layout_cfg.sv = options.margin;
-    layout_cfg.rh = options.row_height;
+    layout_cfg.sh = layout_cfg.sv = std::max(0, options.margin);
+    layout_cfg.rh = std::max(1, options.row_height);
     layout_cfg.tol = 0.25;
     layout_cfg.widows = true;
     layout_cfg.ws = WidowStyle::Left;
@@ -239,91 +243,59 @@ std::vector<std::vector<size_t>> PDFGenerator::calculate_justified_pagination(
     items.reserve(indexed_aspects.size());
     for (const auto& [idx, ar] : indexed_aspects) {
         Item item;
-        item.ar = ar;
+        item.ar = (std::isfinite(ar) && ar > 0.0) ? ar : 1.0;
         items.push_back(item);
     }
+
+    // Single O(N) layout pass, then partition rows cleanly onto pages with preserved vertical margin.
+    JustifiedLayout full_layout(items, layout_cfg);
+    const auto& all_boxes = full_layout.boxes();
+    if (all_boxes.empty()) return indices_per_page;
 
     const double page_top = static_cast<double>(std::max(0, options.pad_top));
     const double page_bottom = std::max(
         page_top + 1.0,
         static_cast<double>(options.layout_height_px() - std::max(0, options.pad_bottom)));
+    const double row_gap = static_cast<double>(std::max(0, options.margin));
 
-    size_t image_idx = 0;
-    while (image_idx < items.size()) {
-        std::vector<Item> page_boxes;
-        std::vector<size_t> page_indices;
-        double current_y = page_top;
+    std::vector<Item> page_boxes;
+    std::vector<size_t> page_indices;
+    double current_y = page_top;
 
-        while (current_y < page_bottom && image_idx < items.size()) {
-            std::vector<Item> remaining_items(items.begin() + image_idx, items.end());
-
-            LayoutCfg temp_cfg = layout_cfg;
-            temp_cfg.maxRows = std::max(1, static_cast<int>((page_bottom - current_y) / options.row_height));
-            JustifiedLayout layout(remaining_items, temp_cfg);
-
-            if (layout.boxes().empty()) break;
-
-            double layout_h = layout.height();
-            size_t nboxes = layout.boxes().size();
-
-            if (current_y + layout_h <= page_bottom) {
-                for (size_t b = 0; b < nboxes; ++b) {
-                    Item box = layout.boxes()[b];
-                    box.t += current_y;
-                    page_boxes.push_back(box);
-                    page_indices.push_back(indexed_aspects[image_idx + b].first);
-                }
-                image_idx += nboxes;
-                current_y += layout_h;
-            } else {
-                size_t local_idx = 0;
-                double test_y = current_y;
-                std::vector<Item> fit_boxes;
-                std::vector<size_t> fit_indices;
-
-                while (test_y < page_bottom && (image_idx + local_idx) < items.size()) {
-                    LayoutCfg row_cfg = layout_cfg;
-                    row_cfg.maxRows = 1;
-                    std::vector<Item> row_items(items.begin() + image_idx + local_idx, items.end());
-                    JustifiedLayout row_layout(row_items, row_cfg);
-                    if (row_layout.boxes().empty()) break;
-                    double row_h = row_layout.height();
-                    if (test_y + row_h > page_bottom) break;
-
-                    for (size_t rb = 0; rb < row_layout.boxes().size(); ++rb) {
-                        Item box = row_layout.boxes()[rb];
-                        box.t += test_y;
-                        fit_boxes.push_back(box);
-                        fit_indices.push_back(indexed_aspects[image_idx + local_idx + rb].first);
-                    }
-                    local_idx += row_layout.boxes().size();
-                    test_y += row_h;
-                }
-
-                if (!fit_boxes.empty()) {
-                    for (size_t b = 0; b < fit_boxes.size(); ++b) {
-                        page_boxes.push_back(fit_boxes[b]);
-                        page_indices.push_back(fit_indices[b]);
-                    }
-                    image_idx += fit_boxes.size();
-                } else if (page_boxes.empty() && image_idx < items.size()) {
-                    // Force at least 1 image if page is empty to prevent infinite loop
-                    Item box = layout.boxes()[0];
-                    box.t += current_y;
-                    page_boxes.push_back(box);
-                    page_indices.push_back(indexed_aspects[image_idx].first);
-                    image_idx++;
-                }
-                break;
-            }
+    size_t i = 0;
+    while (i < all_boxes.size()) {
+        // Collect all items belonging to this row (identical top coordinate within tolerance).
+        const double row_t = all_boxes[i].t;
+        double row_h = all_boxes[i].h;
+        size_t j = i + 1;
+        while (j < all_boxes.size() && std::abs(all_boxes[j].t - row_t) < 1e-3) {
+            row_h = std::max(row_h, all_boxes[j].h);
+            ++j;
         }
 
-        if (!page_boxes.empty()) {
-            boxes_per_page.push_back(page_boxes);
-            indices_per_page.push_back(page_indices);
-        } else {
-            break;
+        const double next_y = page_boxes.empty() ? page_top : (current_y + row_gap);
+        if (!page_boxes.empty() && next_y + row_h > page_bottom) {
+            boxes_per_page.push_back(std::move(page_boxes));
+            indices_per_page.push_back(std::move(page_indices));
+            page_boxes.clear();
+            page_indices.clear();
+            current_y = page_top;
         }
+
+        const double place_y = page_boxes.empty() ? page_top : (current_y + row_gap);
+        for (size_t k = i; k < j; ++k) {
+            Item box = all_boxes[k];
+            box.t = place_y;
+            page_boxes.push_back(box);
+            page_indices.push_back(indexed_aspects[k].first);
+        }
+        current_y = place_y + row_h;
+        i = j;
+    }
+
+    if (!page_boxes.empty()) {
+        boxes_per_page.push_back(std::move(page_boxes));
+        indices_per_page.push_back(std::move(page_indices));
     }
 
     return indices_per_page;
@@ -334,8 +306,8 @@ LayoutEngine::LayoutResult PDFGenerator::calculate_treemap_layout(
     const PDFOptions& options)
 {
     LayoutEngine engine;
-    double target_w = options.layout_width_px();
-    double target_h = options.layout_height_px();
+    const double target_w = options.layout_width_px();
+    const double target_h = options.layout_height_px();
 
     if (options.layout_type == LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP) {
         std::vector<HierarchicalTreemapItem> hitems;
@@ -343,47 +315,29 @@ LayoutEngine::LayoutResult PDFGenerator::calculate_treemap_layout(
 
         for (size_t i = 0; i < store.size(); ++i) {
             const auto& entry = store.at_position(i);
-            double weight = 1.0;
-            switch (options.treemap_metric) {
-                case LayoutEngine::TreemapMetric::FILE_SIZE:
-                    weight = static_cast<double>(entry.file_size);
-                    break;
-                case LayoutEngine::TreemapMetric::PIXEL_AREA:
-                    weight = static_cast<double>(std::max(1, entry.original_width)) * std::max(1, entry.original_height);
-                    break;
-                case LayoutEngine::TreemapMetric::DUPLICATE_COUNT:
-                    weight = static_cast<double>(std::max(1, entry.duplicate_count));
-                    break;
-                case LayoutEngine::TreemapMetric::EQUAL_SIZE:
-                    weight = 1.0;
-                    break;
-            }
+            const double weight = view_config::compute_treemap_weight(entry, options.treemap_metric);
             hitems.push_back({entry.index, entry.filepath, weight});
         }
 
-        return engine.compute_hierarchical_treemap(hitems, options.root_directory, options.directory_filter, target_w, target_h, 2.0);
+        // Scale header height and container margins proportionally to target print DPI.
+        const double dpi_scale = std::max(1.0, options.page_dpi / 96.0);
+        const double header_h = options.show_container_labels
+            ? std::clamp(18.0 * dpi_scale * 0.55, 16.0, 48.0)
+            : 0.0;
+        const double container_margin = std::clamp(2.5 * dpi_scale * 0.55, 2.0, 8.0);
+        const double item_padding = std::clamp(2.0 * dpi_scale * 0.55, 1.5, 6.0);
+
+        return engine.compute_hierarchical_treemap(
+            hitems, options.root_directory, options.directory_filter,
+            target_w, target_h, item_padding, container_margin, header_h);
     } else {
-        const auto& filtered = store.get_filtered_aspects(options.directory_filter);
+        auto filtered = store.get_filtered_aspects(options.directory_filter, options.deduplicate_flat_views);
         std::vector<TreemapItem> titems;
         titems.reserve(filtered.size());
 
         for (const auto& [raw_idx, ar] : filtered) {
             const auto& entry = store.get(raw_idx);
-            double weight = 1.0;
-            switch (options.treemap_metric) {
-                case LayoutEngine::TreemapMetric::FILE_SIZE:
-                    weight = static_cast<double>(entry.file_size);
-                    break;
-                case LayoutEngine::TreemapMetric::PIXEL_AREA:
-                    weight = static_cast<double>(std::max(1, entry.original_width)) * std::max(1, entry.original_height);
-                    break;
-                case LayoutEngine::TreemapMetric::DUPLICATE_COUNT:
-                    weight = static_cast<double>(std::max(1, entry.duplicate_count));
-                    break;
-                case LayoutEngine::TreemapMetric::EQUAL_SIZE:
-                    weight = 1.0;
-                    break;
-            }
+            const double weight = view_config::compute_treemap_weight(entry, options.treemap_metric);
             titems.push_back({entry.index, weight, ar > 0.0 ? ar : 1.0});
         }
 
@@ -392,25 +346,49 @@ LayoutEngine::LayoutResult PDFGenerator::calculate_treemap_layout(
 }
 
 static bool load_entry_cached_rgb(const ImageEntry& entry, DatabaseManager* db,
-                                  std::vector<uint8_t>& raw_rgb, int& img_w, int& img_h) {
-    if (!entry.decoded.rgb_data.empty() && entry.decoded.width > 0 && entry.decoded.height > 0) {
-        raw_rgb = entry.decoded.rgb_data;
-        img_w = entry.decoded.width;
-        img_h = entry.decoded.height;
-        return true;
+                                  int min_w, int min_h, bool allow_square_thumb,
+                                  std::vector<uint8_t>& raw_rgb, int& img_w, int& img_h,
+                                  bool& meets_resolution) {
+    raw_rgb.clear();
+    img_w = 0;
+    img_h = 0;
+    meets_resolution = false;
+
+    auto sufficient = [&](int w, int h) -> bool {
+        if (w <= 0 || h <= 0) return false;
+        if (w >= min_w && h >= min_h) return true;
+        if (entry.original_width > 0 && entry.original_height > 0 &&
+            w >= entry.original_width && h >= entry.original_height) {
+            return true;
+        }
+        return false;
+    };
+
+    // Prefer highest-resolution in-memory buffer first.
+    const std::vector<uint8_t>* best_mem_rgb = nullptr;
+    int best_mem_w = 0, best_mem_h = 0;
+    auto consider = [&](const std::vector<uint8_t>& rgb, int w, int h) {
+        if (rgb.empty() || w <= 0 || h <= 0) return;
+        if (!best_mem_rgb || std::max(w, h) > std::max(best_mem_w, best_mem_h)) {
+            best_mem_rgb = &rgb;
+            best_mem_w = w;
+            best_mem_h = h;
+        }
+    };
+    consider(entry.decoded.rgb_data, entry.decoded.width, entry.decoded.height);
+    consider(entry.scaled.rgb_data, entry.scaled.width, entry.scaled.height);
+    if (allow_square_thumb) {
+        consider(entry.square_thumb.rgb_data, entry.square_thumb.width, entry.square_thumb.height);
     }
-    if (!entry.scaled.rgb_data.empty() && entry.scaled.width > 0 && entry.scaled.height > 0) {
-        raw_rgb = entry.scaled.rgb_data;
-        img_w = entry.scaled.width;
-        img_h = entry.scaled.height;
-        return true;
+
+    if (best_mem_rgb) {
+        raw_rgb = *best_mem_rgb;
+        img_w = best_mem_w;
+        img_h = best_mem_h;
+        meets_resolution = sufficient(img_w, img_h);
+        if (meets_resolution) return true;
     }
-    if (!entry.square_thumb.rgb_data.empty() && entry.square_thumb.width > 0 && entry.square_thumb.height > 0) {
-        raw_rgb = entry.square_thumb.rgb_data;
-        img_w = entry.square_thumb.width;
-        img_h = entry.square_thumb.height;
-        return true;
-    }
+
     if (db) {
         std::string hash = entry.content_hash;
         if (hash.empty() && !entry.filepath.empty()) {
@@ -418,23 +396,26 @@ static bool load_entry_cached_rgb(const ImageEntry& entry, DatabaseManager* db,
         }
         if (!hash.empty()) {
             std::vector<uint8_t> jpeg_bytes;
-            const int candidate_sizes[] = {512, 256, 128, 64};
+            const int candidate_sizes[] = {1024, 512, 256, 128, 64};
             for (int sz : candidate_sizes) {
-                std::string cand_key = hash + ":" + std::to_string(sz);
-                if (db->get_key_data_concurrent(cand_key, jpeg_bytes)) {
-                    int ch = 0;
-                    unsigned char* pix = stbi_load_from_memory(
-                        jpeg_bytes.data(), static_cast<int>(jpeg_bytes.size()), &img_w, &img_h, &ch, 3);
-                    if (pix) {
-                        raw_rgb.assign(pix, pix + img_w * img_h * 3);
-                        stbi_image_free(pix);
-                        return true;
+                if (db->get_thumbnail(hash, std::to_string(sz), jpeg_bytes)) {
+                    std::vector<uint8_t> db_rgb;
+                    int dw = 0, dh = 0;
+                    if (decode_jpeg_memory(jpeg_bytes.data(), jpeg_bytes.size(), db_rgb, dw, dh, false) &&
+                        dw > 0 && dh > 0) {
+                        if (std::max(dw, dh) > std::max(img_w, img_h)) {
+                            raw_rgb = std::move(db_rgb);
+                            img_w = dw;
+                            img_h = dh;
+                            meets_resolution = sufficient(img_w, img_h);
+                        }
+                        if (meets_resolution) return true;
                     }
                 }
             }
         }
     }
-    return false;
+    return !raw_rgb.empty();
 }
 
 std::vector<uint8_t> PDFGenerator::resize_image_to_fit(const uint8_t* pixels,
@@ -498,11 +479,13 @@ std::vector<uint8_t> PDFGenerator::render_preview_page(
     size_t page_index,
     int preview_w,
     int preview_h,
-    DatabaseManager* db)
+    DatabaseManager* db,
+    size_t* out_total_pages)
 {
+    if (out_total_pages) *out_total_pages = 1;
     if (preview_w <= 0 || preview_h <= 0) return {};
 
-    std::vector<uint8_t> preview_buf(preview_w * preview_h * 3, 255);
+    std::vector<uint8_t> preview_buf(static_cast<size_t>(preview_w) * preview_h * 3, 255);
 
     double page_w_in = options.effective_width_inches();
     double page_h_in = options.effective_height_inches();
@@ -516,7 +499,7 @@ std::vector<uint8_t> PDFGenerator::render_preview_page(
     int layout_h = static_cast<int>(options.layout_height_px() * scale);
 
     if (options.layout_type == LayoutEngine::LayoutType::JUSTIFIED) {
-        const auto& filtered = store.get_filtered_aspects(options.directory_filter);
+        auto filtered = store.get_filtered_aspects(options.directory_filter, options.deduplicate_flat_views);
         std::vector<std::pair<size_t, double>> indexed_aspects;
         indexed_aspects.reserve(filtered.size());
         for (const auto& [raw_idx, raw_ar] : filtered) {
@@ -527,7 +510,10 @@ std::vector<uint8_t> PDFGenerator::render_preview_page(
         std::vector<std::vector<Item>> boxes_per_page;
         auto indices_per_page = calculate_justified_pagination(indexed_aspects, boxes_per_page, options);
 
-        if (page_index >= boxes_per_page.size()) return preview_buf;
+        const size_t total_pages = std::max<size_t>(1, boxes_per_page.size());
+        if (out_total_pages) *out_total_pages = total_pages;
+        if (boxes_per_page.empty()) return preview_buf;
+        if (page_index >= boxes_per_page.size()) page_index = boxes_per_page.size() - 1;
 
         const auto& p_boxes = boxes_per_page[page_index];
         const auto& p_indices = indices_per_page[page_index];
@@ -544,7 +530,8 @@ std::vector<uint8_t> PDFGenerator::render_preview_page(
             const auto& entry = store.get(store_idx);
             std::vector<uint8_t> raw_rgb;
             int img_w = 0, img_h = 0;
-            if (load_entry_cached_rgb(entry, db, raw_rgb, img_w, img_h)) {
+            bool meets_res = false;
+            if (load_entry_cached_rgb(entry, db, bw, bh, false, raw_rgb, img_w, img_h, meets_res)) {
                 int rw = 0, rh = 0;
                 auto resized = resize_image_to_fit(raw_rgb.data(), img_w, img_h, bw, bh, &rw, &rh);
                 composite_image(preview_buf, preview_w, preview_h, resized, rw, rh, bx, by, bw, bh);
@@ -573,7 +560,8 @@ std::vector<uint8_t> PDFGenerator::render_preview_page(
             draw_rect(preview_buf, preview_w, preview_h, cx, cy, cw, ch, 1, 80, 80, 80);
             if (options.show_container_labels && !cbox.dir_name.empty() && cw > 30 && ch > 15) {
                 draw_filled_rect(preview_buf, preview_w, preview_h, cx + 1, cy + 1, cw - 2, 10, 50, 50, 50);
-                draw_text_simple(preview_buf, preview_w, preview_h, cx + 3, cy + 2, cbox.dir_name, 230, 230, 230, 1);
+                draw_text_simple(preview_buf, preview_w, preview_h, cx + 3, cy + 2,
+                                 cbox.dir_name, 230, 230, 230, 1, cx + cw - 3);
             }
         }
 
@@ -589,7 +577,8 @@ std::vector<uint8_t> PDFGenerator::render_preview_page(
             if (options.treemap_render_style == PDFTreemapRenderStyle::ALL_THUMBNAILS) {
                 std::vector<uint8_t> raw_rgb;
                 int img_w = 0, img_h = 0;
-                if (load_entry_cached_rgb(entry, db, raw_rgb, img_w, img_h)) {
+                bool meets_res = false;
+                if (load_entry_cached_rgb(entry, db, bw, bh, true, raw_rgb, img_w, img_h, meets_res)) {
                     int rw = 0, rh = 0;
                     auto resized = resize_image_to_fit(raw_rgb.data(), img_w, img_h, bw, bh, &rw, &rh);
                     composite_image(preview_buf, preview_w, preview_h, resized, rw, rh, bx, by, bw, bh);
@@ -628,18 +617,28 @@ bool PDFGenerator::generate_from_store(
 
     pdfimg::PDFDocument pdf;
 
-    int page_w = options.page_width_px();
-    int page_h = options.page_height_px();
-    if (page_w <= 0 || page_h <= 0 || uint64_t(page_w) * page_h > 75000000) return false;
-    int margin_px = options.page_margin_px();
-    int layout_w = options.layout_width_px();
-    int layout_h = options.layout_height_px();
+    const int page_w = options.page_width_px();
+    const int page_h = options.page_height_px();
+    if (page_w <= 0 || page_h <= 0 || options.exceeds_pixel_limit()) {
+        const std::string err = "Page resolution (" + std::to_string(page_w) + "x" + std::to_string(page_h) +
+                                ") exceeds the 75 MP raster limit. Lower DPI or choose a smaller paper size.";
+        if (progress_cb) progress_cb(0, 0, err);
+        std::cerr << "Error: " << err << std::endl;
+        return false;
+    }
 
-    unsigned int hw = std::thread::hardware_concurrency();
-    int num_threads = WorkPermit::limit();
+    const int margin_px = options.page_margin_px();
+    const int layout_w = options.layout_width_px();
+    const int layout_h = options.layout_height_px();
+    const pdfimg::CompressionType pdf_compression =
+        (options.compression == PDFCompression::FLATE)
+            ? pdfimg::CompressionType::Flate
+            : pdfimg::CompressionType::JPEG;
+
+    const int num_threads = WorkPermit::limit();
 
     if (options.layout_type == LayoutEngine::LayoutType::JUSTIFIED) {
-        const auto& filtered = store.get_filtered_aspects(options.directory_filter);
+        auto filtered = store.get_filtered_aspects(options.directory_filter, options.deduplicate_flat_views);
         if (progress_cb) {
             progress_cb(0, static_cast<int>(filtered.size()), "Calculating page layout...");
         }
@@ -659,13 +658,14 @@ bool PDFGenerator::generate_from_store(
         size_t total_images = indexed_aspects.size();
         std::atomic<size_t> global_rendered_images{0};
         std::mutex progress_mutex;
+        std::mutex composite_mutex;
 
         for (size_t p = 0; p < boxes_per_page.size(); ++p) {
             if (stop_requested && stop_requested->load(std::memory_order_relaxed)) {
                 return false;
             }
 
-            std::vector<uint8_t> page_buffer(page_w * page_h * 3, 255);
+            std::vector<uint8_t> page_buffer(static_cast<size_t>(page_w) * page_h * 3, 255);
             const auto& p_boxes = boxes_per_page[p];
             const auto& p_indices = indices_per_page[p];
             size_t page_item_count = p_boxes.size();
@@ -697,15 +697,16 @@ bool PDFGenerator::generate_from_store(
 
                         int bx = margin_px + static_cast<int>(box.l);
                         int by = margin_px + static_cast<int>(box.t);
-                        int bw = static_cast<int>(box.w);
-                        int bh = static_cast<int>(box.h);
+                        int bw = std::max(1, static_cast<int>(box.w));
+                        int bh = std::max(1, static_cast<int>(box.h));
 
                         std::vector<uint8_t> raw_rgb;
                         int img_w = 0, img_h = 0;
+                        bool meets_res = false;
 
-                        load_entry_cached_rgb(entry, db, raw_rgb, img_w, img_h);
+                        load_entry_cached_rgb(entry, db, bw, bh, false, raw_rgb, img_w, img_h, meets_res);
 
-                        if (raw_rgb.empty()) {
+                        if (!meets_res) {
                             FileStamp current;
                             if (entry.file_stamp.valid && (!read_file_stamp(entry.filepath, current) || current != entry.file_stamp)) {
                                 thread_cancelled = true;
@@ -713,17 +714,25 @@ bool PDFGenerator::generate_from_store(
                             }
                             auto decoded = decode_image(entry.filepath, std::clamp(bw, 1, 2048), std::clamp(bh, 1, 2048), stop_requested);
                             if (decoded) {
-                                img_w = decoded.width; img_h = decoded.height;
+                                img_w = decoded.width;
+                                img_h = decoded.height;
                                 raw_rgb = std::move(decoded.rgb);
                             }
                         }
 
+                        std::vector<uint8_t> resized;
+                        int rw = 0, rh = 0;
                         if (!raw_rgb.empty()) {
-                            int rw = 0, rh = 0;
-                            auto resized = resize_image_to_fit(raw_rgb.data(), img_w, img_h, bw, bh, &rw, &rh);
-                            composite_image(page_buffer, page_w, page_h, resized, rw, rh, bx, by, bw, bh);
-                        } else {
-                            draw_filled_rect(page_buffer, page_w, page_h, bx, by, bw, bh, 220, 220, 220);
+                            resized = resize_image_to_fit(raw_rgb.data(), img_w, img_h, bw, bh, &rw, &rh);
+                        }
+
+                        {
+                            std::lock_guard<std::mutex> lock(composite_mutex);
+                            if (!resized.empty()) {
+                                composite_image(page_buffer, page_w, page_h, resized, rw, rh, bx, by, bw, bh);
+                            } else {
+                                draw_filled_rect(page_buffer, page_w, page_h, bx, by, bw, bh, 220, 220, 220);
+                            }
                         }
 
                         size_t cur = ++global_rendered_images;
@@ -745,7 +754,8 @@ bool PDFGenerator::generate_from_store(
                 return false;
             }
 
-            pdf.add_image_page(page_buffer.data(), page_w, page_h, page_w * 3, true, pdfimg::CompressionType::Flate, options.page_dpi);
+            pdf.add_image_page(page_buffer.data(), page_w, page_h, page_w * 3, true,
+                               pdf_compression, options.page_dpi, options.jpeg_quality);
         }
     } else {
         // Treemap View
@@ -754,7 +764,7 @@ bool PDFGenerator::generate_from_store(
         }
 
         auto layout = calculate_treemap_layout(store, options);
-        std::vector<uint8_t> page_buffer(page_w * page_h * 3, 255);
+        std::vector<uint8_t> page_buffer(static_cast<size_t>(page_w) * page_h * 3, 255);
 
         if (options.treemap_render_style == PDFTreemapRenderStyle::CUSHION_TREEMAP) {
             draw_filled_rect(page_buffer, page_w, page_h, margin_px, margin_px, layout_w, layout_h, 20, 20, 20);
@@ -762,25 +772,38 @@ bool PDFGenerator::generate_from_store(
             draw_filled_rect(page_buffer, page_w, page_h, margin_px, margin_px, layout_w, layout_h, 30, 30, 30);
         }
 
-        // Draw containers
+        // Draw containers with DPI-scaled headers and clipped labels
+        const double dpi_scale = std::max(1.0, options.page_dpi / 96.0);
+        const int border_px = std::clamp(static_cast<int>(std::round(dpi_scale * 0.7)), 1, 4);
+        const int banner_h = std::clamp(static_cast<int>(std::round(18.0 * dpi_scale * 0.55)), 16, 46);
+        const int font_scale = std::clamp(static_cast<int>(std::round(dpi_scale * 0.65)), 1, 4);
+        const int min_label_w = 50 * font_scale;
+        const int min_label_h = banner_h + border_px * 2 + 6;
+
         for (const auto& cbox : layout.container_boxes) {
             int cx = margin_px + static_cast<int>(cbox.x);
             int cy = margin_px + static_cast<int>(cbox.y);
             int cw = static_cast<int>(cbox.w);
             int ch = static_cast<int>(cbox.h);
 
-            draw_rect(page_buffer, page_w, page_h, cx, cy, cw, ch, 2, 80, 80, 80);
-            if (options.show_container_labels && !cbox.dir_name.empty() && cw > 60 && ch > 24) {
-                int banner_h = std::clamp(static_cast<int>(options.page_dpi * 0.06), 14, 28);
-                draw_filled_rect(page_buffer, page_w, page_h, cx + 2, cy + 2, cw - 4, banner_h, 50, 50, 50);
-                int font_scale = std::max(1, static_cast<int>(options.page_dpi / 200.0));
-                draw_text_simple(page_buffer, page_w, page_h, cx + 5, cy + 4, cbox.dir_name, 240, 240, 240, font_scale);
+            draw_rect(page_buffer, page_w, page_h, cx, cy, cw, ch, border_px, 80, 80, 80);
+            if (options.show_container_labels && !cbox.dir_name.empty() && cw >= min_label_w && ch >= min_label_h) {
+                draw_filled_rect(page_buffer, page_w, page_h,
+                                 cx + border_px, cy + border_px,
+                                 cw - 2 * border_px, banner_h - border_px,
+                                 50, 50, 50);
+                int text_y = cy + border_px + std::max(1, (banner_h - border_px - 7 * font_scale) / 2);
+                draw_text_simple(page_buffer, page_w, page_h,
+                                 cx + border_px + 3 * font_scale, text_y,
+                                 cbox.dir_name, 240, 240, 240, font_scale,
+                                 cx + cw - border_px - 2);
             }
         }
 
         size_t total_boxes = layout.boxes.size();
         std::atomic<size_t> global_rendered_boxes{0};
         std::mutex progress_mutex;
+        std::mutex composite_mutex;
 
         int threads_to_use = std::min<int>(num_threads, static_cast<int>(total_boxes));
         if (threads_to_use < 1) threads_to_use = 1;
@@ -793,6 +816,7 @@ bool PDFGenerator::generate_from_store(
             workers.emplace_back([&, t, threads_to_use]() {
                 size_t start_i = (total_boxes * t) / threads_to_use;
                 size_t end_i = (total_boxes * (t + 1)) / threads_to_use;
+                std::vector<uint8_t> tile_buf;
 
                 for (size_t i = start_i; i < end_i; ++i) {
                     if ((stop_requested && stop_requested->load(std::memory_order_relaxed)) ||
@@ -806,49 +830,64 @@ bool PDFGenerator::generate_from_store(
                     const auto& box = layout.boxes[i];
                     int bx = margin_px + static_cast<int>(box.x);
                     int by = margin_px + static_cast<int>(box.y);
-                    int bw = static_cast<int>(box.w);
-                    int bh = static_cast<int>(box.h);
+                    int bw = std::max(1, static_cast<int>(box.w));
+                    int bh = std::max(1, static_cast<int>(box.h));
 
                     const auto& entry = store.get(box.image_index);
 
                     if (options.treemap_render_style == PDFTreemapRenderStyle::ALL_THUMBNAILS) {
                         std::vector<uint8_t> raw_rgb;
                         int img_w = 0, img_h = 0;
+                        bool meets_res = false;
 
-                        load_entry_cached_rgb(entry, db, raw_rgb, img_w, img_h);
+                        if (bw >= 4 && bh >= 4) {
+                            load_entry_cached_rgb(entry, db, bw, bh, true, raw_rgb, img_w, img_h, meets_res);
 
-                        if (raw_rgb.empty()) {
-                            FileStamp current;
-                            if (entry.file_stamp.valid && (!read_file_stamp(entry.filepath, current) || current != entry.file_stamp)) {
-                                thread_cancelled = true;
-                                return;
-                            }
-                            auto decoded = decode_image(entry.filepath, std::clamp(bw, 1, 2048), std::clamp(bh, 1, 2048), stop_requested);
-                            if (decoded) {
-                                img_w = decoded.width; img_h = decoded.height;
-                                raw_rgb = std::move(decoded.rgb);
+                            if (!meets_res) {
+                                FileStamp current;
+                                if (entry.file_stamp.valid && (!read_file_stamp(entry.filepath, current) || current != entry.file_stamp)) {
+                                    thread_cancelled = true;
+                                    return;
+                                }
+                                auto decoded = decode_image(entry.filepath, std::clamp(bw, 1, 2048), std::clamp(bh, 1, 2048), stop_requested);
+                                if (decoded) {
+                                    img_w = decoded.width;
+                                    img_h = decoded.height;
+                                    raw_rgb = std::move(decoded.rgb);
+                                }
                             }
                         }
 
+                        std::vector<uint8_t> resized;
+                        int rw = 0, rh = 0;
                         if (!raw_rgb.empty() && bw >= 4 && bh >= 4) {
-                            int rw = 0, rh = 0;
-                            auto resized = resize_image_to_fit(raw_rgb.data(), img_w, img_h, bw, bh, &rw, &rh);
+                            resized = resize_image_to_fit(raw_rgb.data(), img_w, img_h, bw, bh, &rw, &rh);
+                        }
+
+                        std::lock_guard<std::mutex> lock(composite_mutex);
+                        if (!resized.empty()) {
                             composite_image(page_buffer, page_w, page_h, resized, rw, rh, bx, by, bw, bh);
                         } else {
                             draw_filled_rect(page_buffer, page_w, page_h, bx, by, bw, bh, 200, 200, 200);
                         }
+                        draw_rect(page_buffer, page_w, page_h, bx, by, bw, bh, 1, 30, 30, 30);
                     } else if (options.treemap_render_style == PDFTreemapRenderStyle::CUSHION_TREEMAP) {
                         auto col = FileTypeColors::get_color_rgb(entry.filepath);
-                        draw_cushion(page_buffer, page_w, page_h, bx, by, bw, bh,
+                        tile_buf.resize(static_cast<size_t>(bw) * bh * 3);
+                        draw_cushion(tile_buf, bw, bh, 0, 0, bw, bh,
                                      box.x, box.y, box.w, box.h,
                                      box.cushion_ax, box.cushion_bx, box.cushion_ay, box.cushion_by,
                                      col.r, col.g, col.b);
+                        std::lock_guard<std::mutex> lock(composite_mutex);
+                        composite_image(page_buffer, page_w, page_h, tile_buf, bw, bh, bx, by, bw, bh);
+                        draw_rect(page_buffer, page_w, page_h, bx, by, bw, bh, 1, 30, 30, 30);
                     } else if (options.treemap_render_style == PDFTreemapRenderStyle::FILE_TYPE_COLORS) {
                         auto col = FileTypeColors::get_color_rgb(entry.filepath);
+                        std::lock_guard<std::mutex> lock(composite_mutex);
                         draw_filled_rect(page_buffer, page_w, page_h, bx, by, bw, bh,
                                          col.r, col.g, col.b);
+                        draw_rect(page_buffer, page_w, page_h, bx, by, bw, bh, 1, 30, 30, 30);
                     }
-                    draw_rect(page_buffer, page_w, page_h, bx, by, bw, bh, 1, 30, 30, 30);
 
                     size_t cur = ++global_rendered_boxes;
                     if (progress_cb && (cur % 25 == 0 || cur == total_boxes)) {
@@ -868,7 +907,8 @@ bool PDFGenerator::generate_from_store(
             return false;
         }
 
-        pdf.add_image_page(page_buffer.data(), page_w, page_h, page_w * 3, true, pdfimg::CompressionType::Flate, options.page_dpi);
+        pdf.add_image_page(page_buffer.data(), page_w, page_h, page_w * 3, true,
+                           pdf_compression, options.page_dpi, options.jpeg_quality);
     }
 
     if (progress_cb) {
@@ -891,6 +931,7 @@ bool PDFGenerator::generate_pdf(const std::vector<ImageInfo>& images, const std:
                                      images[i].file_size, images[i].file_timestamp);
         store.get(idx).content_hash = images[i].hash;
     }
+    store.ensure_duplicate_counts();
 
     timer.start("PDF Export");
     reporter.update_status("Rendering PDF pages...");

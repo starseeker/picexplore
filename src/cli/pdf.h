@@ -61,6 +61,11 @@ enum class PDFTreemapRenderStyle {
     FILE_TYPE_COLORS
 };
 
+enum class PDFCompression {
+    JPEG,
+    FLATE
+};
+
 // PDF and layout configuration options
 struct PDFOptions {
     PaperSize paper_size = PaperSize::LETTER;
@@ -94,6 +99,13 @@ struct PDFOptions {
     std::string root_directory = "";
     std::string directory_filter = "";
 
+    // Output encoding & filtering
+    PDFCompression compression = PDFCompression::JPEG; // DCTDecode by default
+    int jpeg_quality = 85;
+    bool deduplicate_flat_views = false;
+
+    static constexpr uint64_t MAX_PAGE_PIXELS = 75000000ULL;
+
     void set_paper_preset(PaperSize preset) {
         paper_size = preset;
         switch (preset) {
@@ -122,6 +134,9 @@ struct PDFOptions {
     int page_margin_px() const { return static_cast<int>(page_margin_inches * page_dpi); }
     int layout_width_px() const { return std::max(10, page_width_px() - (2 * page_margin_px())); }
     int layout_height_px() const { return std::max(10, page_height_px() - (2 * page_margin_px())); }
+    bool exceeds_pixel_limit() const {
+        return static_cast<uint64_t>(page_width_px()) * static_cast<uint64_t>(page_height_px()) > MAX_PAGE_PIXELS;
+    }
 };
 
 // PDF generator class
@@ -155,7 +170,8 @@ public:
         size_t page_index,
         int preview_w,
         int preview_h,
-        DatabaseManager* db = nullptr);
+        DatabaseManager* db = nullptr,
+        size_t* out_total_pages = nullptr);
 
 private:
     static std::vector<uint8_t> resize_image_to_fit(const uint8_t* pixels,
@@ -182,7 +198,8 @@ private:
                              uint8_t base_r, uint8_t base_g, uint8_t base_b);
 
     static void draw_text_simple(std::vector<uint8_t>& buffer, int buf_w, int buf_h,
-                                 int x, int y, const std::string& text, uint8_t r, uint8_t g, uint8_t b, int scale = 1);
+                                 int x, int y, const std::string& text, uint8_t r, uint8_t g, uint8_t b,
+                                 int scale = 1, int max_x = -1);
 };
 
 int run_headless_pdf(const std::string& pdf_path, const std::string& directory,

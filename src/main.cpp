@@ -5,6 +5,7 @@
 #include <FL/Fl.H>
 
 #include "cxxopts.hpp"
+#include "view_config.h"
 #include "gui/main_window.h"
 #include "gui/app_settings.h"
 #include "cli/cli_scan.h"
@@ -33,6 +34,8 @@ int main(int argc, char* argv[]) {
             ("orientation", "Page Orientation: portrait, landscape", cxxopts::value<std::string>()->default_value("portrait"))
             ("page-margin", "Page margin in inches", cxxopts::value<double>()->default_value("0.5"))
             ("dpi", "Print resolution DPI", cxxopts::value<double>()->default_value("300"))
+            ("compression", "PDF image compression: jpeg (DCTDecode, default), flate (lossless)", cxxopts::value<std::string>()->default_value("jpeg"))
+            ("deduplicate", "Deduplicate identical images in flat PDF layouts")
             ("no-container-labels", "Disable directory container banners and borders in hierarchical treemap")
             ("root-dir", "Root directory for hierarchical treemap", cxxopts::value<std::string>())
             ("row-height", "Target row height in pixels for justified PDF layout", cxxopts::value<int>()->default_value("150"))
@@ -132,57 +135,72 @@ int main(int argc, char* argv[]) {
             pdf_options.page_dpi = dpi;
 
             // Paper Size
-            std::string p_lower = paper_str;
-            std::transform(p_lower.begin(), p_lower.end(), p_lower.begin(), ::tolower);
-            if (p_lower == "legal") pdf_options.set_paper_preset(PaperSize::LEGAL);
+            const std::string p_lower = view_config::to_lower_ascii(paper_str);
+            if (p_lower == "letter") pdf_options.set_paper_preset(PaperSize::LETTER);
+            else if (p_lower == "legal") pdf_options.set_paper_preset(PaperSize::LEGAL);
             else if (p_lower == "tabloid") pdf_options.set_paper_preset(PaperSize::TABLOID);
             else if (p_lower == "a4") pdf_options.set_paper_preset(PaperSize::A4);
             else if (p_lower == "a3") pdf_options.set_paper_preset(PaperSize::A3);
             else if (p_lower == "a2") pdf_options.set_paper_preset(PaperSize::A2);
             else if (p_lower == "a1") pdf_options.set_paper_preset(PaperSize::A1);
-            else pdf_options.set_paper_preset(PaperSize::LETTER);
+            else {
+                std::cerr << "Error: Unknown --paper-size '" << paper_str
+                          << "' (expected: letter, legal, tabloid, a4, a3, a2, a1)" << std::endl;
+                return 1;
+            }
 
             // Orientation
-            std::string o_lower = orient_str;
-            std::transform(o_lower.begin(), o_lower.end(), o_lower.begin(), ::tolower);
-            if (o_lower == "landscape") pdf_options.orientation = PageOrientation::LANDSCAPE;
-            else pdf_options.orientation = PageOrientation::PORTRAIT;
+            const std::string o_lower = view_config::to_lower_ascii(orient_str);
+            if (o_lower == "portrait") pdf_options.orientation = PageOrientation::PORTRAIT;
+            else if (o_lower == "landscape") pdf_options.orientation = PageOrientation::LANDSCAPE;
+            else {
+                std::cerr << "Error: Unknown --orientation '" << orient_str
+                          << "' (expected: portrait, landscape)" << std::endl;
+                return 1;
+            }
 
             // Layout
-            std::string l_lower = layout_str;
-            std::transform(l_lower.begin(), l_lower.end(), l_lower.begin(), ::tolower);
-            if (l_lower == "treemap" || l_lower == "flat-treemap" || l_lower == "flat_treemap") {
-                pdf_options.layout_type = LayoutEngine::LayoutType::TREEMAP;
-            } else if (l_lower == "hierarchical-treemap" || l_lower == "hierarchical_treemap" || l_lower == "hierarchical" || l_lower == "hier" || l_lower == "hier-treemap") {
-                pdf_options.layout_type = LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP;
-            } else {
-                pdf_options.layout_type = LayoutEngine::LayoutType::JUSTIFIED;
+            if (!view_config::parse_layout_type(layout_str, pdf_options.layout_type)) {
+                std::cerr << "Error: Unknown --layout '" << layout_str
+                          << "' (expected: justified, treemap, hierarchical-treemap)" << std::endl;
+                return 1;
             }
 
             // Treemap Metric
-            std::string m_lower = metric_str;
-            std::transform(m_lower.begin(), m_lower.end(), m_lower.begin(), ::tolower);
-            if (m_lower == "pixel-area" || m_lower == "pixel_area" || m_lower == "area" || m_lower == "pixels") {
-                pdf_options.treemap_metric = LayoutEngine::TreemapMetric::PIXEL_AREA;
-            } else if (m_lower == "duplicate-count" || m_lower == "duplicate_count" || m_lower == "duplicates" || m_lower == "dupes") {
-                pdf_options.treemap_metric = LayoutEngine::TreemapMetric::DUPLICATE_COUNT;
-            } else if (m_lower == "equal-size" || m_lower == "equal_size" || m_lower == "equal") {
-                pdf_options.treemap_metric = LayoutEngine::TreemapMetric::EQUAL_SIZE;
-            } else {
-                pdf_options.treemap_metric = LayoutEngine::TreemapMetric::FILE_SIZE;
+            if (!view_config::parse_treemap_metric(metric_str, pdf_options.treemap_metric)) {
+                std::cerr << "Error: Unknown --metric '" << metric_str
+                          << "' (expected: file-size, pixel-area, duplicate-count, equal-size)" << std::endl;
+                return 1;
             }
 
             // Treemap Render Style
-            std::string s_lower = style_str;
-            std::transform(s_lower.begin(), s_lower.end(), s_lower.begin(), ::tolower);
-            if (s_lower == "cushion" || s_lower == "cushion-treemap" || s_lower == "cushion_treemap") {
+            const std::string s_lower = view_config::to_lower_ascii(style_str);
+            if (s_lower == "thumbnails" || s_lower == "all-thumbnails" || s_lower == "all_thumbnails") {
+                pdf_options.treemap_render_style = PDFTreemapRenderStyle::ALL_THUMBNAILS;
+            } else if (s_lower == "cushion" || s_lower == "cushion-treemap" || s_lower == "cushion_treemap") {
                 pdf_options.treemap_render_style = PDFTreemapRenderStyle::CUSHION_TREEMAP;
             } else if (s_lower == "file-type-colors" || s_lower == "file_type_colors" || s_lower == "colors" || s_lower == "color") {
                 pdf_options.treemap_render_style = PDFTreemapRenderStyle::FILE_TYPE_COLORS;
             } else {
-                pdf_options.treemap_render_style = PDFTreemapRenderStyle::ALL_THUMBNAILS;
+                std::cerr << "Error: Unknown --style '" << style_str
+                          << "' (expected: thumbnails, cushion, file-type-colors)" << std::endl;
+                return 1;
             }
 
+            // Compression
+            const std::string comp_str = result["compression"].as<std::string>();
+            const std::string c_lower = view_config::to_lower_ascii(comp_str);
+            if (c_lower == "jpeg" || c_lower == "jpg" || c_lower == "dct" || c_lower == "dctdecode") {
+                pdf_options.compression = PDFCompression::JPEG;
+            } else if (c_lower == "flate" || c_lower == "flatedecode" || c_lower == "lossless" || c_lower == "zlib") {
+                pdf_options.compression = PDFCompression::FLATE;
+            } else {
+                std::cerr << "Error: Unknown --compression '" << comp_str
+                          << "' (expected: jpeg, flate)" << std::endl;
+                return 1;
+            }
+
+            pdf_options.deduplicate_flat_views = (result.count("deduplicate") > 0);
             pdf_options.show_container_labels = (result.count("no-container-labels") == 0);
             InputSelection pdf_sel;
             if (!raw_inputs.empty() || no_recurse) {
@@ -193,7 +211,7 @@ int main(int argc, char* argv[]) {
                 }
             }
             if (result.count("root-dir")) {
-                pdf_options.root_directory = result["root-dir"].as<std::string>();
+                pdf_options.root_directory = normalize_path(result["root-dir"].as<std::string>());
             } else {
                 pdf_options.root_directory = pdf_sel.root_directory;
             }

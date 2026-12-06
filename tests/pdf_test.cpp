@@ -93,6 +93,41 @@ void test_justified_pagination() {
         }
     }
 
+    // Verify vertical spacing (options.margin) is preserved between consecutive rows on a page
+    {
+        bool checked_row_gap = false;
+        for (const auto& page : padded_boxes) {
+            for (size_t i = 1; i < page.size(); ++i) {
+                if (page[i].t > page[i - 1].t + 1.0) {
+                    const double gap = page[i].t - (page[i - 1].t + page[i - 1].h);
+                    assert(std::abs(gap - options.margin) <= 1e-2);
+                    checked_row_gap = true;
+                    break;
+                }
+            }
+            if (checked_row_gap) break;
+        }
+        assert(checked_row_gap && "Expected multi-row page to verify vertical row gap");
+    }
+
+    // Verify deduplicate_flat_views removes duplicate hashes from flat PDF treemap
+    {
+        ImageStore dup_store;
+        size_t a = dup_store.add_image("/tmp/test_dir/a.jpg", 1.5, 600, 400, 10000, 1700000000);
+        size_t b = dup_store.add_image("/tmp/test_dir/b.jpg", 1.5, 600, 400, 10000, 1700000000);
+        size_t c = dup_store.add_image("/tmp/test_dir/c.jpg", 1.5, 600, 400, 10000, 1700000000);
+        dup_store.get(a).content_hash = "same_hash";
+        dup_store.get(b).content_hash = "same_hash";
+        dup_store.get(c).content_hash = "other_hash";
+
+        PDFOptions d_opts = options;
+        d_opts.layout_type = LayoutEngine::LayoutType::TREEMAP;
+        d_opts.deduplicate_flat_views = false;
+        assert(PDFGenerator::calculate_treemap_layout(dup_store, d_opts).boxes.size() == 3);
+        d_opts.deduplicate_flat_views = true;
+        assert(PDFGenerator::calculate_treemap_layout(dup_store, d_opts).boxes.size() == 2);
+    }
+
     // Verify directory_filter restricts flat treemap and justified layouts
     PDFOptions filtered_opts = options;
     filtered_opts.layout_type = LayoutEngine::LayoutType::TREEMAP;
@@ -117,7 +152,7 @@ void test_pdf_document_generation() {
     std::string tmp_dir = fs::temp_directory_path().string() + "/picexplore_pdf_tests";
     fs::create_directories(tmp_dir);
 
-    // 1. Test Justified Grid PDF
+    // 1. Test Justified Grid PDF (default DCTDecode + required /Parent reference)
     {
         std::string pdf_path = tmp_dir + "/test_justified.pdf";
         PDFOptions options;
@@ -131,13 +166,39 @@ void test_pdf_document_generation() {
         assert(fs::exists(pdf_path));
         assert(fs::file_size(pdf_path) > 1000);
 
-        // Verify PDF Magic header and FlateDecode stream filter
+        // Verify PDF Magic header, default DCTDecode filter, and required /Parent entry in /Page
         std::ifstream f(pdf_path, std::ios::binary);
         std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        assert(content.rfind("%PDF", 0) == 0);
-        assert(content.find("/Filter /FlateDecode") != std::string::npos);
+        assert(content.rfind("%PDF-1.4", 0) == 0);
+        assert(content.find("/Filter /DCTDecode") != std::string::npos);
+        assert(content.find("/Type /Page /Parent 1 0 R") != std::string::npos);
+        assert(content.find("/Type /Catalog /Pages 1 0 R") != std::string::npos);
         assert(fs::file_size(pdf_path) < 500000);
-        std::cout << "  Justified PDF exported successfully (" << fs::file_size(pdf_path) << " bytes)." << std::endl;
+        std::cout << "  Justified PDF (DCTDecode) exported successfully (" << fs::file_size(pdf_path) << " bytes)." << std::endl;
+    }
+
+    // 1b. Test Explicit FlateDecode compression & pixel-limit rejection
+    {
+        std::string pdf_path = tmp_dir + "/test_justified_flate.pdf";
+        PDFOptions options;
+        options.set_paper_preset(PaperSize::LETTER);
+        options.page_dpi = 150.0;
+        options.layout_type = LayoutEngine::LayoutType::JUSTIFIED;
+        options.row_height = 140;
+        options.compression = PDFCompression::FLATE;
+
+        bool ok = generator.generate_from_store(store, pdf_path, options);
+        assert(ok);
+        std::ifstream f(pdf_path, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        assert(content.find("/Filter /FlateDecode") != std::string::npos);
+        assert(content.find("/Type /Page /Parent 1 0 R") != std::string::npos);
+
+        PDFOptions huge_opts;
+        huge_opts.set_paper_preset(PaperSize::A1);
+        huge_opts.page_dpi = 600.0;
+        assert(huge_opts.exceeds_pixel_limit());
+        assert(!generator.generate_from_store(store, tmp_dir + "/huge.pdf", huge_opts));
     }
 
     // 2. Test Flat Treemap PDF (Thumbnails & Cushion)
@@ -221,9 +282,12 @@ void test_pdf_document_generation() {
         DatabaseManager db;
         assert(db.open(tmp_dir + "/preview_cache.db"));
         auto thumb_jpeg = encode_jpeg(lentry.decoded.rgb_data.data(), 64, 64, 95);
-        assert(db.begin_transaction());
-        assert(db.store_key_data("hash_large:256", thumb_jpeg));
-        assert(db.commit_transaction());
+        {
+            DatabaseManager::WriteTransaction tx(db);
+            assert(tx);
+            assert(tx.store_thumbnail("hash_large", "256", thumb_jpeg));
+            assert(tx.commit());
+        }
 
         ImageStore snap = large_store.snapshot();
         assert(snap.get(lidx).decoded.rgb_data.empty());

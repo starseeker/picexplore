@@ -48,6 +48,8 @@
 #include <memory>
 #include <stdexcept>
 #include <fstream>
+#include <iomanip>
+#include <locale>
 #include <sstream>
 #include <cstdint>
 #include <algorithm>
@@ -156,9 +158,10 @@ public:
 // JPEG compressor using shared libjpeg encoder
 class JPEGCompressor : public ImageCompressor {
 public:
+    explicit JPEGCompressor(int quality = 85) : quality_(std::clamp(quality, 1, 100)) {}
+
     std::unique_ptr<ImageData> compress(const uint8_t* raw_data, int width, int height,
                                         int stride, bool is_rgb) override {
-        const int bytes_per_pixel = is_rgb ? 3 : 1;
         std::vector<uint8_t> rgb_data;
         const uint8_t* rgb_ptr = raw_data;
 
@@ -180,7 +183,7 @@ public:
             rgb_ptr = rgb_data.data();
         }
 
-        auto jpeg_bytes = encode_jpeg(rgb_ptr, width, height, 85);
+        auto jpeg_bytes = encode_jpeg(rgb_ptr, width, height, quality_);
         if (jpeg_bytes.empty()) {
             throw PDFException("JPEG compression failed");
         }
@@ -188,6 +191,9 @@ public:
         return std::make_unique<ImageData>(std::move(jpeg_bytes), width, height,
                                            true, CompressionType::JPEG, " /Filter /DCTDecode");
     }
+
+private:
+    int quality_ = 85;
 };
 
 // No compression compressor (identity)
@@ -214,11 +220,22 @@ public:
 // PDF Document class
 class PDFDocument {
 private:
+    static constexpr int PAGES_OBJ_ID = 1;
+    static constexpr int CATALOG_OBJ_ID = 2;
+
     std::vector<uint8_t> data_;
-    std::vector<size_t> object_offsets_;
+    std::vector<size_t> object_offsets_; // Indexed by (obj_id - 1) for strict xref order
     std::vector<int> page_objects_;
     size_t xref_offset_;
     int next_object_id_;
+    bool finalized_ = false;
+
+    static std::string format_real(double v, int precision = 2) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss << std::fixed << std::setprecision(precision) << v;
+        return oss.str();
+    }
 
     void reserve_capacity(size_t additional_size) {
         if (data_.capacity() < data_.size() + additional_size) {
@@ -235,7 +252,6 @@ private:
         va_list args;
         va_start(args, format);
 
-        // Calculate required size
         va_list args_copy;
         va_copy(args_copy, args);
         int size = vsnprintf(nullptr, 0, format, args_copy);
@@ -246,28 +262,30 @@ private:
             throw PDFException("Format string error");
         }
 
-        // Format the string
         std::vector<char> buffer(size + 1);
         vsnprintf(buffer.data(), buffer.size(), format, args);
         va_end(args);
 
-        // Append to data
         append_string(std::string(buffer.data(), size));
     }
 
-    void add_object_offset() {
-        object_offsets_.push_back(data_.size());
+    void set_object_offset(int obj_id) {
+        if (obj_id <= 0) return;
+        const size_t idx = static_cast<size_t>(obj_id - 1);
+        if (object_offsets_.size() <= idx) {
+            object_offsets_.resize(idx + 1, 0);
+        }
+        object_offsets_[idx] = data_.size();
     }
 
 public:
-    PDFDocument() : xref_offset_(0), next_object_id_(1) {
+    PDFDocument() : xref_offset_(0), next_object_id_(CATALOG_OBJ_ID + 1) {
         data_.reserve(4096);
-        object_offsets_.reserve(32);
+        object_offsets_.assign(CATALOG_OBJ_ID, 0);
         page_objects_.reserve(16);
 
-        // PDF header
-        const std::string header = "%PDF-1.4\n";
-        append_string(header);
+        // PDF 1.4 header + binary comment marker per PDF spec
+        append_string("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
     }
 
     // Disable copy constructor and assignment (move-only class)
@@ -283,6 +301,8 @@ public:
         // PDF units: 1/72 inch
         const double page_width = image_data.width() * 72.0 / dpi;
         const double page_height = image_data.height() * 72.0 / dpi;
+        const std::string w_str = format_real(page_width, 2);
+        const std::string h_str = format_real(page_height, 2);
 
         // Assign object IDs
         const int img_obj = next_object_id_++;
@@ -290,7 +310,7 @@ public:
         const int page_obj = next_object_id_++;
 
         // Add image object
-        add_object_offset();
+        set_object_offset(img_obj);
         append_formatted("%d 0 obj\n", img_obj);
         append_formatted("<< /Type /XObject /Subtype /Image /Width %d /Height %d "
                         "/ColorSpace /Device%s /BitsPerComponent 8%s /Length %zu >>\nstream\n",
@@ -303,22 +323,23 @@ public:
         data_.insert(data_.end(), image_data.data().begin(), image_data.data().end());
         append_string("\nendstream\nendobj\n");
 
-        // Add content stream
+        // Add content stream (locale-independent decimal formatting)
         std::ostringstream content_stream;
-        content_stream << "q\n" << page_width << " 0 0 " << page_height << " 0 0 cm\n/Im0 Do\nQ\n";
+        content_stream.imbue(std::locale::classic());
+        content_stream << "q\n" << w_str << " 0 0 " << h_str << " 0 0 cm\n/Im0 Do\nQ\n";
         const std::string content_str = content_stream.str();
 
-        add_object_offset();
+        set_object_offset(content_obj);
         append_formatted("%d 0 obj\n<< /Length %zu >>\nstream\n", content_obj, content_str.size());
         append_string(content_str);
         append_string("endstream\nendobj\n");
 
-        // Add page object
-        add_object_offset();
+        // Add page object (includes required /Parent reference per PDF 1.4 spec)
+        set_object_offset(page_obj);
         append_formatted("%d 0 obj\n"
-                        "<< /Type /Page /MediaBox [0 0 %.2f %.2f] "
+                        "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %s %s] "
                         "/Contents %d 0 R /Resources << /XObject <</Im0 %d 0 R>> >> >>\nendobj\n",
-                        page_obj, page_width, page_height, content_obj, img_obj);
+                        page_obj, PAGES_OBJ_ID, w_str.c_str(), h_str.c_str(), content_obj, img_obj);
 
         page_objects_.push_back(page_obj);
     }
@@ -326,7 +347,7 @@ public:
     // Add an image page from raw image data with specified compression
     void add_image_page(const uint8_t* raw_data, int width, int height, int stride,
                        bool is_rgb, CompressionType compression = CompressionType::None,
-                       double dpi = 72.0) {
+                       double dpi = 72.0, int jpeg_quality = 85) {
         std::unique_ptr<ImageCompressor> compressor;
 
         switch (compression) {
@@ -334,7 +355,7 @@ public:
                 compressor = std::make_unique<FlateCompressor>();
                 break;
             case CompressionType::JPEG:
-                compressor = std::make_unique<JPEGCompressor>();
+                compressor = std::make_unique<JPEGCompressor>(jpeg_quality);
                 break;
             case CompressionType::None:
             default:
@@ -349,10 +370,10 @@ public:
     // Save PDF to file
     bool save(const std::string& filename) {
         try {
-            // Complete the PDF structure
-            finalize_pdf();
+            if (!finalized_) {
+                finalize_pdf();
+            }
 
-            // Write to file
             std::ofstream file(filename, std::ios::binary);
             if (!file) {
                 return false;
@@ -371,33 +392,30 @@ private:
             throw PDFException("No pages added to PDF");
         }
 
-        // Assign object IDs for Pages and Catalog
-        const int pages_obj = next_object_id_++;
-        const int catalog_obj = next_object_id_++;
-
-        // Add Pages object
-        add_object_offset();
-        append_formatted("%d 0 obj\n<< /Type /Pages /Kids [", pages_obj);
+        // Emit reserved Pages object (ID 1)
+        set_object_offset(PAGES_OBJ_ID);
+        append_formatted("%d 0 obj\n<< /Type /Pages /Kids [", PAGES_OBJ_ID);
         for (int page_obj : page_objects_) {
             append_formatted("%d 0 R ", page_obj);
         }
         append_formatted("] /Count %zu >>\nendobj\n", page_objects_.size());
 
-        // Add Catalog object
-        add_object_offset();
+        // Emit reserved Catalog object (ID 2)
+        set_object_offset(CATALOG_OBJ_ID);
         append_formatted("%d 0 obj\n<< /Type /Catalog /Pages %d 0 R >>\nendobj\n",
-                        catalog_obj, pages_obj);
+                        CATALOG_OBJ_ID, PAGES_OBJ_ID);
 
-        // Add xref table
+        // Emit xref table in ascending object-ID order (0..N)
         xref_offset_ = data_.size();
         append_formatted("xref\n0 %zu\n0000000000 65535 f \n", object_offsets_.size() + 1);
         for (size_t offset : object_offsets_) {
             append_formatted("%010zu 00000 n \n", offset);
         }
 
-        // Add trailer
+        // Emit trailer
         append_formatted("trailer\n<< /Size %zu /Root %d 0 R >>\nstartxref\n%zu\n%%EOF\n",
-                        object_offsets_.size() + 1, catalog_obj, xref_offset_);
+                        object_offsets_.size() + 1, CATALOG_OBJ_ID, xref_offset_);
+        finalized_ = true;
     }
 };
 

@@ -60,7 +60,9 @@ public:
                                               const std::string& current_filter_dir,
                                               double viewport_width,
                                               double viewport_height,
-                                              double item_padding = 1.5);
+                                              double item_padding = 1.5,
+                                              double container_margin = 3.0,
+                                              double header_height = 18.0);
 
     // Incremental append (Justified)
     LayoutResult append(const std::vector<std::pair<size_t,double>>& indexed_aspects);

@@ -82,7 +82,9 @@ LayoutEngine::LayoutResult LayoutEngine::compute_hierarchical_treemap(const std:
                                                                      const std::string& current_filter_dir,
                                                                      double viewport_width,
                                                                      double viewport_height,
-                                                                     double item_padding) {
+                                                                     double item_padding,
+                                                                     double container_margin,
+                                                                     double header_height) {
     LayoutResult result;
     result.layout_type = LayoutType::HIERARCHICAL_TREEMAP;
     result.total_height = viewport_height;
@@ -91,7 +93,9 @@ LayoutEngine::LayoutResult LayoutEngine::compute_hierarchical_treemap(const std:
         return result;
     }
 
-    auto hres = HierarchicalTreemap::compute(items, base_root_dir, current_filter_dir, 0.0, 0.0, viewport_width, viewport_height, item_padding);
+    auto hres = HierarchicalTreemap::compute(items, base_root_dir, current_filter_dir,
+                                             0.0, 0.0, viewport_width, viewport_height,
+                                             item_padding, container_margin, header_height);
     result.boxes.reserve(hres.boxes.size());
     for (const auto& tb : hres.boxes) {
         result.boxes.push_back({tb.id, tb.x, tb.y, tb.w, tb.h, tb.cushion_ax, tb.cushion_bx, tb.cushion_ay, tb.cushion_by});

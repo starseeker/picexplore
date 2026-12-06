@@ -43,26 +43,6 @@ PDFPreviewWidget::~PDFPreviewWidget() {}
 void PDFPreviewWidget::update_preview(const ImageStore& store, const PDFOptions& options, size_t page_index, DatabaseManager* db) {
     current_page_ = page_index;
 
-    // Calculate total pages
-    if (options.layout_type == LayoutEngine::LayoutType::JUSTIFIED) {
-        const auto& filtered = store.get_filtered_aspects(options.directory_filter);
-        std::vector<std::pair<size_t, double>> indexed_aspects;
-        indexed_aspects.reserve(filtered.size());
-        for (const auto& [raw_idx, raw_ar] : filtered) {
-            double ar = (raw_ar > 0.0) ? raw_ar : 1.0;
-            indexed_aspects.push_back({raw_idx, ar});
-        }
-        std::vector<std::vector<Item>> boxes_per_page;
-        PDFGenerator::calculate_justified_pagination(indexed_aspects, boxes_per_page, options);
-        total_pages_ = std::max<size_t>(1, boxes_per_page.size());
-    } else {
-        total_pages_ = 1;
-    }
-
-    if (current_page_ >= total_pages_) {
-        current_page_ = total_pages_ - 1;
-    }
-
     // Determine preview sheet rectangle fitting within widget bounds with padding
     int avail_w = w() - 40;
     int avail_h = h() - 40;
@@ -87,7 +67,15 @@ void PDFPreviewWidget::update_preview(const ImageStore& store, const PDFOptions&
 
     prev_img_w_ = sheet_w_;
     prev_img_h_ = sheet_h_;
-    preview_buf_ = PDFGenerator::render_preview_page(store, options, current_page_, prev_img_w_, prev_img_h_, db);
+
+    // Compute pagination + render preview in a single pass.
+    size_t computed_total_pages = 1;
+    preview_buf_ = PDFGenerator::render_preview_page(
+        store, options, current_page_, prev_img_w_, prev_img_h_, db, &computed_total_pages);
+    total_pages_ = std::max<size_t>(1, computed_total_pages);
+    if (current_page_ >= total_pages_) {
+        current_page_ = total_pages_ - 1;
+    }
 
     redraw();
 }
@@ -137,7 +125,8 @@ PDFExportDialog::PDFExportDialog(int w, int h, const char* title,
                                  LayoutEngine::LayoutType initial_layout,
                                  LayoutEngine::TreemapMetric initial_metric,
                                  const std::string& root_dir,
-                                 const std::string& dir_filter)
+                                 const std::string& dir_filter,
+                                 bool deduplicate_flat_views)
     : Fl_Double_Window(w, h, title),
       store_(store.snapshot()),
       db_path_(db_path)
@@ -150,6 +139,8 @@ PDFExportDialog::PDFExportDialog(int w, int h, const char* title,
     options_.treemap_metric = initial_metric;
     options_.root_directory = root_dir;
     options_.directory_filter = dir_filter;
+    options_.deduplicate_flat_views = deduplicate_flat_views;
+    options_.compression = PDFCompression::JPEG;
     options_.set_paper_preset(PaperSize::LETTER);
     options_.orientation = PageOrientation::PORTRAIT;
     options_.page_dpi = 300.0;
@@ -166,7 +157,7 @@ PDFExportDialog::PDFExportDialog(int w, int h, const char* title,
 
 PDFExportDialog::~PDFExportDialog() {
     Fl::remove_timeout(timer_cb, this);
-    cancel_export();
+    cancel_export(true);
 }
 
 void PDFExportDialog::setup_ui() {
@@ -242,7 +233,16 @@ void PDFExportDialog::setup_ui() {
     choice_dpi_->add("600 DPI (High Resolution)");
     choice_dpi_->value(1);
     choice_dpi_->callback(on_control_changed, this);
-    ly += 42;
+    ly += 34;
+
+    // Compression
+    choice_compression_ = new Fl_Choice(lx + 120, ly, lw - 120, 26, "Compression:");
+    choice_compression_->labelcolor(FL_WHITE);
+    choice_compression_->add("JPEG / DCTDecode (Compact)");
+    choice_compression_->add("Flate / Lossless (Large)");
+    choice_compression_->value(0);
+    choice_compression_->callback(on_control_changed, this);
+    ly += 40;
 
     // --- Mode-Specific Groups ---
     // 1. Justified Layout Group
@@ -421,6 +421,11 @@ void PDFExportDialog::sync_options_from_ui() {
         case 2: options_.page_dpi = 600.0; break;
     }
 
+    // 5b. Compression
+    options_.compression = (choice_compression_ && choice_compression_->value() == 1)
+        ? PDFCompression::FLATE
+        : PDFCompression::JPEG;
+
     // 6. Justified Parameters
     options_.row_height = static_cast<int>(slider_row_height_->value());
     options_.margin = static_cast<int>(slider_spacing_->value());
@@ -444,38 +449,86 @@ void PDFExportDialog::sync_options_from_ui() {
     options_.show_container_labels = (check_container_labels_->value() != 0);
 }
 
+void PDFExportDialog::set_controls_active(bool active) {
+    auto apply = [active](Fl_Widget* w) {
+        if (!w) return;
+        if (active) w->activate();
+        else w->deactivate();
+    };
+    apply(choice_layout_mode_);
+    apply(choice_paper_size_);
+    apply(choice_orientation_);
+    apply(choice_margins_);
+    apply(choice_dpi_);
+    apply(choice_compression_);
+    apply(group_justified_);
+    apply(group_treemap_);
+    if (!active) {
+        apply(btn_prev_page_);
+        apply(btn_next_page_);
+    } else if (options_.layout_type == LayoutEngine::LayoutType::JUSTIFIED) {
+        if (current_page_index_ > 0) btn_prev_page_->activate();
+        else btn_prev_page_->deactivate();
+        if (current_page_index_ + 1 < total_pages_) btn_next_page_->activate();
+        else btn_next_page_->deactivate();
+    }
+}
+
 void PDFExportDialog::refresh_preview() {
     DatabaseManager* db_ptr = preview_db_.is_open() ? &preview_db_ : nullptr;
     preview_widget_->update_preview(store_, options_, current_page_index_, db_ptr);
     total_pages_ = preview_widget_->total_pages();
     current_page_index_ = preview_widget_->current_page();
 
+    const size_t filtered_count =
+        (options_.layout_type == LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP)
+            ? store_.size()
+            : store_.get_filtered_aspects(options_.directory_filter, options_.deduplicate_flat_views).size();
+
     // Update Page Navigation Label
     if (options_.layout_type == LayoutEngine::LayoutType::JUSTIFIED) {
         std::string nav_str = "Page " + std::to_string(current_page_index_ + 1) + " of " + std::to_string(total_pages_);
         label_page_nav_->copy_label(nav_str.c_str());
-        btn_prev_page_->activate();
-        btn_next_page_->activate();
-        if (current_page_index_ == 0) btn_prev_page_->deactivate();
-        if (current_page_index_ + 1 >= total_pages_) btn_next_page_->deactivate();
+        if (!export_running_) {
+            btn_prev_page_->activate();
+            btn_next_page_->activate();
+            if (current_page_index_ == 0) btn_prev_page_->deactivate();
+            if (current_page_index_ + 1 >= total_pages_) btn_next_page_->deactivate();
+        }
 
         std::string summary_str = "Total Pages: " + std::to_string(total_pages_) +
-                                  " | Total Images: " + std::to_string(store_.size());
+                                  " | Images: " + std::to_string(filtered_count);
         label_page_summary_->copy_label(summary_str.c_str());
     } else {
-        std::string summary_str = "Single-Page Treemap Document | Images: " + std::to_string(store_.size());
+        std::string summary_str = "Single-Page Treemap | Images: " + std::to_string(filtered_count);
         label_page_summary_->copy_label(summary_str.c_str());
+    }
+
+    if (!export_running_) {
+        if (options_.exceeds_pixel_limit()) {
+            std::string warn = "Page size (" + std::to_string(options_.page_width_px()) + "x" +
+                               std::to_string(options_.page_height_px()) +
+                               ") exceeds 75 MP limit — lower DPI or paper size.";
+            label_status_->copy_label(warn.c_str());
+            btn_export_->deactivate();
+        } else {
+            label_status_->copy_label("Ready to export.");
+            btn_export_->activate();
+        }
+        label_status_->redraw();
     }
 }
 
 void PDFExportDialog::on_control_changed(Fl_Widget*, void* data) {
     auto* self = static_cast<PDFExportDialog*>(data);
+    if (self->export_running_) return;
     self->sync_options_from_ui();
     self->refresh_preview();
 }
 
 void PDFExportDialog::on_prev_page(Fl_Widget*, void* data) {
     auto* self = static_cast<PDFExportDialog*>(data);
+    if (self->export_running_) return;
     if (self->current_page_index_ > 0) {
         self->current_page_index_--;
         self->refresh_preview();
@@ -484,6 +537,7 @@ void PDFExportDialog::on_prev_page(Fl_Widget*, void* data) {
 
 void PDFExportDialog::on_next_page(Fl_Widget*, void* data) {
     auto* self = static_cast<PDFExportDialog*>(data);
+    if (self->export_running_) return;
     if (self->current_page_index_ + 1 < self->total_pages_) {
         self->current_page_index_++;
         self->refresh_preview();
@@ -492,7 +546,7 @@ void PDFExportDialog::on_next_page(Fl_Widget*, void* data) {
 
 void PDFExportDialog::on_export_clicked(Fl_Widget*, void* data) {
     auto* self = static_cast<PDFExportDialog*>(data);
-    if (self->export_running_) return;
+    if (self->export_running_ || self->options_.exceeds_pixel_limit()) return;
 
     const char* save_path = fl_file_chooser("Save PDF Export", "*.pdf", "picexplore_export.pdf");
     if (!save_path || strlen(save_path) == 0) return;
@@ -503,7 +557,7 @@ void PDFExportDialog::on_export_clicked(Fl_Widget*, void* data) {
 void PDFExportDialog::on_cancel_clicked(Fl_Widget*, void* data) {
     auto* self = static_cast<PDFExportDialog*>(data);
     if (self->export_running_) {
-        self->cancel_export();
+        self->cancel_export(false);
     }
     self->hide();
 }
@@ -538,7 +592,10 @@ void PDFExportDialog::poll_export_progress() {
             export_thread_.join();
         }
         export_running_ = false;
-        btn_export_->activate();
+        set_controls_active(true);
+        if (!options_.exceeds_pixel_limit()) {
+            btn_export_->activate();
+        }
         btn_close_->label("Close");
 
         if (progress_.success.load()) {
@@ -546,7 +603,7 @@ void PDFExportDialog::poll_export_progress() {
             label_status_->copy_label("PDF Export complete!");
         } else if (export_stop_requested_.load()) {
             label_status_->copy_label("PDF Export cancelled.");
-        } else {
+        } else if (msg.empty()) {
             label_status_->copy_label("PDF Export failed.");
         }
         progress_bar_->redraw();
@@ -572,6 +629,7 @@ void PDFExportDialog::start_export(const std::string& output_path) {
     progress_bar_->redraw();
     label_status_->copy_label("Starting PDF export...");
     label_status_->redraw();
+    set_controls_active(false);
     btn_export_->deactivate();
     btn_close_->label("Cancel");
     Fl::flush();
@@ -604,16 +662,21 @@ void PDFExportDialog::start_export(const std::string& output_path) {
     });
 }
 
-void PDFExportDialog::cancel_export() {
+void PDFExportDialog::cancel_export(bool from_dtor) {
     if (export_running_) {
         export_stop_requested_ = true;
-        label_status_->copy_label("Cancelling PDF export...");
-        label_status_->redraw();
-        Fl::flush();
+        if (!from_dtor) {
+            label_status_->copy_label("Cancelling PDF export...");
+            label_status_->redraw();
+            Fl::flush();
+        }
         if (export_thread_.joinable()) {
             export_thread_.join();
         }
         export_running_ = false;
+        if (!from_dtor) {
+            set_controls_active(true);
+        }
     }
 }
 
@@ -622,11 +685,13 @@ void PDFExportDialog::show_dialog(const ImageStore& store,
                                   LayoutEngine::LayoutType initial_layout,
                                   LayoutEngine::TreemapMetric initial_metric,
                                   const std::string& root_dir,
-                                  const std::string& dir_filter) {
+                                  const std::string& dir_filter,
+                                  bool deduplicate_flat_views) {
     PDFExportDialog* dlg = new PDFExportDialog(920, 640, "Export as PDF",
                                                store, db_path,
                                                initial_layout, initial_metric,
-                                               root_dir, dir_filter);
+                                               root_dir, dir_filter,
+                                               deduplicate_flat_views);
     dlg->set_modal();
     dlg->show();
     while (dlg->shown()) {

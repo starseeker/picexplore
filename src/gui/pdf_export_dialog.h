@@ -76,7 +76,8 @@ public:
                     LayoutEngine::LayoutType initial_layout,
                     LayoutEngine::TreemapMetric initial_metric,
                     const std::string& root_dir,
-                    const std::string& dir_filter);
+                    const std::string& dir_filter,
+                    bool deduplicate_flat_views = false);
     ~PDFExportDialog() override;
 
     static void show_dialog(const ImageStore& store,
@@ -84,14 +85,16 @@ public:
                             LayoutEngine::LayoutType initial_layout,
                             LayoutEngine::TreemapMetric initial_metric,
                             const std::string& root_dir,
-                            const std::string& dir_filter);
+                            const std::string& dir_filter,
+                            bool deduplicate_flat_views = false);
 
 private:
     void setup_ui();
     void sync_options_from_ui();
     void refresh_preview();
+    void set_controls_active(bool active);
     void start_export(const std::string& output_path);
-    void cancel_export();
+    void cancel_export(bool from_dtor = false);
 
     static void on_control_changed(Fl_Widget* w, void* data);
     static void on_prev_page(Fl_Widget* w, void* data);
@@ -112,6 +115,7 @@ private:
     Fl_Choice* choice_orientation_ = nullptr;
     Fl_Choice* choice_margins_ = nullptr;
     Fl_Choice* choice_dpi_ = nullptr;
+    Fl_Choice* choice_compression_ = nullptr;
 
     Fl_Group* group_justified_ = nullptr;
     Fl_Value_Slider* slider_row_height_ = nullptr;
