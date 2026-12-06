@@ -1378,7 +1378,8 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
     reporter.update_status("Scanning directory for images...");
 
     std::vector<std::string> regular_files;
-    std::vector<std::string> fast_containers;
+    std::vector<std::string> doc_containers;
+    std::vector<std::string> zip_archives;
     std::vector<std::string> seq_archives;
     auto push_path = [&](std::string path) {
         if (is_cache_or_db_path(path)) return;
@@ -1388,12 +1389,12 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
         }
         const ContainerKind ck = classify_container_file(path);
         if (ck == ContainerKind::Pdf && include_pdfs) {
-            fast_containers.push_back(std::move(path));
+            doc_containers.push_back(std::move(path));
         } else if (ck == ContainerKind::OfficeZip && include_office) {
-            fast_containers.push_back(std::move(path));
+            doc_containers.push_back(std::move(path));
         } else if (ck == ContainerKind::Archive && include_archives) {
             if (is_sequential_archive_file(path)) seq_archives.push_back(std::move(path));
-            else fast_containers.push_back(std::move(path));
+            else zip_archives.push_back(std::move(path));
         }
     };
     try {
@@ -1427,9 +1428,10 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
     }
 
     std::vector<std::string> all_files;
-    all_files.reserve(regular_files.size() + fast_containers.size() + seq_archives.size());
+    all_files.reserve(regular_files.size() + doc_containers.size() + zip_archives.size() + seq_archives.size());
     all_files.insert(all_files.end(), std::make_move_iterator(regular_files.begin()), std::make_move_iterator(regular_files.end()));
-    all_files.insert(all_files.end(), std::make_move_iterator(fast_containers.begin()), std::make_move_iterator(fast_containers.end()));
+    all_files.insert(all_files.end(), std::make_move_iterator(doc_containers.begin()), std::make_move_iterator(doc_containers.end()));
+    all_files.insert(all_files.end(), std::make_move_iterator(zip_archives.begin()), std::make_move_iterator(zip_archives.end()));
     all_files.insert(all_files.end(), std::make_move_iterator(seq_archives.begin()), std::make_move_iterator(seq_archives.end()));
 
     timer.stop("Directory Scanning");
@@ -1442,9 +1444,10 @@ int DatabaseManager::scan_files_parallel(const std::vector<std::string>& input_f
     if (!is_open_) return -1;
 
     // Expand container paths into their embedded virtual image paths (using dbi_containers cache).
-    // Regular images first, then fast random-access containers, then sequential archives last.
+    // Regular images first, then documents (PDF/Office), then generic archives (.zip, then .tar.*/.7z) last.
     std::vector<std::string> image_files;
     image_files.reserve(input_files.size());
+    std::vector<std::string> deferred_zip;
     std::vector<std::string> deferred_seq;
 
     auto expand_archive = [&](const std::string& norm) {
@@ -1489,10 +1492,13 @@ int DatabaseManager::scan_files_parallel(const std::vector<std::string>& input_f
         } else if (ck == ContainerKind::Archive) {
             if (!include_archives) continue;
             if (is_sequential_archive_file(norm)) deferred_seq.push_back(std::move(norm));
-            else expand_archive(norm);
+            else deferred_zip.push_back(std::move(norm));
         } else {
             image_files.push_back(std::move(norm));
         }
+    }
+    for (const auto& zip_path : deferred_zip) {
+        expand_archive(zip_path);
     }
     for (const auto& seq_path : deferred_seq) {
         expand_archive(seq_path);

@@ -443,25 +443,35 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         return !stop_requested_;
     };
 
-    // Prioritize regular uncompressed images first, then fast random-access containers
-    // (PDF / Office / ZIP), then sequential archives (.tar.gz / .7z / etc.) last!
+    // Prioritize:
+    //  1. Regular uncompressed images (immediate)
+    //  2. Documents (PDF + Office/EPUB ZIP, smallest first; LegacyDoc next)
+    //  3. Generic archives LAST (.zip/.cbz first, then sequential .tar.*/.7z, smallest first)
     struct DeferredContainer {
         std::string path;
         ContainerKind kind = ContainerKind::None;
         bool is_explicit = false;
         uint64_t size = 0;
     };
-    std::vector<DeferredContainer> deferred_fast_containers;
+    std::vector<DeferredContainer> deferred_docs;
+    std::vector<DeferredContainer> deferred_legacy_docs;
+    std::vector<DeferredContainer> deferred_zip_archives;
     std::vector<DeferredContainer> deferred_seq_archives;
 
     auto enqueue_container = [&](const std::string& cpath, ContainerKind ck, bool is_explicit) {
         if (!container_enabled(ck)) return;
         FileStamp st;
         uint64_t sz = read_file_stamp(cpath, st) ? st.size : 0;
-        if (ck == ContainerKind::Archive && is_sequential_archive_file(cpath)) {
-            deferred_seq_archives.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
-        } else {
-            deferred_fast_containers.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
+        if (ck == ContainerKind::Pdf || ck == ContainerKind::OfficeZip) {
+            deferred_docs.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
+        } else if (ck == ContainerKind::LegacyDoc) {
+            deferred_legacy_docs.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
+        } else if (ck == ContainerKind::Archive) {
+            if (is_sequential_archive_file(cpath)) {
+                deferred_seq_archives.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
+            } else {
+                deferred_zip_archives.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
+            }
         }
     };
 
@@ -573,10 +583,13 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
     // Phase 1 complete: flush all regular uncompressed images before opening containers.
     if (!flush_header_batch() || stop_requested_) return false;
 
-    // Phase 2: fast random-access containers (PDF, Office ZIP, ZIP/CBZ), smallest first.
-    std::sort(deferred_fast_containers.begin(), deferred_fast_containers.end(),
-              [](const DeferredContainer& a, const DeferredContainer& b) { return a.size < b.size; });
-    for (const auto& c : deferred_fast_containers) {
+    auto by_size_asc = [](const DeferredContainer& a, const DeferredContainer& b) {
+        return a.size < b.size;
+    };
+
+    // Phase 2: Documents (PDF + Office/EPUB ZIP, then LegacyDocs), smallest first.
+    std::sort(deferred_docs.begin(), deferred_docs.end(), by_size_asc);
+    for (const auto& c : deferred_docs) {
         if (stop_requested_) return false;
         if (c.kind == ContainerKind::Pdf) {
             if (!process_pdf(c.path, c.is_explicit)) return false;
@@ -586,9 +599,22 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
     }
     if (!flush_header_batch() || stop_requested_) return false;
 
-    // Phase 3: sequential / potentially large archives (.tar.gz, .tar.xz, .7z, etc.), smallest first.
-    std::sort(deferred_seq_archives.begin(), deferred_seq_archives.end(),
-              [](const DeferredContainer& a, const DeferredContainer& b) { return a.size < b.size; });
+    std::sort(deferred_legacy_docs.begin(), deferred_legacy_docs.end(), by_size_asc);
+    for (const auto& c : deferred_legacy_docs) {
+        if (stop_requested_) return false;
+        if (!process_archive(c.path, c.is_explicit)) return false;
+    }
+    if (!flush_header_batch() || stop_requested_) return false;
+
+    // Phase 3: Generic archives LAST (random-access .zip/.cbz, then sequential .tar.*/.7z), smallest first.
+    std::sort(deferred_zip_archives.begin(), deferred_zip_archives.end(), by_size_asc);
+    for (const auto& c : deferred_zip_archives) {
+        if (stop_requested_) return false;
+        if (!process_archive(c.path, c.is_explicit)) return false;
+    }
+    if (!flush_header_batch() || stop_requested_) return false;
+
+    std::sort(deferred_seq_archives.begin(), deferred_seq_archives.end(), by_size_asc);
     for (const auto& c : deferred_seq_archives) {
         if (stop_requested_) return false;
         if (!process_archive(c.path, c.is_explicit)) return false;

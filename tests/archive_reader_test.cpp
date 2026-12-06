@@ -398,24 +398,30 @@ void test_zip_office_and_libarchive(const std::string& base) {
         // Plain regular image MUST be discovered first!
         assert(!discovered.empty() && discovered[0] == standalone_jpg);
 
-        // Verify all containers were discovered
-        size_t pos_plain = 0, pos_fast_min = discovered.size(), pos_fast_max = 0;
+        // Verify strict priority: plain.jpg < Office docs < .zip < .tar.gz!
+        size_t pos_plain = 0;
+        size_t pos_doc_min = discovered.size(), pos_doc_max = 0;
+        size_t pos_zip_min = discovered.size(), pos_zip_max = 0;
         size_t pos_seq_min = discovered.size();
         for (size_t i = 0; i < discovered.size(); ++i) {
             const auto vp = parse_virtual_image_path(discovered[i]);
             if (!vp.is_virtual) {
                 pos_plain = i;
+            } else if (vp.kind == ContainerKind::OfficeZip || vp.kind == ContainerKind::Pdf) {
+                pos_doc_min = std::min(pos_doc_min, i);
+                pos_doc_max = std::max(pos_doc_max, i);
             } else if (is_sequential_archive_file(vp.container_path)) {
                 pos_seq_min = std::min(pos_seq_min, i);
             } else {
-                pos_fast_min = std::min(pos_fast_min, i);
-                pos_fast_max = std::max(pos_fast_max, i);
+                pos_zip_min = std::min(pos_zip_min, i);
+                pos_zip_max = std::max(pos_zip_max, i);
             }
         }
-        assert(pos_plain < pos_fast_min);
+        assert(pos_plain < pos_doc_min);
+        assert(pos_doc_max < pos_zip_min); // Office/PDF docs strictly before generic .zip!
 #ifdef PICEXPLORE_HAVE_LIBARCHIVE
         assert(pos_seq_min < discovered.size());
-        assert(pos_fast_max < pos_seq_min); // Sequential .tar.gz processed strictly LAST!
+        assert(pos_zip_max < pos_seq_min); // Sequential .tar.gz strictly LAST!
 #endif
 
         // Verify toggling include_archives=false hides .zip and .tar.gz while keeping plain + .docx + .odt
