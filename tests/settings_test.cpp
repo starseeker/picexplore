@@ -95,6 +95,20 @@ int main() {
     special_loaded.load();
     assert(special_loaded.external_editor == special.external_editor);
 
+    // Verify minified single-line JSON with unknown nested objects/arrays parses cleanly
+    {
+        std::ofstream mf(AppSettings::get_settings_path(), std::ios::binary | std::ios::trunc);
+        mf << "{\"window_width\":1280,\"nested\":{\"a\":[1,2,\"x\"]},\"default_layout\":\"justified\","
+              "\"show_minimap\":false,\"external_editor\":\"gimp --new \\\"%f\\\"\"}";
+        mf.close();
+        AppSettings min_loaded;
+        min_loaded.load();
+        assert(min_loaded.window_width == 1280);
+        assert(min_loaded.default_layout == "justified");
+        assert(min_loaded.show_minimap == false);
+        assert(min_loaded.external_editor == "gimp --new \"%f\"");
+    }
+
     std::cout << "[PASS] AppSettings save and load test passed!" << std::endl;
     std::filesystem::remove_all(test_cache);
     return 0;

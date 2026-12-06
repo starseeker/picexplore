@@ -93,12 +93,21 @@ target_include_directories(picexplore_third_party PUBLIC
 target_compile_definitions(picexplore_third_party PUBLIC TINYEXIF_NO_XMP_SUPPORT)
 target_compile_options(picexplore_third_party PRIVATE -g -O2)
 
+# Platform-specific core sources (macOS/Linux share POSIX; Windows drops in platform_win32.cpp)
+set(PICEXPLORE_PLATFORM_CORE_SOURCES "")
+if(UNIX)
+    list(APPEND PICEXPLORE_PLATFORM_CORE_SOURCES src/platform_posix.cpp)
+elseif(WIN32)
+    # Future: src/platform_win32.cpp
+endif()
+
 # Core non-GUI library (shared by CLI, GUI, and unit tests)
 add_library(picexplore_core STATIC
     src/database.cpp
     src/sift_feature.cpp
     src/utils.cpp
     src/gui/app_settings.cpp
+    ${PICEXPLORE_PLATFORM_CORE_SOURCES}
 )
 target_include_directories(picexplore_core PUBLIC
     ${CMAKE_SOURCE_DIR}/src
@@ -137,10 +146,17 @@ target_compile_definitions(picexplore_core PUBLIC
 )
 target_compile_options(picexplore_core PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)
 
+# Platform-specific file watcher backend (Linux uses inotify; macOS/Windows drop in FSEvents/ReadDirectoryChangesW)
+set(PICEXPLORE_WATCHER_SOURCES src/gui/file_watcher_factory.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND PICEXPLORE_WATCHER_SOURCES src/gui/inotify_watcher.cpp)
+endif()
+
 # Shared application services (catalog, layout, pipelines, PDF, watcher)
 add_library(picexplore_services STATIC
     src/cli/cli_scan.cpp
     src/cli/pdf.cpp
+    src/gui/catalog_session.cpp
     src/gui/image_store.cpp
     src/gui/layout_engine.cpp
     src/gui/file_type_colors.cpp
@@ -148,7 +164,7 @@ add_library(picexplore_services STATIC
     src/gui/thumbnail_pipeline.cpp
     src/gui/full_res_loader.cpp
     src/gui/tile_manager.cpp
-    src/gui/inotify_watcher.cpp
+    ${PICEXPLORE_WATCHER_SOURCES}
 )
 target_link_libraries(picexplore_services PUBLIC
     picexplore_core

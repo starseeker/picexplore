@@ -1,10 +1,7 @@
 #include "scan_coordinator.h"
+#include "../platform.h"
 #include <filesystem>
 #include <unordered_set>
-#include <dirent.h>
-#include <sys/stat.h>
-#include <cerrno>
-#include <cstring>
 
 namespace fs = std::filesystem;
 
@@ -235,68 +232,65 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             if (++found % 1000 == 0) update_queue_.enqueue(UpdateEvent::make_scan_progress(static_cast<int>(found)));
         }
     } else {
-        // Iterative POSIX opendir/readdir traversal:
+        // Iterative platform::read_directory() traversal:
         // - Zero std::filesystem::path allocations per file
-        // - Continues scanning readable sibling folders when one subdirectory fails with EACCES
+        // - Continues scanning readable sibling folders when one subdirectory fails with permission errors
         std::vector<std::string> dir_stack;
         dir_stack.push_back(directory_);
+        std::vector<platform::DirEntry> dir_entries;
 
         while (!dir_stack.empty() && !stop_requested_) {
             std::string cur_dir = std::move(dir_stack.back());
             dir_stack.pop_back();
 
-            DIR* dp = opendir(cur_dir.c_str());
-            if (!dp) {
-                const int err = errno;
-                if (cur_dir == directory_ && err == ENOENT) {
+            const platform::DirReadStatus status = platform::read_directory(cur_dir, dir_entries);
+            if (status != platform::DirReadStatus::OK) {
+                if (cur_dir == directory_ && status == platform::DirReadStatus::NOT_FOUND) {
                     // Root directory itself is gone; confirmed absence.
                 } else {
                     complete = false;
                     if (!reported_dir_error_) {
                         reported_dir_error_ = true;
-                        error("Cannot read " + cur_dir + ": " + std::strerror(err) +
+                        const std::string reason = (status == platform::DirReadStatus::PERMISSION_DENIED)
+                            ? "Permission denied"
+                            : "Unable to read directory";
+                        error("Cannot read " + cur_dir + ": " + reason +
                               ". Existing images have been kept; use File > Rescan to retry.");
                     }
                 }
                 continue;
             }
 
-            const bool cur_has_slash = (!cur_dir.empty() && cur_dir.back() == '/');
-            struct dirent* ent = nullptr;
-            while (!stop_requested_ && (ent = readdir(dp)) != nullptr) {
-                const char* name = ent->d_name;
-                if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
-                    continue;
-                }
+            const bool cur_has_slash = (!cur_dir.empty() && (cur_dir.back() == '/' || cur_dir.back() == '\\'));
+            for (const auto& ent : dir_entries) {
+                if (stop_requested_) break;
 
                 std::string child;
-                child.reserve(cur_dir.size() + 1 + std::strlen(name));
+                child.reserve(cur_dir.size() + 1 + ent.name.size());
                 child.append(cur_dir);
                 if (!cur_has_slash) child.push_back('/');
-                child.append(name);
+                child.append(ent.name);
 
                 bool is_dir = false;
                 bool is_reg = false;
-#ifdef DT_DIR
-                if (ent->d_type == DT_DIR) {
-                    is_dir = true;
-                } else if (ent->d_type == DT_REG) {
-                    is_reg = true;
-                } else if (ent->d_type == DT_LNK) {
-                    struct stat st{};
-                    if (stat(child.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                if (ent.type_known) {
+                    if (ent.is_dir) {
+                        is_dir = true;
+                    } else if (ent.is_reg) {
                         is_reg = true;
+                    } else if (ent.is_symlink) {
+                        std::error_code ec;
+                        if (fs::is_regular_file(child, ec) && !ec) is_reg = true;
                     }
-                } else if (ent->d_type == DT_UNKNOWN)
-#endif
-                {
-                    struct stat lst{};
-                    if (lstat(child.c_str(), &lst) == 0) {
-                        if (S_ISDIR(lst.st_mode)) is_dir = true;
-                        else if (S_ISREG(lst.st_mode)) is_reg = true;
-                        else if (S_ISLNK(lst.st_mode)) {
-                            struct stat st{};
-                            if (stat(child.c_str(), &st) == 0 && S_ISREG(st.st_mode)) is_reg = true;
+                } else {
+                    std::error_code ec;
+                    fs::file_status st = fs::symlink_status(child, ec);
+                    if (!ec) {
+                        if (fs::is_directory(st)) is_dir = true;
+                        else if (fs::is_regular_file(st)) is_reg = true;
+                        else if (fs::is_symlink(st)) {
+                            std::error_code tec;
+                            if (fs::is_regular_file(child, tec) && !tec) is_reg = true;
                         }
                     } else {
                         complete = false;
@@ -311,8 +305,6 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                     if (recursive_) dir_stack.push_back(std::move(child));
                 } else if (is_reg && is_image_file(child)) {
                     if (!process_file(child, false)) {
-                        closedir(dp);
-                        dp = nullptr;
                         break;
                     }
                 }
@@ -321,7 +313,6 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                     update_queue_.enqueue(UpdateEvent::make_scan_progress(static_cast<int>(found)));
                 }
             }
-            if (dp) closedir(dp);
         }
     }
 

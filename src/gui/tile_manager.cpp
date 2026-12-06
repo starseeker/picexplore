@@ -1,4 +1,5 @@
 #include "tile_manager.h"
+#include "../platform.h"
 #include "utils.h"
 #include <png.h>
 #include <jpeglib.h>
@@ -9,7 +10,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -744,7 +744,7 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
     if (!memory) return false;
 
     const fs::path parent = fs::path(cache_dir) / req.hash;
-    const fs::path temporary = parent / ("building-" + std::to_string(getpid()) + "-" + std::to_string(req.sequence));
+    const fs::path temporary = parent / ("building-" + std::to_string(platform::current_process_id()) + "-" + std::to_string(req.sequence));
     std::error_code mk_ec;
     fs::create_directories(temporary, mk_ec);
     if (mk_ec) return false;
@@ -788,7 +788,7 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
 
     std::error_code ec;
     const fs::path final_dir = parent / "v3";
-    const fs::path old_dir = parent / ("old-" + std::to_string(getpid()) + "-" + std::to_string(req.sequence));
+    const fs::path old_dir = parent / ("old-" + std::to_string(platform::current_process_id()) + "-" + std::to_string(req.sequence));
     if (fs::exists(final_dir, ec)) {
         fs::rename(final_dir, old_dir, ec);
         if (ec) {

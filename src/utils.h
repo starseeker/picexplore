@@ -95,6 +95,7 @@ std::vector<uint8_t> encode_jpeg(const unsigned char* rgb_data, int width, int h
 bool decode_jpeg_memory(const uint8_t* jpeg_data, size_t jpeg_size, std::vector<uint8_t>& rgb_data,
                         int& width, int& height, bool fast = false);
 bool is_image_file(const std::string& filepath);
+std::string get_picexplore_cache_dir(bool create_if_missing = false);
 bool is_cache_or_db_path(const std::string& path, const std::string& db_path = "");
 bool get_image_info(const std::string& filepath, int* width, int* height);
 bool load_webp_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w = nullptr, int* orig_h = nullptr);

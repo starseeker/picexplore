@@ -11,8 +11,8 @@ class InotifyWatcher : public FileWatcher {
 public:
     InotifyWatcher() = default;
     ~InotifyWatcher() override;
-    void set_recursive(bool recursive) { recursive_ = recursive; }
-    void set_watch_directories(std::vector<std::string> dirs) { watch_dirs_ = std::move(dirs); }
+    void set_recursive(bool recursive) override { recursive_ = recursive; }
+    void set_watch_directories(const std::vector<std::string>& dirs) override { watch_dirs_ = dirs; }
     void start(const std::string& directory, moodycamel::ConcurrentQueue<UpdateEvent>& queue, uint64_t session = 0) override;
     void stop() override;
 private:

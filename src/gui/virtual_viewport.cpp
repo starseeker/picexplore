@@ -1,4 +1,5 @@
 #include "virtual_viewport.h"
+#include "cushion_shading.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -321,59 +322,10 @@ static void render_cushion_shading(
     std::vector<double>& nx_buf,
     std::vector<double>& ny_buf)
 {
-    if (!dst || dw <= 0 || dh <= 0) return;
-
-    // If no cushion parameters specified, compute single-level cushion defaults
-    if (ax == 0.0 && ay == 0.0) {
-        double h_val = 0.5;
-        ax = -8.0 * h_val / ((double)dw * dw);
-        bx = 4.0 * h_val * (2.0 * origin_x + dw) / ((double)dw * dw);
-        ay = -8.0 * h_val / ((double)dh * dh);
-        by = 4.0 * h_val * (2.0 * origin_y + dh) / ((double)dh * dh);
-    }
-
-    // Light source vector: pointing from top-left, slightly in front
-    // L = (-1.0, -1.0, 1.8) normalized
-    constexpr double lx = -0.436739;
-    constexpr double ly = -0.436739;
-    constexpr double lz = 0.786130;
-    constexpr double Ia = 0.20; // Ambient light
-    constexpr double Id = 0.80; // Diffuse light
-
-    // Precompute 1D surface gradient normal components
-    nx_buf.resize(dw);
-    for (int x = 0; x < dw; ++x) {
-        nx_buf[x] = ax * (origin_x + x) + bx;
-    }
-
-    ny_buf.resize(dh);
-    for (int y = 0; y < dh; ++y) {
-        ny_buf[y] = ay * (origin_y + y) + by;
-    }
-
-    int dst_stride = dw * 3;
-    for (int y = 0; y < dh; ++y) {
-        double ny = ny_buf[y];
-        double ny_term = -ny * ly + lz;
-        double ny2_plus1 = ny * ny + 1.0;
-        uint8_t* row = dst + y * dst_stride;
-
-        for (int x = 0; x < dw; ++x) {
-            double nx = nx_buf[x];
-            double num = -nx * lx + ny_term;
-            double den = std::sqrt(nx * nx + ny2_plus1);
-            double cos_theta = (num > 0.0) ? (num / den) : 0.0;
-            double intensity = Ia + Id * cos_theta;
-
-            int r = static_cast<int>(base_r * intensity + 0.5);
-            int g = static_cast<int>(base_g * intensity + 0.5);
-            int b = static_cast<int>(base_b * intensity + 0.5);
-
-            row[x * 3 + 0] = static_cast<uint8_t>(r > 255 ? 255 : (r < 0 ? 0 : r));
-            row[x * 3 + 1] = static_cast<uint8_t>(g > 255 ? 255 : (g < 0 ? 0 : g));
-            row[x * 3 + 2] = static_cast<uint8_t>(b > 255 ? 255 : (b < 0 ? 0 : b));
-        }
-    }
+    cushion_shading::render_rect(
+        dst, dw, dh, 0, 0, dw, dh,
+        origin_x, origin_y, static_cast<double>(dw), static_cast<double>(dh),
+        ax, bx, ay, by, base_r, base_g, base_b, nx_buf, ny_buf);
 }
 
 void VirtualViewport::draw_grid() {

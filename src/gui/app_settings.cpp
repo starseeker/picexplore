@@ -1,29 +1,15 @@
 #include "app_settings.h"
+#include "../platform.h"
+#include "../utils.h"
 #include <iostream>
 #include <cstdlib>
 #include <locale>
-#include <unistd.h>
+#include <vector>
 
 namespace fs = std::filesystem;
 
 std::string AppSettings::get_cache_dir() {
-    const char* pic_cache = getenv("PICEXPLORE_CACHE_DIR");
-    if (pic_cache && pic_cache[0] != '\0') {
-        try { fs::create_directories(pic_cache); } catch (...) {}
-        return pic_cache;
-    }
-    const char* xdg = getenv("XDG_CACHE_HOME");
-    if (xdg && xdg[0] != '\0') {
-        fs::path cache_dir = fs::path(xdg) / "picexplore";
-        try { fs::create_directories(cache_dir); } catch (...) {}
-        return cache_dir.string();
-    }
-    const char* home = getenv("HOME");
-    fs::path cache_dir = home ? (fs::path(home) / ".cache" / "picexplore") : fs::path("/tmp/picexplore");
-    try {
-        fs::create_directories(cache_dir);
-    } catch (...) {}
-    return cache_dir.string();
+    return get_picexplore_cache_dir(true);
 }
 
 std::string AppSettings::get_settings_path() {
@@ -71,68 +57,133 @@ std::string escape_json_string(const std::string& s) {
     return out;
 }
 
-bool parse_json_key_value(const std::string& line, std::string& key_out, std::string& val_out) {
-    size_t q1 = line.find('"');
-    if (q1 == std::string::npos) return false;
-    size_t q2 = q1 + 1;
-    while (q2 < line.size()) {
-        if (line[q2] == '\\') {
-            q2 += 2;
-            continue;
-        }
-        if (line[q2] == '"') break;
-        ++q2;
-    }
-    if (q2 >= line.size()) return false;
-    key_out = line.substr(q1 + 1, q2 - q1 - 1);
+// Minimal recursive-descent JSON parser for flat top-level settings objects.
+// Handles pretty-printed or minified JSON, escaped strings, numbers, booleans,
+// null, and cleanly skips unknown nested arrays/objects.
+class SimpleJsonObjectParser {
+public:
+    explicit SimpleJsonObjectParser(const std::string& src) : s_(src) {}
 
-    size_t colon = line.find(':', q2 + 1);
-    if (colon == std::string::npos) return false;
+    bool parse(std::vector<std::pair<std::string, std::string>>& out_pairs) {
+        skip_ws();
+        if (!consume('{')) return false;
+        skip_ws();
+        if (peek() == '}') { ++pos_; return true; }
 
-    size_t vstart = line.find_first_not_of(" \t\r\n", colon + 1);
-    if (vstart == std::string::npos) return false;
+        while (pos_ < s_.size()) {
+            skip_ws();
+            std::string key;
+            if (!parse_string(key)) return false;
+            skip_ws();
+            if (!consume(':')) return false;
+            skip_ws();
 
-    if (line[vstart] == '"') {
-        std::string unescaped;
-        size_t i = vstart + 1;
-        while (i < line.size()) {
-            if (line[i] == '\\' && i + 1 < line.size()) {
-                char next = line[i + 1];
-                switch (next) {
-                    case '"':  unescaped += '"'; break;
-                    case '\\': unescaped += '\\'; break;
-                    case 'n':  unescaped += '\n'; break;
-                    case 'r':  unescaped += '\r'; break;
-                    case 't':  unescaped += '\t'; break;
-                    default:   unescaped += next; break;
-                }
-                i += 2;
-                continue;
+            std::string val;
+            if (peek() == '"') {
+                if (!parse_string(val)) return false;
+                out_pairs.emplace_back(std::move(key), std::move(val));
+            } else if (peek() == '{' || peek() == '[') {
+                if (!skip_compound()) return false;
+            } else {
+                if (!parse_primitive(val)) return false;
+                out_pairs.emplace_back(std::move(key), std::move(val));
             }
-            if (line[i] == '"') break;
-            unescaped += line[i];
-            ++i;
+
+            skip_ws();
+            if (peek() == ',') { ++pos_; continue; }
+            if (peek() == '}') { ++pos_; return true; }
+            return false;
         }
-        val_out = std::move(unescaped);
+        return false;
+    }
+
+private:
+    char peek() const { return pos_ < s_.size() ? s_[pos_] : '\0'; }
+    bool consume(char ch) {
+        if (peek() == ch) { ++pos_; return true; }
+        return false;
+    }
+    void skip_ws() {
+        while (pos_ < s_.size()) {
+            unsigned char c = static_cast<unsigned char>(s_[pos_]);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos_;
+            else break;
+        }
+    }
+    bool parse_string(std::string& out) {
+        if (!consume('"')) return false;
+        out.clear();
+        while (pos_ < s_.size()) {
+            char c = s_[pos_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos_ >= s_.size()) return false;
+                char esc = s_[pos_++];
+                switch (esc) {
+                    case '"':  out += '"';  break;
+                    case '\\': out += '\\'; break;
+                    case '/':  out += '/';  break;
+                    case 'b':  out += '\b'; break;
+                    case 'f':  out += '\f'; break;
+                    case 'n':  out += '\n'; break;
+                    case 'r':  out += '\r'; break;
+                    case 't':  out += '\t'; break;
+                    default:   out += esc;  break;
+                }
+            } else {
+                out += c;
+            }
+        }
+        return false;
+    }
+    bool parse_primitive(std::string& out) {
+        const size_t start = pos_;
+        while (pos_ < s_.size()) {
+            char c = s_[pos_];
+            if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                break;
+            }
+            ++pos_;
+        }
+        if (pos_ == start) return false;
+        out = s_.substr(start, pos_ - start);
         return true;
     }
+    bool skip_compound() {
+        int depth = 0;
+        while (pos_ < s_.size()) {
+            char c = s_[pos_];
+            if (c == '"') {
+                std::string dummy;
+                if (!parse_string(dummy)) return false;
+                continue;
+            }
+            ++pos_;
+            if (c == '{' || c == '[') ++depth;
+            else if (c == '}' || c == ']') {
+                --depth;
+                if (depth == 0) return true;
+            }
+        }
+        return false;
+    }
 
-    size_t vend = line.find_last_not_of(" \t\r\n,");
-    if (vend == std::string::npos || vend < vstart) return false;
-    val_out = line.substr(vstart, vend - vstart + 1);
-    return true;
-}
+    const std::string& s_;
+    size_t pos_ = 0;
+};
 } // namespace
 
 void AppSettings::load() {
     std::string path = get_settings_path();
-    std::ifstream in(path);
+    std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) return;
 
-    std::string line;
-    while (std::getline(in, line)) {
-        std::string key, val;
-        if (!parse_json_key_value(line, key, val)) continue;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::vector<std::pair<std::string, std::string>> pairs;
+    SimpleJsonObjectParser parser(content);
+    if (!parser.parse(pairs)) return;
+
+    for (const auto& [key, val] : pairs) {
 
         if (key == "save_window_size") {
             save_window_size = (val == "true" || val == "1");
@@ -176,7 +227,7 @@ void AppSettings::load() {
 
 void AppSettings::save() const {
     std::string path = get_settings_path();
-    std::string tmp_path = path + ".tmp." + std::to_string(getpid());
+    std::string tmp_path = path + ".tmp." + std::to_string(platform::current_process_id());
     {
         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return;

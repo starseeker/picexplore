@@ -23,6 +23,7 @@
  */
 
 #include "utils.h"
+#include "platform.h"
 #include "work_budget.h"
 #include <thread>
 #include <mutex>
@@ -303,6 +304,54 @@ static bool fast_path_is_within(std::string_view path, std::string_view root) {
     return path_is_within(std::string(path), std::string(root));
 }
 
+std::string get_picexplore_cache_dir(bool create_if_missing) {
+    struct CachedEnvDir {
+        std::string last_override, last_xdg, last_home;
+        std::string resolved;
+        bool initialized = false;
+    };
+    thread_local CachedEnvDir env_cache;
+    const char* override_dir = getenv("PICEXPLORE_CACHE_DIR");
+    const char* xdg = getenv("XDG_CACHE_HOME");
+#if defined(_WIN32)
+    const char* home = getenv("LOCALAPPDATA");
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#else
+    const char* home = getenv("HOME");
+#endif
+    std::string_view ov = override_dir ? std::string_view(override_dir) : std::string_view();
+    std::string_view xv = xdg ? std::string_view(xdg) : std::string_view();
+    std::string_view hv = home ? std::string_view(home) : std::string_view();
+
+    if (!env_cache.initialized || env_cache.last_override != ov || env_cache.last_xdg != xv || env_cache.last_home != hv) {
+        env_cache.last_override.assign(ov);
+        env_cache.last_xdg.assign(xv);
+        env_cache.last_home.assign(hv);
+        if (!ov.empty()) {
+            env_cache.resolved = normalize_path(env_cache.last_override);
+        } else if (!xv.empty()) {
+            env_cache.resolved = normalize_path((std::filesystem::path(env_cache.last_xdg) / "picexplore").string());
+        } else if (!hv.empty()) {
+#if defined(_WIN32)
+            env_cache.resolved = normalize_path((std::filesystem::path(env_cache.last_home) / "picexplore").string());
+#elif defined(__APPLE__)
+            env_cache.resolved = normalize_path((std::filesystem::path(env_cache.last_home) / "Library/Caches/picexplore").string());
+#else
+            env_cache.resolved = normalize_path((std::filesystem::path(env_cache.last_home) / ".cache/picexplore").string());
+#endif
+        } else {
+            env_cache.resolved = (std::filesystem::temp_directory_path() / "picexplore").string();
+        }
+        env_cache.initialized = true;
+    }
+
+    if (create_if_missing && !env_cache.resolved.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(env_cache.resolved, ec);
+    }
+    return env_cache.resolved;
+}
+
 bool is_cache_or_db_path(const std::string& path, const std::string& db_path) {
     if (path.empty()) return false;
 
@@ -320,37 +369,7 @@ bool is_cache_or_db_path(const std::string& path, const std::string& db_path) {
     }
 
     if (fast_path_is_within(p, "/tmp/picexplore")) return true;
-
-    // Thread-local cache for default cache directory that still honors runtime setenv()
-    struct CachedEnvDir {
-        std::string last_override, last_xdg, last_home;
-        std::string resolved;
-        bool initialized = false;
-    };
-    thread_local CachedEnvDir env_cache;
-    const char* override_dir = getenv("PICEXPLORE_CACHE_DIR");
-    const char* xdg = getenv("XDG_CACHE_HOME");
-    const char* home = getenv("HOME");
-    std::string_view ov = override_dir ? std::string_view(override_dir) : std::string_view();
-    std::string_view xv = xdg ? std::string_view(xdg) : std::string_view();
-    std::string_view hv = home ? std::string_view(home) : std::string_view();
-    if (!env_cache.initialized || env_cache.last_override != ov || env_cache.last_xdg != xv || env_cache.last_home != hv) {
-        env_cache.last_override.assign(ov);
-        env_cache.last_xdg.assign(xv);
-        env_cache.last_home.assign(hv);
-        if (!ov.empty()) {
-            env_cache.resolved = normalize_path(env_cache.last_override);
-        } else if (!xv.empty()) {
-            env_cache.resolved = normalize_path((std::filesystem::path(env_cache.last_xdg) / "picexplore").string());
-        } else if (!hv.empty()) {
-            env_cache.resolved = normalize_path((std::filesystem::path(env_cache.last_home) / ".cache/picexplore").string());
-        } else {
-            env_cache.resolved = "/tmp/picexplore";
-        }
-        env_cache.initialized = true;
-    }
-
-    if (fast_path_is_within(p, env_cache.resolved)) return true;
+    if (fast_path_is_within(p, get_picexplore_cache_dir(false))) return true;
 
     if (!db_path.empty()) {
         std::string_view dbv(db_path);
@@ -1322,19 +1341,12 @@ void expand_glob_pattern(const std::string& pattern, std::vector<std::string>& m
         return;
     }
 
-    glob_t globbuf{};
-    int flags = GLOB_TILDE;
-#ifdef GLOB_BRACE
-    flags |= GLOB_BRACE;
-#endif
-    if (glob(pattern.c_str(), flags, nullptr, &globbuf) == 0) {
-        for (size_t i = 0; i < globbuf.gl_pathc; ++i) {
-            if (globbuf.gl_pathv[i]) {
-                matches.emplace_back(globbuf.gl_pathv[i]);
-            }
-        }
+    std::vector<std::string> glob_matches;
+    if (platform::expand_glob(pattern, glob_matches)) {
+        matches.insert(matches.end(),
+                       std::make_move_iterator(glob_matches.begin()),
+                       std::make_move_iterator(glob_matches.end()));
     }
-    globfree(&globbuf);
 }
 
 std::string common_parent_directory(const std::vector<std::string>& files) {
