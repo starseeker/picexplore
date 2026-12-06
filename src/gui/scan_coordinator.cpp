@@ -45,9 +45,11 @@ void ScanCoordinator::rename(DatabaseManager& db, const std::string& from, const
         const std::string target = to + item.first.substr(from.size());
         FileStamp stamp;
         // Ignore an obsolete rename hint if its destination was replaced again.
+        const auto target_vp = parse_virtual_image_path(target);
         bool target_in_scope = path_is_within(target, directory_);
         if (!recursive_ && !has_explicit_files_) {
-            target_in_scope = (fs::path(target).parent_path().lexically_normal().string() == directory_);
+            const std::string& scope_path = target_vp.is_virtual ? target_vp.container_path : target;
+            target_in_scope = (fs::path(scope_path).parent_path().lexically_normal().string() == directory_);
         }
         if (!target_in_scope || !is_image_file(target) ||
             !read_file_stamp(target, stamp) || stamp.device != item.second.stamp.device ||
@@ -67,11 +69,17 @@ void ScanCoordinator::rename(DatabaseManager& db, const std::string& from, const
         known_[target].stamp.valid = false; // revalidate bytes, including simultaneous edits
         update_queue_.enqueue(UpdateEvent::make_image_renamed(item.first, target));
     }
+    auto pdf_it = known_pdfs_.find(from);
+    if (pdf_it != known_pdfs_.end()) {
+        known_pdfs_[to] = std::move(pdf_it->second);
+        known_pdfs_.erase(pdf_it);
+    }
 }
 
 // Returns true if a short retry is useful (e.g. a file was still being written).
 bool ScanCoordinator::reconcile(DatabaseManager& db) {
     std::unordered_set<std::string> seen;
+    std::unordered_set<std::string> seen_pdfs;
     std::vector<std::string> stale_db_paths;
     bool complete = true, retry = false;
     bool any_changes = !initial_db_reconciled_;
@@ -221,13 +229,103 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         return true;
     };
 
+    auto process_pdf = [&](const std::string& pdf_path, bool is_explicit) -> bool {
+        if (!include_pdfs_) return true;
+        FileStamp before;
+        if (!read_file_stamp(pdf_path, before)) {
+            if (!is_explicit || errno != ENOENT) {
+                seen_pdfs.insert(pdf_path);
+                auto pit = known_pdfs_.find(pdf_path);
+                if (pit != known_pdfs_.end()) {
+                    for (const auto& d : pit->second.images) {
+                        seen.insert(make_virtual_pdf_path(pdf_path, d.page, d.obj_num, d.ext));
+                    }
+                }
+                retry = true;
+            }
+            return true;
+        }
+
+        seen_pdfs.insert(pdf_path);
+        auto pit = known_pdfs_.find(pdf_path);
+        if (pit == known_pdfs_.end() || pit->second.stamp != before) {
+            CachedPdfContainer cached;
+            if (db.is_open() && db.get_pdf_container(pdf_path, cached) && cached.stamp == before) {
+                known_pdfs_[pdf_path] = PdfRecord{before, std::move(cached.images)};
+            } else {
+                std::vector<PdfImageDescriptor> descs;
+                std::string pdf_err;
+                bool ok = default_pdf_image_provider().list_images(pdf_path, descs, 64, &pdf_err);
+                FileStamp after;
+                if (!read_file_stamp(pdf_path, after) || after != before) {
+                    retry = true;
+                    return true;
+                }
+                if (ok && db.is_open()) {
+                    db.store_pdf_container(pdf_path, before, descs);
+                }
+                known_pdfs_[pdf_path] = PdfRecord{before, std::move(descs)};
+            }
+            pit = known_pdfs_.find(pdf_path);
+        }
+
+        for (const auto& d : pit->second.images) {
+            if (stop_requested_) return false;
+            const std::string vpath = make_virtual_pdf_path(pdf_path, d.page, d.obj_num, d.ext);
+            seen.insert(vpath);
+
+            auto known = known_.find(vpath);
+            if (known != known_.end() && known->second.stamp == before &&
+                known->second.width == d.width && known->second.height == d.height &&
+                d.width > 0 && d.height > 0) {
+                continue;
+            }
+
+            std::string cached_hash;
+            ImageMetadata cached_meta{};
+            int best_thumb_size = 0;
+            bool had_stale = false;
+            const bool db_hit = db.is_open() &&
+                db.get_cached_file_record(vpath, before, cached_hash, cached_meta, best_thumb_size, &had_stale);
+            if (!db_hit && had_stale) {
+                stale_db_paths.push_back(vpath);
+            }
+
+            Record record;
+            record.stamp = before;
+            record.hash = db_hit ? cached_hash : "";
+            record.width = d.width;
+            record.height = d.height;
+            const bool changed = known == known_.end() || known->second.stamp != before ||
+                known->second.width != record.width || known->second.height != record.height ||
+                known->second.hash != record.hash;
+            known_[vpath] = record;
+            if (changed) {
+                any_changes = true;
+                const uint64_t display_size = d.encoded_size > 0 ? d.encoded_size : before.size;
+                auto event = UpdateEvent::make_image_discovered(
+                    vpath, record.hash, record.width, record.height,
+                    record.height > 0 ? double(record.width) / record.height : 1.0,
+                    display_size, before.modified_ns / 1000000000,
+                    (db_hit && best_thumb_size > 0) ? canonical_thumb_quality(best_thumb_size) : ThumbQuality::NONE);
+                event.image.stamp = before;
+                update_queue_.enqueue(std::move(event));
+            }
+        }
+        return !stop_requested_;
+    };
+
     size_t found = 0;
     if (has_explicit_files_) {
         for (const auto& raw_path : explicit_files_) {
             if (stop_requested_) break;
             const std::string path = normalize_path(raw_path);
-            if (!is_cache_or_db_path(path, db_path_) && is_image_file(path)) {
-                if (!process_file(path, true)) break;
+            if (!is_cache_or_db_path(path, db_path_)) {
+                if (is_image_file(path)) {
+                    if (!process_file(path, true)) break;
+                } else if (include_pdfs_ && is_pdf_file(path)) {
+                    if (!process_pdf(path, true)) break;
+                }
             }
             if (++found % 1000 == 0) update_queue_.enqueue(UpdateEvent::make_scan_progress(static_cast<int>(found)));
         }
@@ -303,9 +401,15 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
 
                 if (is_dir) {
                     if (recursive_) dir_stack.push_back(std::move(child));
-                } else if (is_reg && is_image_file(child)) {
-                    if (!process_file(child, false)) {
-                        break;
+                } else if (is_reg) {
+                    if (is_image_file(child)) {
+                        if (!process_file(child, false)) {
+                            break;
+                        }
+                    } else if (include_pdfs_ && is_pdf_file(child)) {
+                        if (!process_pdf(child, false)) {
+                            break;
+                        }
                     }
                 }
 
@@ -324,12 +428,21 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         for (const auto& item : known_) candidates.insert(item.first);
         if (db.is_open() && !has_explicit_files_ && !initial_db_reconciled_) {
             for (const auto& image : db.get_images_for_directory(directory_)) {
-                if (!recursive_ && fs::path(image.path).parent_path().lexically_normal().string() != directory_) {
-                    continue;
+                const auto vp = parse_virtual_image_path(image.path);
+                if (vp.is_virtual && !include_pdfs_) continue;
+                if (!recursive_) {
+                    const std::string& scope_path = vp.is_virtual ? vp.container_path : image.path;
+                    if (fs::path(scope_path).parent_path().lexically_normal().string() != directory_) {
+                        continue;
+                    }
                 }
                 candidates.insert(image.path);
             }
             initial_db_reconciled_ = true;
+        }
+        for (auto it = known_pdfs_.begin(); it != known_pdfs_.end(); ) {
+            if (!seen_pdfs.count(it->first)) it = known_pdfs_.erase(it);
+            else ++it;
         }
         for (const auto& path : candidates) {
             if (!seen.count(path)) {
@@ -344,6 +457,8 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             if (ok && !tx.remove_file_record(path)) ok = false;
         }
         for (const auto& path : deleted_paths) {
+            // Do not erase cached virtual PDF records merely because the user toggled PDF scanning off.
+            if (!include_pdfs_ && parse_virtual_image_path(path).is_virtual) continue;
             if (ok && !tx.remove_file_record(path)) ok = false;
         }
         if (!ok || !tx.commit()) {

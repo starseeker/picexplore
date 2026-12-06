@@ -948,8 +948,8 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
     }
 
     if (selection.explicit_selection) {
-        std::cout << "Scanning " << selection.files.size() << " selected image file(s)..." << std::endl;
-        int processed = db.scan_files_parallel(selection.files, timer, reporter);
+        std::cout << "Scanning " << selection.files.size() << " selected file(s)..." << std::endl;
+        int processed = db.scan_files_parallel(selection.files, timer, reporter, 0, selection.include_pdfs);
         if (processed < 0) {
             std::cerr << "Error: Failed to scan selected files" << std::endl;
             reporter.stop();
@@ -964,7 +964,8 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
         }
         std::cout << "Scanning directory" << (selection.recursive ? ": " : " (non-recursive): ")
                   << selection.root_directory << std::endl;
-        int processed = db.scan_directory_parallel(selection.root_directory, timer, reporter, 0, selection.recursive);
+        int processed = db.scan_directory_parallel(selection.root_directory, timer, reporter, 0,
+                                                   selection.recursive, selection.include_pdfs);
         if (processed < 0) {
             std::cerr << "Error: Failed to scan directory" << std::endl;
             reporter.stop();
@@ -981,22 +982,34 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
         if (selection.explicit_selection) {
             std::unordered_set<std::string> wanted(selection.files.begin(), selection.files.end());
             for (auto& img : all_dir) {
-                if (wanted.count(normalize_path(img.path))) {
+                const std::string norm = normalize_path(img.path);
+                const auto vp = parse_virtual_image_path(norm);
+                if (vp.is_virtual && !selection.include_pdfs) continue;
+                if (wanted.count(norm) || (vp.is_virtual && wanted.count(vp.container_path))) {
                     images.push_back(std::move(img));
                 }
             }
         } else if (!selection.recursive) {
             std::string norm_root = normalize_path(selection.root_directory);
             for (auto& img : all_dir) {
-                if (fs::path(img.path).parent_path().lexically_normal().string() == norm_root) {
+                const auto vp = parse_virtual_image_path(img.path);
+                if (vp.is_virtual && !selection.include_pdfs) continue;
+                const std::string& scope_path = vp.is_virtual ? vp.container_path : img.path;
+                if (fs::path(scope_path).parent_path().lexically_normal().string() == norm_root) {
                     images.push_back(std::move(img));
                 }
             }
         } else {
-            images = std::move(all_dir);
+            for (auto& img : all_dir) {
+                if (!selection.include_pdfs && parse_virtual_image_path(img.path).is_virtual) continue;
+                images.push_back(std::move(img));
+            }
         }
     } else {
-        images = db.get_all_images();
+        for (auto& img : db.get_all_images()) {
+            if (!selection.include_pdfs && parse_virtual_image_path(img.path).is_virtual) continue;
+            images.push_back(std::move(img));
+        }
     }
     timer.stop("Database Query");
 

@@ -23,7 +23,8 @@ int main(int argc, char* argv[]) {
             ("d,directory", "Directory of images to view or scan", cxxopts::value<std::string>())
             ("g,glob", "Glob pattern(s) of image files to view or scan", cxxopts::value<std::vector<std::string>>())
             ("n,no-recurse", "Do not recurse into subdirectories when reading a directory")
-            ("inputs", "Directories, image files, or glob patterns to explore", cxxopts::value<std::vector<std::string>>())
+            ("no-pdfs", "Do not extract or display images embedded inside PDF documents")
+            ("inputs", "Directories, image files, PDF documents, or glob patterns to explore", cxxopts::value<std::vector<std::string>>())
             ("s,scan", "Run batch scanner without launching GUI")
             ("pdf", "Generate PDF gallery from database without launching GUI", cxxopts::value<std::string>())
             ("db,database", "Path to LMDB database file", cxxopts::value<std::string>())
@@ -86,6 +87,7 @@ int main(int argc, char* argv[]) {
             raw_inputs.insert(raw_inputs.end(), pos.begin(), pos.end());
         }
         bool no_recurse = result.count("no-recurse") > 0;
+        bool no_pdfs = result.count("no-pdfs") > 0;
         std::string explicit_db = result.count("database") ? result["database"].as<std::string>() : "";
         bool verbose = result.count("verbose") > 0;
 
@@ -95,7 +97,7 @@ int main(int argc, char* argv[]) {
                 std::cerr << "Error: Must specify a directory or files to scan (e.g. picexplore --scan /path/to/photos)" << std::endl;
                 return 1;
             }
-            InputSelection selection = resolve_input_targets(raw_inputs, no_recurse);
+            InputSelection selection = resolve_input_targets(raw_inputs, no_recurse, "", !no_pdfs);
             if (!selection.error.empty()) {
                 std::cerr << "Error: " << selection.error << std::endl;
                 return 1;
@@ -203,8 +205,9 @@ int main(int argc, char* argv[]) {
             pdf_options.deduplicate_flat_views = (result.count("deduplicate") > 0);
             pdf_options.show_container_labels = (result.count("no-container-labels") == 0);
             InputSelection pdf_sel;
+            pdf_sel.include_pdfs = !no_pdfs;
             if (!raw_inputs.empty() || no_recurse) {
-                pdf_sel = resolve_input_targets(raw_inputs, no_recurse);
+                pdf_sel = resolve_input_targets(raw_inputs, no_recurse, "", !no_pdfs);
                 if (!pdf_sel.error.empty()) {
                     std::cerr << "Error: " << pdf_sel.error << std::endl;
                     return 1;
@@ -224,7 +227,8 @@ int main(int argc, char* argv[]) {
         AppSettings settings;
         settings.load();
 
-        InputSelection selection = resolve_input_targets(raw_inputs, no_recurse, ".");
+        const bool cli_include_pdfs = !no_pdfs;
+        InputSelection selection = resolve_input_targets(raw_inputs, no_recurse, ".", cli_include_pdfs);
         if (!selection.error.empty()) {
             std::cerr << "Error: " << selection.error << std::endl;
             return 1;
@@ -240,6 +244,9 @@ int main(int argc, char* argv[]) {
 
         MainWindow win(win_w, win_h, "PicExplore", selection.root_directory, explicit_db);
         win.set_scan_scope(selection.recursive, selection.files);
+        if (no_pdfs) {
+            win.set_include_pdfs(false);
+        }
         if (settings.save_window_size && settings.window_x >= 0 && settings.window_y >= 0) {
             win.position(settings.window_x, settings.window_y);
         }

@@ -23,6 +23,7 @@ public:
         std::string db_path;
         std::string cache_dir;
         bool recursive = true;
+        bool include_pdfs = true;
         bool has_explicit_files = false;
         std::vector<std::string> explicit_files;
     };

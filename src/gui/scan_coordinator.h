@@ -20,6 +20,7 @@ public:
     // that disappeared while the old session was stopping.
     void track_existing(const std::string& path) { if (!worker_.joinable()) known_.emplace(path, Record{}); }
     void set_recursive(bool recursive) { if (!worker_.joinable()) recursive_ = recursive; }
+    void set_include_pdfs(bool include_pdfs) { if (!worker_.joinable()) include_pdfs_ = include_pdfs; }
     void set_explicit_files(std::vector<std::string> files) {
         if (!worker_.joinable()) {
             has_explicit_files_ = true;
@@ -38,6 +39,10 @@ private:
         int width = 0, height = 0;
         int fail_count = 0;
     };
+    struct PdfRecord {
+        FileStamp stamp;
+        std::vector<PdfImageDescriptor> images;
+    };
     std::string directory_, db_path_;
     EventPublisher update_queue_;
     std::thread worker_;
@@ -47,12 +52,14 @@ private:
     bool dirty_ = false;
     bool explicit_rescan_ = false;
     bool recursive_ = true;
+    bool include_pdfs_ = true;
     bool has_explicit_files_ = false;
     bool initial_db_reconciled_ = false;
     bool reported_dir_error_ = false;
     std::vector<std::string> explicit_files_;
     std::vector<std::pair<std::string, std::string>> renames_;
     std::unordered_map<std::string, Record> known_;
+    std::unordered_map<std::string, PdfRecord> known_pdfs_;
     void run();
     bool reconcile(DatabaseManager& db);
     void rename(DatabaseManager& db, const std::string& from, const std::string& to);

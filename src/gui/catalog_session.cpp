@@ -37,6 +37,7 @@ void CatalogSession::start(const Config& cfg,
 
     scanner_ = std::make_unique<ScanCoordinator>(cfg.directory, queue, cfg.db_path, session_id);
     scanner_->set_recursive(cfg.recursive);
+    scanner_->set_include_pdfs(cfg.include_pdfs);
     if (cfg.has_explicit_files) {
         scanner_->set_explicit_files(cfg.explicit_files);
     }
