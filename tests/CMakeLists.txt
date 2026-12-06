@@ -49,6 +49,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_service_test(watcher_test)
 endif()
 add_service_test(decoder_test)
+add_service_test(pdf_reader_test)
 add_service_test(tile_test)
 add_service_test(work_budget_test)
 

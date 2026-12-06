@@ -1,5 +1,6 @@
 #include "gui/main_window.h"
 #include "utils.h"
+#include "pdfimg.hpp"
 #include <FL/Fl.H>
 #include <FL/Fl_Choice.H>
 #include <FL/Fl_Image_Surface.H>
@@ -390,6 +391,105 @@ struct MainWindowTestAccess {
         }
     }
 
+    static void pdf_container_browsing(const std::string& base) {
+        const std::string dir = base + "/pdf_gui";
+        std::filesystem::create_directories(dir);
+        // Write 1 standalone JPEG
+        auto standalone_jpg = encode_jpeg(std::vector<uint8_t>(96 * 96 * 3, 140).data(), 96, 96);
+        {
+            std::ofstream f(dir + "/photo.jpg", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(standalone_jpg.data()), standalone_jpg.size());
+        }
+        // Write a 2-page PDF containing 2 embedded images
+        const std::string pdf_path = normalize_path(dir + "/report.pdf");
+        {
+            pdfimg::PDFDocument doc;
+            assert(doc.open_stream(pdf_path));
+            std::vector<uint8_t> p1(128 * 96 * 3, 200);
+            std::vector<uint8_t> p2(96 * 128 * 3, 80);
+            doc.add_image_page(p1.data(), 128, 96, 128 * 3, true, pdfimg::CompressionType::JPEG, 150.0, 90);
+            doc.add_image_page(p2.data(), 96, 128, 96 * 3, true, pdfimg::CompressionType::Flate, 150.0);
+            assert(doc.save(pdf_path));
+        }
+
+        // 1. Directory scan includes PDF container box + embedded images, supports drilling in and toggling off/on
+        {
+            AppSettings defaults;
+            defaults.save();
+
+            MainWindow win(800, 600, "PDF GUI", dir, base + "/pdf_gui.db");
+            win.active_layout_ = LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP;
+            win.show();
+            win.start();
+            auto until = [&](auto cond) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                do {
+                    win.poll_events();
+                    Fl::check();
+                    if (cond()) return;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                } while (std::chrono::steady_clock::now() < deadline);
+                assert(false && "PDF GUI test timed out");
+            };
+            until([&] { return win.scan_complete_ && win.store_.size() == 3 && !win.layout_dirty_; });
+
+            bool found_pdf_container = false;
+            std::string first_virtual_path;
+            for (const auto& cbox : win.layout_result_.container_boxes) {
+                if (cbox.dir_path == pdf_path) found_pdf_container = true;
+            }
+            assert(found_pdf_container);
+            for (size_t i = 0; i < win.store_.size(); ++i) {
+                const auto& p = win.store_.at_position(i).filepath;
+                if (parse_virtual_image_path(p).is_virtual) {
+                    first_virtual_path = p;
+                    break;
+                }
+            }
+            assert(!first_virtual_path.empty());
+
+            // InfoPanel embedded PDF metadata summary
+            const std::string pdf_meta = InfoPanel::format_exif_summary(first_virtual_path);
+            assert(pdf_meta.find("Embedded PDF Image") != std::string::npos);
+            assert(pdf_meta.find(pdf_path) != std::string::npos);
+
+            // Drill into PDF container via directory filter
+            win.apply_directory_filter(pdf_path);
+            assert(win.directory_filter_ == pdf_path);
+            assert(win.layout_result_.boxes.size() == 2);
+
+            // Toggle PDFs off -> PDF images disappear and PDF filter clears
+            win.set_include_pdfs(false);
+            until([&] { return win.scan_complete_ && win.store_.size() == 1 && !win.layout_dirty_; });
+            assert(win.directory_filter_.empty());
+
+            // Toggle PDFs back on -> PDF images reappear from cache
+            win.set_include_pdfs(true);
+            until([&] { return win.scan_complete_ && win.store_.size() == 3 && !win.layout_dirty_; });
+            win.hide();
+        }
+
+        // 2. Single PDF CLI target opens gallery/treemap of its images (NOT single-image mode on the .pdf)
+        {
+            auto sel = resolve_input_targets({pdf_path}, false, "", true);
+            assert(sel.error.empty() && sel.files.size() == 1 && sel.files[0] == pdf_path);
+            MainWindow win(640, 480, "Single PDF", sel.root_directory, base + "/pdf_gui.db");
+            win.set_scan_scope(sel.recursive, sel.files);
+            win.show();
+            win.start();
+            assert(win.viewport_->current_mode() == VirtualViewport::ViewMode::GRID);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!win.scan_complete_ || win.store_.size() != 2) {
+                assert(std::chrono::steady_clock::now() < deadline);
+                win.poll_events();
+                Fl::check();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            assert(win.viewport_->current_mode() == VirtualViewport::ViewMode::GRID);
+            win.hide();
+        }
+    }
+
     static void watch_status(const std::string& base) {
         MainWindow window(640, 480, "Watch status", base + "/a", base + "/cache.db");
         const auto id = window.store_.add_image(base + "/a/photo.jpg", 1, 32, 32);
@@ -570,5 +670,6 @@ int main() {
     MainWindowTestAccess::info_panel_and_scheduler_hardening(base);
     MainWindowTestAccess::external_editor(base);
     MainWindowTestAccess::scan_scope_modes(base);
+    MainWindowTestAccess::pdf_container_browsing(base);
     std::filesystem::remove_all(base);
 }
