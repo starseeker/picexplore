@@ -94,19 +94,37 @@ class StatusReporter {
 std::vector<uint8_t> encode_jpeg(const unsigned char* rgb_data, int width, int height, int quality = 90);
 bool decode_jpeg_memory(const uint8_t* jpeg_data, size_t jpeg_size, std::vector<uint8_t>& rgb_data,
                         int& width, int& height, bool fast = false);
-bool is_image_file(const std::string& filepath);
-bool is_pdf_file(const std::string& filepath);
+enum class ContainerKind {
+    None,
+    Pdf,        // .pdf
+    OfficeZip,  // .odt, .odp, .ods, .odg, .docx, .pptx, .xlsx, .epub
+    Archive,    // .zip, .cbz, .tar, .tar.gz, .tgz, .tar.bz2, .tbz2, .tar.xz, .txz, .tar.zst, .tzst, .7z, .cbt
+    LegacyDoc   // Reserved for optional LibreOffice legacy docs (.doc, .ppt, .xls, .rtf, ...)
+};
 
-// Virtual path addressing an embedded image inside a PDF container:
-//   <normalized_pdf_path>/p0001_obj0042.jpg
+bool is_image_file(const std::string& filepath);
+ContainerKind classify_container_file(const std::string& filepath);
+bool is_pdf_file(const std::string& filepath);
+bool is_office_container_file(const std::string& filepath);
+bool is_archive_file(const std::string& filepath);
+bool is_container_file(const std::string& filepath);
+bool is_sequential_archive_file(const std::string& filepath);
+std::string container_badge_label(const std::string& filepath);
+
+// Virtual path addressing an embedded image inside a PDF, Office document, or archive container:
+//   PDF:            <normalized_pdf_path>/p0001_obj0042.jpg
+//   Office/Archive: <normalized_container_path>/<relative/member/path.jpg>
 struct VirtualImagePath {
     bool is_virtual = false;
+    ContainerKind kind = ContainerKind::None;
     std::string container_path;
-    int page = 0;
-    int obj_num = 0;
+    std::string member_path; // Relative path inside archive/office container
+    int page = 0;            // PDF 1-based page number
+    int obj_num = 0;         // PDF object number
     std::string ext;
 };
 std::string make_virtual_pdf_path(const std::string& pdf_path, int page, int obj_num, const std::string& ext);
+std::string make_virtual_archive_path(const std::string& container_path, const std::string& member_path);
 VirtualImagePath parse_virtual_image_path(const std::string& filepath);
 
 std::string get_picexplore_cache_dir(bool create_if_missing = false);
@@ -146,8 +164,12 @@ struct DecodeResult {
     explicit operator bool() const { return status == DecodeStatus::READY; }
 };
 ImageProbe probe_image(const std::string& path);
+ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::string& ext_hint = "");
 DecodeResult decode_image(const std::string& path, int max_width = 0, int max_height = 0,
                           const std::atomic<bool>* cancelled = nullptr);
+DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::string& ext_hint = "",
+                                 int max_width = 0, int max_height = 0,
+                                 const std::atomic<bool>* cancelled = nullptr);
 void orient_rgb(std::vector<uint8_t>& rgb, int& width, int& height, int orientation);
 bool load_jpeg_scaled(const std::string& path, int max_w, int max_h, std::vector<uint8_t>& rgb,
                       int& width, int& height, int* orig_w = nullptr, int* orig_h = nullptr);
@@ -166,6 +188,8 @@ struct InputSelection {
     std::string root_directory;
     bool recursive = true;
     bool include_pdfs = true;
+    bool include_office = true;
+    bool include_archives = true;
     bool explicit_selection = false;
     std::vector<std::string> files;
     std::string error;
@@ -173,4 +197,6 @@ struct InputSelection {
 InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
                                      bool no_recurse,
                                      const std::string& fallback_directory = "",
-                                     bool include_pdfs = true);
+                                     bool include_pdfs = true,
+                                     bool include_office = true,
+                                     bool include_archives = true);

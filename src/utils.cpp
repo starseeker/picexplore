@@ -24,11 +24,13 @@
 
 #include "utils.h"
 #include "platform.h"
+#include "archive_image_provider.h"
 #include "pdf_image_provider.h"
 #include "work_budget.h"
 #include <thread>
 #include <mutex>
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <png.h>
 #include <jpeglib.h>
@@ -264,17 +266,113 @@ bool decode_jpeg_memory(const uint8_t* jpeg_data, size_t jpeg_size, std::vector<
     return true;
 }
 
-bool is_pdf_file(const std::string& filepath) {
+namespace {
+
+std::string lower_ascii_sv(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return out;
+}
+
+bool ends_with_ci(std::string_view s, const char* suffix) {
+    const size_t sl = std::strlen(suffix);
+    if (s.size() < sl) return false;
+    const size_t off = s.size() - sl;
+    for (size_t i = 0; i < sl; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_raster_image_ext_lower(std::string_view ext) {
+    return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "bmp" ||
+           ext == "tga" || ext == "webp" || ext == "tif" || ext == "tiff";
+}
+
+} // namespace
+
+ContainerKind classify_container_file(const std::string& filepath) {
     std::string_view p(filepath);
     while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.remove_suffix(1);
-    if (p.size() < 4) return false;
-    size_t dot = p.find_last_of('.');
-    if (dot == std::string_view::npos || p.size() - dot != 4) return false;
     size_t slash = p.find_last_of("/\\");
-    if (slash != std::string_view::npos && dot < slash) return false;
-    return std::tolower(static_cast<unsigned char>(p[dot + 1])) == 'p' &&
-           std::tolower(static_cast<unsigned char>(p[dot + 2])) == 'd' &&
-           std::tolower(static_cast<unsigned char>(p[dot + 3])) == 'f';
+    std::string_view name = (slash == std::string_view::npos) ? p : p.substr(slash + 1);
+    if (name.size() < 4) return ContainerKind::None;
+
+    if (ends_with_ci(name, ".pdf")) return ContainerKind::Pdf;
+
+    // Office & Ebook ZIP containers
+    if (ends_with_ci(name, ".odt") || ends_with_ci(name, ".odp") ||
+        ends_with_ci(name, ".ods") || ends_with_ci(name, ".odg") ||
+        ends_with_ci(name, ".docx") || ends_with_ci(name, ".pptx") ||
+        ends_with_ci(name, ".xlsx") || ends_with_ci(name, ".epub")) {
+        return ContainerKind::OfficeZip;
+    }
+
+    // Random-access ZIP archives
+    if (ends_with_ci(name, ".zip") || ends_with_ci(name, ".cbz")) {
+        return ContainerKind::Archive;
+    }
+
+#ifdef PICEXPLORE_HAVE_LIBARCHIVE
+    // Sequential / libarchive archives
+    if (ends_with_ci(name, ".tar.gz") || ends_with_ci(name, ".tgz") ||
+        ends_with_ci(name, ".tar.bz2") || ends_with_ci(name, ".tbz2") ||
+        ends_with_ci(name, ".tar.xz") || ends_with_ci(name, ".txz") ||
+        ends_with_ci(name, ".tar.zst") || ends_with_ci(name, ".tzst") ||
+        ends_with_ci(name, ".tar") || ends_with_ci(name, ".7z") ||
+        ends_with_ci(name, ".cbt")) {
+        return ContainerKind::Archive;
+    }
+#endif
+
+    return ContainerKind::None;
+}
+
+bool is_pdf_file(const std::string& filepath) {
+    return classify_container_file(filepath) == ContainerKind::Pdf;
+}
+
+bool is_office_container_file(const std::string& filepath) {
+    return classify_container_file(filepath) == ContainerKind::OfficeZip;
+}
+
+bool is_archive_file(const std::string& filepath) {
+    return classify_container_file(filepath) == ContainerKind::Archive;
+}
+
+bool is_container_file(const std::string& filepath) {
+    return classify_container_file(filepath) != ContainerKind::None;
+}
+
+bool is_sequential_archive_file(const std::string& filepath) {
+    if (classify_container_file(filepath) != ContainerKind::Archive) return false;
+    std::string_view p(filepath);
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.remove_suffix(1);
+    return !(ends_with_ci(p, ".zip") || ends_with_ci(p, ".cbz"));
+}
+
+std::string container_badge_label(const std::string& filepath) {
+    std::string_view p(filepath);
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.remove_suffix(1);
+    size_t slash = p.find_last_of("/\\");
+    std::string_view name = (slash == std::string_view::npos) ? p : p.substr(slash + 1);
+    if (ends_with_ci(name, ".tar.gz"))  return "TAR.GZ";
+    if (ends_with_ci(name, ".tar.bz2")) return "TAR.BZ2";
+    if (ends_with_ci(name, ".tar.xz"))  return "TAR.XZ";
+    if (ends_with_ci(name, ".tar.zst")) return "TAR.ZST";
+    size_t dot = name.find_last_of('.');
+    if (dot != std::string_view::npos && dot + 1 < name.size()) {
+        std::string badge;
+        for (char c : name.substr(dot + 1)) {
+            badge.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        }
+        return badge;
+    }
+    return "DIR";
 }
 
 std::string make_virtual_pdf_path(const std::string& pdf_path, int page, int obj_num, const std::string& ext) {
@@ -295,60 +393,108 @@ std::string make_virtual_pdf_path(const std::string& pdf_path, int page, int obj
     return base + leaf;
 }
 
+std::string make_virtual_archive_path(const std::string& container_path, const std::string& member_path) {
+    std::string base = container_path;
+    while (base.size() > 1 && (base.back() == '/' || base.back() == '\\')) {
+        base.pop_back();
+    }
+    std::string rel = member_path;
+    std::replace(rel.begin(), rel.end(), '\\', '/');
+    while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+    return base + "/" + rel;
+}
+
 VirtualImagePath parse_virtual_image_path(const std::string& filepath) {
     VirtualImagePath out;
     std::string_view sv(filepath);
-    size_t slash = sv.find_last_of("/\\");
-    if (slash == std::string_view::npos || slash < 4 || slash + 1 >= sv.size()) return out;
+    if (sv.size() < 6) return out;
 
-    std::string_view parent = sv.substr(0, slash);
-    if (parent.size() < 4 ||
-        parent[parent.size() - 4] != '.' ||
-        std::tolower(static_cast<unsigned char>(parent[parent.size() - 3])) != 'p' ||
-        std::tolower(static_cast<unsigned char>(parent[parent.size() - 2])) != 'd' ||
-        std::tolower(static_cast<unsigned char>(parent[parent.size() - 1])) != 'f') {
-        return out;
+    // 1. Fast check for PDF virtual path (<pdf_path>/pNNNN_objMMMM.ext)
+    size_t last_slash = sv.find_last_of("/\\");
+    if (last_slash != std::string_view::npos && last_slash >= 4 && last_slash + 1 < sv.size()) {
+        std::string_view parent = sv.substr(0, last_slash);
+        if (ends_with_ci(parent, ".pdf")) {
+            std::string_view leaf = sv.substr(last_slash + 1);
+            if (leaf.size() >= 9 && leaf[0] == 'p') {
+                size_t pos = 1;
+                int page = 0;
+                size_t page_digits = 0;
+                while (pos < leaf.size() && std::isdigit(static_cast<unsigned char>(leaf[pos]))) {
+                    if (page_digits > 8) break;
+                    page = page * 10 + (leaf[pos] - '0');
+                    ++pos;
+                    ++page_digits;
+                }
+                if (page_digits > 0 && page_digits <= 8 && pos + 4 < leaf.size() &&
+                    leaf.compare(pos, 4, "_obj") == 0) {
+                    pos += 4;
+                    int obj_num = 0;
+                    size_t obj_digits = 0;
+                    while (pos < leaf.size() && std::isdigit(static_cast<unsigned char>(leaf[pos]))) {
+                        if (obj_digits > 9) break;
+                        obj_num = obj_num * 10 + (leaf[pos] - '0');
+                        ++pos;
+                        ++obj_digits;
+                    }
+                    if (obj_digits > 0 && obj_digits <= 9 && obj_num > 0 &&
+                        pos < leaf.size() && leaf[pos] == '.') {
+                        std::string_view ext = leaf.substr(pos + 1);
+                        if (!ext.empty() && ext.size() <= 8) {
+                            bool alnum = true;
+                            std::string lower_ext;
+                            lower_ext.reserve(ext.size());
+                            for (char c : ext) {
+                                if (!std::isalnum(static_cast<unsigned char>(c))) { alnum = false; break; }
+                                lower_ext.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                            }
+                            if (alnum) {
+                                out.is_virtual = true;
+                                out.kind = ContainerKind::Pdf;
+                                out.container_path.assign(parent.data(), parent.size());
+                                out.page = page;
+                                out.obj_num = obj_num;
+                                out.ext = std::move(lower_ext);
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    std::string_view leaf = sv.substr(slash + 1);
-    if (leaf.size() < 9 || leaf[0] != 'p') return out;
-    size_t pos = 1;
-    int page = 0;
-    size_t page_digits = 0;
-    while (pos < leaf.size() && std::isdigit(static_cast<unsigned char>(leaf[pos]))) {
-        if (page_digits > 8) return out;
-        page = page * 10 + (leaf[pos] - '0');
-        ++pos;
-        ++page_digits;
-    }
-    if (page_digits == 0 || pos + 4 >= leaf.size() || leaf.compare(pos, 4, "_obj") != 0) return out;
-    pos += 4;
+    // 2. Check for Office/Archive container prefix (<container_path>/<relative/member/img.ext>)
+    // Only consider paths whose leaf has a supported raster image extension.
+    if (last_slash == std::string_view::npos || last_slash + 1 >= sv.size()) return out;
+    std::string_view leaf = sv.substr(last_slash + 1);
+    size_t dot = leaf.find_last_of('.');
+    if (dot == std::string_view::npos || dot + 1 >= leaf.size()) return out;
+    std::string lower_ext = lower_ascii_sv(leaf.substr(dot + 1));
+    if (!is_raster_image_ext_lower(lower_ext)) return out;
 
-    int obj_num = 0;
-    size_t obj_digits = 0;
-    while (pos < leaf.size() && std::isdigit(static_cast<unsigned char>(leaf[pos]))) {
-        if (obj_digits > 9) return out;
-        obj_num = obj_num * 10 + (leaf[pos] - '0');
-        ++pos;
-        ++obj_digits;
-    }
-    if (obj_digits == 0 || obj_num <= 0 || pos >= leaf.size() || leaf[pos] != '.') return out;
-    ++pos;
-
-    std::string_view ext = leaf.substr(pos);
-    if (ext.empty() || ext.size() > 8) return out;
-    std::string lower_ext;
-    lower_ext.reserve(ext.size());
-    for (char c : ext) {
-        if (!std::isalnum(static_cast<unsigned char>(c))) return out;
-        lower_ext.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    size_t search = 0;
+    while (search < sv.size()) {
+        size_t sep = sv.find_first_of("/\\", search);
+        if (sep == std::string_view::npos || sep + 1 >= sv.size()) break;
+        if (sep >= 4) {
+            std::string prefix(sv.data(), sep);
+            const ContainerKind kind = classify_container_file(prefix);
+            if (kind == ContainerKind::OfficeZip || kind == ContainerKind::Archive) {
+                std::string_view member = sv.substr(sep + 1);
+                if (!member.empty() && member.find("..") == std::string_view::npos) {
+                    out.is_virtual = true;
+                    out.kind = kind;
+                    out.container_path = std::move(prefix);
+                    out.member_path.assign(member.data(), member.size());
+                    std::replace(out.member_path.begin(), out.member_path.end(), '\\', '/');
+                    out.ext = std::move(lower_ext);
+                    return out;
+                }
+            }
+        }
+        search = sep + 1;
     }
 
-    out.is_virtual = true;
-    out.container_path.assign(parent.data(), parent.size());
-    out.page = page;
-    out.obj_num = obj_num;
-    out.ext = std::move(lower_ext);
     return out;
 }
 
@@ -804,7 +950,20 @@ bool compute_file_hash(const std::string& filepath, std::string& hash_out, const
     hash_out.clear();
     const auto vp = parse_virtual_image_path(filepath);
     if (vp.is_virtual) {
-        return default_pdf_image_provider().compute_image_hash(vp.container_path, vp.obj_num, hash_out, cancelled);
+        if (vp.kind == ContainerKind::Pdf) {
+            return default_pdf_image_provider().compute_image_hash(vp.container_path, vp.obj_num, hash_out, cancelled);
+        }
+        std::vector<uint8_t> bytes;
+        if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes, cancelled) ||
+            bytes.empty()) {
+            return false;
+        }
+        XXH128_hash_t hash = XXH3_128bits(bytes.data(), bytes.size());
+        char hash_str[33];
+        snprintf(hash_str, sizeof(hash_str), "%016llx%016llx",
+                 (unsigned long long)hash.high64, (unsigned long long)hash.low64);
+        hash_out = hash_str;
+        return true;
     }
 
     FILE* fp = fopen(filepath.c_str(), "rb");
@@ -1020,22 +1179,468 @@ bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, s
 }
 
 
+namespace {
+
+struct TiffMemReadBuf {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    toff_t pos = 0;
+};
+
+tmsize_t tiff_mem_read(thandle_t h, void* ptr, tmsize_t sz) {
+    auto* b = static_cast<TiffMemReadBuf*>(h);
+    if (b->pos >= b->size) return 0;
+    const tmsize_t avail = static_cast<tmsize_t>(b->size - b->pos);
+    const tmsize_t n = std::min(sz, avail);
+    std::memcpy(ptr, b->data + b->pos, static_cast<size_t>(n));
+    b->pos += static_cast<toff_t>(n);
+    return n;
+}
+tmsize_t tiff_mem_write(thandle_t, void*, tmsize_t) { return -1; }
+toff_t tiff_mem_seek(thandle_t h, toff_t off, int whence) {
+    auto* b = static_cast<TiffMemReadBuf*>(h);
+    if (whence == SEEK_SET) b->pos = off;
+    else if (whence == SEEK_CUR) b->pos += off;
+    else if (whence == SEEK_END) b->pos = b->size + off;
+    return b->pos;
+}
+int tiff_mem_close(thandle_t) { return 0; }
+toff_t tiff_mem_size(thandle_t h) { return static_cast<TiffMemReadBuf*>(h)->size; }
+
+struct PngMemReadBuf {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    size_t pos = 0;
+};
+
+void png_mem_read_fn(png_structp png, png_bytep out, png_size_t len) {
+    auto* b = static_cast<PngMemReadBuf*>(png_get_io_ptr(png));
+    if (!b || b->pos + len > b->size) {
+        png_error(png, "Unexpected EOF in memory PNG");
+        return;
+    }
+    std::memcpy(out, b->data + b->pos, len);
+    b->pos += len;
+}
+
+bool load_jpeg_memory_scaled(const uint8_t* data, size_t size, int target_w, int target_h,
+                             std::vector<uint8_t>& rgb_data, int& out_w, int& out_h) {
+    if (!data || size < 2 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    jpeg_decompress_struct cinfo{};
+    struct DecoderJpegError jerr;
+    jerr.filepath = nullptr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = decoder_jpeg_error;
+    jerr.pub.output_message = decoder_jpeg_message;
+    if (setjmp(jerr.setjmp_buffer)) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, size);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    if (target_w <= 0) target_w = static_cast<int>(cinfo.image_width);
+    if (target_h <= 0) target_h = static_cast<int>(cinfo.image_height);
+    unsigned int scale = 1;
+    while (scale < 8 &&
+           (cinfo.image_width / (scale * 2)) >= static_cast<unsigned int>(target_w) &&
+           (cinfo.image_height / (scale * 2)) >= static_cast<unsigned int>(target_h)) {
+        scale *= 2;
+    }
+    cinfo.scale_num = 1;
+    cinfo.scale_denom = scale;
+    const bool is_cmyk = (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK);
+    cinfo.out_color_space = is_cmyk ? JCS_CMYK : JCS_RGB;
+    cinfo.dct_method = JDCT_IFAST;
+    cinfo.do_fancy_upsampling = FALSE;
+    jpeg_calc_output_dimensions(&cinfo);
+    if (uint64_t(cinfo.output_width) * cinfo.output_height > 64000000ULL) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    jpeg_start_decompress(&cinfo);
+    out_w = static_cast<int>(cinfo.output_width);
+    out_h = static_cast<int>(cinfo.output_height);
+    const int channels = cinfo.output_components;
+    rgb_data.resize(size_t(out_w) * out_h * channels);
+    const size_t row_stride = static_cast<size_t>(out_w) * channels;
+    while (cinfo.output_scanline < cinfo.output_height) {
+        unsigned char* row = rgb_data.data() + static_cast<size_t>(cinfo.output_scanline) * row_stride;
+        jpeg_read_scanlines(&cinfo, &row, 1);
+    }
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+
+    if (is_cmyk && channels == 4) {
+        std::vector<uint8_t> rgb(size_t(out_w) * out_h * 3);
+        for (size_t i = 0; i < size_t(out_w) * out_h; ++i) {
+            const uint8_t c = rgb_data[i * 4 + 0];
+            const uint8_t m = rgb_data[i * 4 + 1];
+            const uint8_t y = rgb_data[i * 4 + 2];
+            const uint8_t k = rgb_data[i * 4 + 3];
+            rgb[i * 3 + 0] = static_cast<uint8_t>((c * k) / 255);
+            rgb[i * 3 + 1] = static_cast<uint8_t>((m * k) / 255);
+            rgb[i * 3 + 2] = static_cast<uint8_t>((y * k) / 255);
+        }
+        rgb_data = std::move(rgb);
+    } else if (channels == 1) {
+        std::vector<uint8_t> rgb(size_t(out_w) * out_h * 3);
+        for (size_t i = 0; i < size_t(out_w) * out_h; ++i) {
+            const uint8_t g = rgb_data[i];
+            rgb[i * 3 + 0] = g;
+            rgb[i * 3 + 1] = g;
+            rgb[i * 3 + 2] = g;
+        }
+        rgb_data = std::move(rgb);
+    }
+    return true;
+}
+
+bool load_png_memory(const uint8_t* data, size_t size, int target_w, int target_h,
+                     std::vector<uint8_t>& rgb_out, int& out_w, int& out_h,
+                     const std::atomic<bool>* cancelled) {
+    if (!data || size < 8 || png_sig_cmp(data, 0, 8)) return false;
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) return false;
+    png_infop info = png_create_info_struct(png);
+    if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); return false; }
+
+    PngMemReadBuf buf{data, size, 0};
+    std::vector<uint8_t> row_buf;
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        return false;
+    }
+    png_set_read_fn(png, &buf, png_mem_read_fn);
+    png_read_info(png, info);
+
+    const int w = static_cast<int>(png_get_image_width(png, info));
+    const int h = static_cast<int>(png_get_image_height(png, info));
+    if (w <= 0 || h <= 0) { png_destroy_read_struct(&png, &info, nullptr); return false; }
+
+    const png_byte color = png_get_color_type(png, info);
+    const png_byte depth = png_get_bit_depth(png, info);
+    if (depth == 16) png_set_strip_16(png);
+    if (color == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (color == PNG_COLOR_TYPE_GRAY && depth < 8) png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+    if (color == PNG_COLOR_TYPE_GRAY || color == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
+    if ((color & PNG_COLOR_MASK_ALPHA) || png_get_valid(png, info, PNG_INFO_tRNS)) {
+        png_color_16 bg{0, 255, 255, 255, 255};
+        png_set_background(png, &bg, PNG_BACKGROUND_GAMMA_SCREEN, 0, 1.0);
+    }
+    png_read_update_info(png, info);
+
+    const bool can_stream = (png_get_interlace_type(png, info) == PNG_INTERLACE_NONE);
+    const bool want_scale = (target_w > 0 && target_h > 0 && (w > target_w || h > target_h));
+
+    if (can_stream && want_scale) {
+        const double sc = std::min(double(target_w) / w, double(target_h) / h);
+        const int tw = std::max(1, static_cast<int>(std::round(w * sc)));
+        const int th = std::max(1, static_cast<int>(std::round(h * sc)));
+        rgb_out.assign(size_t(tw) * th * 3, 0);
+        row_buf.resize(size_t(w) * 3);
+
+        std::vector<int> x_to_tx(static_cast<size_t>(w));
+        for (int x = 0; x < w; ++x) {
+            x_to_tx[x] = std::min(tw - 1, static_cast<int>((int64_t(x) * tw) / w));
+        }
+        std::vector<uint64_t> acc_r(size_t(tw), 0), acc_g(size_t(tw), 0), acc_b(size_t(tw), 0);
+        std::vector<uint32_t> cnt(size_t(tw), 0);
+        int cur_ty = 0;
+        auto flush = [&](int ty) {
+            uint8_t* dst = rgb_out.data() + size_t(ty) * tw * 3;
+            for (int tx = 0; tx < tw; ++tx) {
+                uint32_t c = cnt[tx];
+                if (c) {
+                    dst[tx * 3 + 0] = static_cast<uint8_t>((acc_r[tx] + c / 2) / c);
+                    dst[tx * 3 + 1] = static_cast<uint8_t>((acc_g[tx] + c / 2) / c);
+                    dst[tx * 3 + 2] = static_cast<uint8_t>((acc_b[tx] + c / 2) / c);
+                }
+            }
+            std::fill(acc_r.begin(), acc_r.end(), 0);
+            std::fill(acc_g.begin(), acc_g.end(), 0);
+            std::fill(acc_b.begin(), acc_b.end(), 0);
+            std::fill(cnt.begin(), cnt.end(), 0);
+        };
+        for (int y = 0; y < h; ++y) {
+            if ((y & 63) == 0 && cancelled && cancelled->load(std::memory_order_relaxed)) {
+                png_destroy_read_struct(&png, &info, nullptr);
+                return false;
+            }
+            png_read_row(png, row_buf.data(), nullptr);
+            const int ty = std::min(th - 1, static_cast<int>((int64_t(y) * th) / h));
+            if (ty != cur_ty) { flush(cur_ty); cur_ty = ty; }
+            for (int x = 0; x < w; ++x) {
+                const int tx = x_to_tx[x];
+                acc_r[tx] += row_buf[size_t(x) * 3 + 0];
+                acc_g[tx] += row_buf[size_t(x) * 3 + 1];
+                acc_b[tx] += row_buf[size_t(x) * 3 + 2];
+                cnt[tx] += 1;
+            }
+        }
+        flush(cur_ty);
+        png_read_end(png, info);
+        png_destroy_read_struct(&png, &info, nullptr);
+        out_w = tw;
+        out_h = th;
+        return true;
+    }
+
+    if (uint64_t(w) * h > 64000000ULL) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        return false;
+    }
+    rgb_out.resize(size_t(w) * h * 3);
+    std::vector<png_bytep> rows(static_cast<size_t>(h));
+    for (int y = 0; y < h; ++y) rows[y] = rgb_out.data() + size_t(y) * w * 3;
+    png_read_image(png, rows.data());
+    png_read_end(png, info);
+    png_destroy_read_struct(&png, &info, nullptr);
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+bool load_webp_memory(const uint8_t* data, size_t size, int target_w, int target_h,
+                      std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    int orig_w = 0, orig_h = 0;
+    if (!WebPGetInfo(data, size, &orig_w, &orig_h) || orig_w <= 0 || orig_h <= 0) return false;
+
+    WebPDecoderConfig config;
+    if (!WebPInitDecoderConfig(&config)) return false;
+    config.output.colorspace = MODE_RGB;
+    int dw = orig_w, dh = orig_h;
+    if (target_w > 0 && target_h > 0 && (orig_w > target_w || orig_h > target_h)) {
+        const double sc = std::min(double(target_w) / orig_w, double(target_h) / orig_h);
+        dw = std::max(1, static_cast<int>(std::round(orig_w * sc)));
+        dh = std::max(1, static_cast<int>(std::round(orig_h * sc)));
+        config.options.use_scaling = 1;
+        config.options.scaled_width = dw;
+        config.options.scaled_height = dh;
+    }
+    if (uint64_t(dw) * dh > 64000000ULL) { WebPFreeDecBuffer(&config.output); return false; }
+
+    rgb_out.resize(size_t(dw) * dh * 3);
+    config.output.u.RGBA.rgba = rgb_out.data();
+    config.output.u.RGBA.stride = dw * 3;
+    config.output.u.RGBA.size = rgb_out.size();
+    config.output.is_external_memory = 1;
+
+    const bool ok = (WebPDecode(data, size, &config) == VP8_STATUS_OK);
+    WebPFreeDecBuffer(&config.output);
+    if (!ok) { rgb_out.clear(); return false; }
+    out_w = dw;
+    out_h = dh;
+    return true;
+}
+
+bool load_tiff_memory(const uint8_t* data, size_t size,
+                      std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    TiffMemReadBuf buf{data, size, 0};
+    TIFFSetWarningHandler(nullptr);
+    TIFFSetErrorHandler(nullptr);
+    TIFF* tif = TIFFClientOpen("mem_tif", "rm", &buf, tiff_mem_read, tiff_mem_write,
+                               tiff_mem_seek, tiff_mem_close, tiff_mem_size, nullptr, nullptr);
+    if (!tif) return false;
+    uint32_t w = 0, h = 0;
+    TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
+    TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+    if (w == 0 || h == 0 || uint64_t(w) * h > 32000000ULL) {
+        TIFFClose(tif);
+        return false;
+    }
+    std::vector<uint32_t> raster(size_t(w) * h);
+    const int ok = TIFFReadRGBAImageOriented(tif, w, h, raster.data(), ORIENTATION_TOPLEFT, 0);
+    TIFFClose(tif);
+    if (!ok) return false;
+
+    out_w = static_cast<int>(w);
+    out_h = static_cast<int>(h);
+    rgb_out.resize(size_t(w) * h * 3);
+    for (size_t i = 0; i < size_t(w) * h; ++i) {
+        const uint32_t px = raster[i];
+        rgb_out[i * 3 + 0] = static_cast<uint8_t>(TIFFGetR(px));
+        rgb_out[i * 3 + 1] = static_cast<uint8_t>(TIFFGetG(px));
+        rgb_out[i * 3 + 2] = static_cast<uint8_t>(TIFFGetB(px));
+    }
+    return true;
+}
+
+} // namespace
+
+ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::string& ext_hint) {
+    (void)ext_hint;
+    ImageProbe result;
+    if (!data || size < 8) {
+        result.error = "Empty image buffer";
+        return result;
+    }
+    result.encoded_size = size;
+    int channels = 0;
+
+    if (size >= 8 && !png_sig_cmp(data, 0, 8)) {
+        result.format = ImageFormat::PNG;
+        result.supports_tiles = size >= 29 && data[28] == PNG_INTERLACE_NONE;
+    } else if (size >= 2 && data[0] == 0xff && data[1] == 0xd8) {
+        result.format = ImageFormat::JPEG;
+        result.supports_tiles = true;
+        TinyEXIF::EXIFInfo exif(data, static_cast<unsigned>(std::min<size_t>(size, 256 * 1024)));
+        if (exif.Orientation >= 1 && exif.Orientation <= 8) result.orientation = exif.Orientation;
+    } else if (size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
+        result.format = ImageFormat::WEBP;
+        WebPGetInfo(data, size, &result.width, &result.height);
+    } else if (size >= 4 && ((!memcmp(data, "II", 2) && (data[2] == 42 || data[2] == 43)) ||
+                             (!memcmp(data, "MM", 2) && (data[3] == 42 || data[3] == 43)))) {
+        result.format = ImageFormat::TIFF;
+        TiffMemReadBuf buf{data, size, 0};
+        TIFFSetWarningHandler(nullptr);
+        TIFFSetErrorHandler(nullptr);
+        TIFF* tif = TIFFClientOpen("mem_tif", "rm", &buf, tiff_mem_read, tiff_mem_write,
+                                   tiff_mem_seek, tiff_mem_close, tiff_mem_size, nullptr, nullptr);
+        if (tif) {
+            uint32_t w = 0, h = 0;
+            uint16_t planar = PLANARCONFIG_CONTIG;
+            TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
+            TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+            TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
+            TIFFClose(tif);
+            if (w <= INT_MAX && h <= INT_MAX) {
+                result.width = static_cast<int>(w);
+                result.height = static_cast<int>(h);
+                result.supports_tiles = (planar == PLANARCONFIG_CONTIG);
+            }
+        }
+    } else {
+        result.format = ImageFormat::OTHER;
+    }
+
+    if (result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF) {
+        if (size <= static_cast<size_t>(INT_MAX)) {
+            stbi_info_from_memory(data, static_cast<int>(size), &result.width, &result.height, &channels);
+        }
+    }
+    if (result.orientation >= 5) std::swap(result.width, result.height);
+    if (result.width <= 0 || result.height <= 0 || result.width > 1000000 || result.height > 1000000) {
+        result.width = result.height = 0;
+        result.supports_tiles = false;
+        result.error = "Cannot identify image header in memory";
+    }
+    return result;
+}
+
+DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::string& ext_hint,
+                                 int max_w, int max_h, const std::atomic<bool>* cancelled) {
+    DecodeResult result;
+    auto stopped = [&] { return cancelled && cancelled->load(); };
+    if (stopped()) { result.status = DecodeStatus::CANCELLED; return result; }
+    result.source = probe_image_memory(data, size, ext_hint);
+    if (!result.source) { result.error = result.source.error; return result; }
+    const auto& source = result.source;
+    const uint64_t pixels = uint64_t(source.width) * source.height;
+    const bool scaled = max_w > 0 && max_h > 0;
+    if ((!scaled && pixels > 64000000ULL) ||
+        (source.format == ImageFormat::TIFF && pixels > 16000000ULL) ||
+        (source.format == ImageFormat::OTHER && pixels > 32000000ULL)) {
+        result.status = DecodeStatus::TOO_LARGE;
+        result.error = "This embedded image exceeds the decoder memory limit; a smaller copy is required.";
+        return result;
+    }
+    uint64_t estimate = pixels * 6 + size + 1024 * 1024;
+    if (source.format == ImageFormat::JPEG && scaled) {
+        unsigned scale = 1;
+        while (scale < 8 && source.width / (scale * 2) >= unsigned(max_w) &&
+               source.height / (scale * 2) >= unsigned(max_h)) scale *= 2;
+        estimate = pixels / (scale * scale) * 6 + size + 1024 * 1024;
+    } else if (source.format == ImageFormat::PNG && source.supports_tiles && scaled) {
+        const double sc = std::min({1.0, double(max_w) / source.width, double(max_h) / source.height});
+        estimate = uint64_t(std::max(1, int(source.width * sc))) *
+                   uint64_t(std::max(1, int(source.height * sc))) * 6 + size + 1024 * 1024;
+    }
+    WorkPermit work(cancelled);
+    if (!work) { result.status = DecodeStatus::CANCELLED; return result; }
+    auto memory = ByteBudget::decode().acquire(estimate, cancelled);
+    if (!memory) {
+        result.status = stopped() ? DecodeStatus::CANCELLED : DecodeStatus::TOO_LARGE;
+        result.error = "Image decoding exceeds the shared memory budget.";
+        return result;
+    }
+
+    bool ok = false;
+    int tw = max_w, th = max_h;
+    if (source.orientation >= 5) std::swap(tw, th);
+    switch (source.format) {
+        case ImageFormat::JPEG: ok = load_jpeg_memory_scaled(data, size, tw, th, result.rgb, result.width, result.height); break;
+        case ImageFormat::PNG:  ok = load_png_memory(data, size, tw, th, result.rgb, result.width, result.height, cancelled); break;
+        case ImageFormat::WEBP: ok = load_webp_memory(data, size, tw, th, result.rgb, result.width, result.height); break;
+        case ImageFormat::TIFF: ok = load_tiff_memory(data, size, result.rgb, result.width, result.height); break;
+        default: {
+            if (size <= static_cast<size_t>(INT_MAX)) {
+                int ch = 0;
+                auto* pix = stbi_load_from_memory(data, static_cast<int>(size), &result.width, &result.height, &ch, 3);
+                if (pix) {
+                    result.rgb.assign(pix, pix + size_t(result.width) * result.height * 3);
+                    stbi_image_free(pix);
+                    ok = true;
+                }
+            }
+            break;
+        }
+    }
+    if (ok) {
+        orient_rgb(result.rgb, result.width, result.height, source.orientation);
+        if (scaled && (result.width > max_w || result.height > max_h)) {
+            const double sc = std::min(double(max_w) / result.width, double(max_h) / result.height);
+            const int rw = std::max(1, int(result.width * sc));
+            const int rh = std::max(1, int(result.height * sc));
+            std::vector<uint8_t> resized(size_t(rw) * rh * 3);
+            ok = stbir_resize_uint8_linear(result.rgb.data(), result.width, result.height, 0,
+                                           resized.data(), rw, rh, 0, STBIR_RGB) != nullptr;
+            result.rgb = std::move(resized);
+            result.width = rw;
+            result.height = rh;
+        }
+    }
+    if (stopped()) result.status = DecodeStatus::CANCELLED;
+    else if (ok && result.width > 0 && result.height > 0 &&
+             result.rgb.size() == size_t(result.width) * result.height * 3) {
+        result.status = DecodeStatus::READY;
+    } else {
+        result.rgb.clear();
+        result.error = "Cannot decode embedded image";
+    }
+    return result;
+}
+
 ImageProbe probe_image(const std::string& path) {
     ImageProbe result;
     const auto vp = parse_virtual_image_path(path);
     if (vp.is_virtual) {
-        PdfImageDescriptor desc;
-        if (default_pdf_image_provider().probe_image(vp.container_path, vp.obj_num, desc) &&
-            desc.width > 0 && desc.height > 0 && desc.width <= 1000000 && desc.height <= 1000000) {
-            result.format = (desc.ext == "jpg") ? ImageFormat::JPEG : ImageFormat::OTHER;
-            result.width = desc.width;
-            result.height = desc.height;
-            result.orientation = 1;
-            result.encoded_size = desc.encoded_size;
-            result.supports_tiles = PdfImageProvider::supports_streaming(desc);
-        } else {
-            result.error = "Cannot identify embedded PDF image: " + path;
+        if (vp.kind == ContainerKind::Pdf) {
+            PdfImageDescriptor desc;
+            if (default_pdf_image_provider().probe_image(vp.container_path, vp.obj_num, desc) &&
+                desc.width > 0 && desc.height > 0 && desc.width <= 1000000 && desc.height <= 1000000) {
+                result.format = (desc.ext == "jpg") ? ImageFormat::JPEG : ImageFormat::OTHER;
+                result.width = desc.width;
+                result.height = desc.height;
+                result.orientation = 1;
+                result.encoded_size = desc.encoded_size;
+                result.supports_tiles = PdfImageProvider::supports_streaming(desc);
+            } else {
+                result.error = "Cannot identify embedded PDF image: " + path;
+            }
+            return result;
         }
+        std::vector<uint8_t> bytes;
+        if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes) || bytes.empty()) {
+            result.error = "Cannot extract embedded image: " + path;
+            return result;
+        }
+        result = probe_image_memory(bytes.data(), bytes.size(), vp.ext);
+        if (!result) result.error = "Cannot identify embedded image: " + path;
         return result;
     }
 
@@ -1117,6 +1722,22 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     const auto& source = result.source;
     const auto vp = parse_virtual_image_path(path);
     if (vp.is_virtual) {
+        if (vp.kind != ContainerKind::Pdf) {
+            std::vector<uint8_t> bytes;
+            if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes, cancelled) ||
+                bytes.empty()) {
+                result.status = stopped() ? DecodeStatus::CANCELLED : DecodeStatus::FAILED;
+                result.error = "Cannot extract embedded image " + path;
+                return result;
+            }
+            DecodeResult mem_res = decode_image_memory(bytes.data(), bytes.size(), vp.ext, max_w, max_h, cancelled);
+            if (!stopped() && (!read_file_stamp(path, after) || before != after)) {
+                mem_res.status = DecodeStatus::SOURCE_CHANGED;
+                mem_res.rgb.clear();
+                mem_res.error = "Container changed while image was being decoded; retry.";
+            }
+            return mem_res;
+        }
         const uint64_t pixels = uint64_t(source.width) * source.height;
         const bool scaled = max_w > 0 && max_h > 0;
         const bool stream_scaled = scaled && source.supports_tiles;
@@ -1463,13 +2084,20 @@ bool has_glob_chars(const std::string& s) {
     return s.find_first_of("*?[{") != std::string::npos;
 }
 
-void collect_directory_images(const std::string& dir, bool recursive, bool include_pdfs,
+void collect_directory_images(const std::string& dir, bool recursive,
+                              bool include_pdfs, bool include_office, bool include_archives,
                               std::vector<std::string>& out,
                               std::unordered_set<std::string>& seen) {
     namespace fs = std::filesystem;
     std::error_code ec;
     auto accepts = [&](const std::string& p) {
-        return !is_cache_or_db_path(p) && (is_image_file(p) || (include_pdfs && is_pdf_file(p)));
+        if (is_cache_or_db_path(p)) return false;
+        if (is_image_file(p)) return true;
+        const ContainerKind ck = classify_container_file(p);
+        if (ck == ContainerKind::Pdf) return include_pdfs;
+        if (ck == ContainerKind::OfficeZip) return include_office;
+        if (ck == ContainerKind::Archive) return include_archives;
+        return false;
     };
     if (recursive) {
         fs::recursive_directory_iterator it(dir, fs::directory_options::none, ec), end;
@@ -1569,11 +2197,15 @@ std::string common_parent_directory(const std::vector<std::string>& files) {
 InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
                                      bool no_recurse,
                                      const std::string& fallback_directory,
-                                     bool include_pdfs) {
+                                     bool include_pdfs,
+                                     bool include_office,
+                                     bool include_archives) {
     namespace fs = std::filesystem;
     InputSelection sel;
     sel.recursive = !no_recurse;
     sel.include_pdfs = include_pdfs;
+    sel.include_office = include_office;
+    sel.include_archives = include_archives;
 
     if (raw_inputs.empty()) {
         sel.explicit_selection = false;
@@ -1599,7 +2231,13 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
     sel.explicit_selection = true;
     std::unordered_set<std::string> seen;
     auto accepts_file = [&](const std::string& p) {
-        return !is_cache_or_db_path(p) && (is_image_file(p) || (include_pdfs && is_pdf_file(p)));
+        if (is_cache_or_db_path(p)) return false;
+        if (is_image_file(p)) return true;
+        const ContainerKind ck = classify_container_file(p);
+        if (ck == ContainerKind::Pdf) return include_pdfs;
+        if (ck == ContainerKind::OfficeZip) return include_office;
+        if (ck == ContainerKind::Archive) return include_archives;
+        return false;
     };
 
     for (const auto& arg : raw_inputs) {
@@ -1612,7 +2250,8 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
                     if (seen.insert(norm).second) sel.files.push_back(norm);
                 }
             } else if (fs::is_directory(arg, ec)) {
-                collect_directory_images(normalize_path(arg), !no_recurse, include_pdfs, sel.files, seen);
+                collect_directory_images(normalize_path(arg), !no_recurse,
+                                         include_pdfs, include_office, include_archives, sel.files, seen);
             }
         } else {
             std::vector<std::string> matches;
@@ -1629,7 +2268,8 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
                         if (seen.insert(norm).second) sel.files.push_back(norm);
                     }
                 } else if (fs::is_directory(m, mec)) {
-                    collect_directory_images(normalize_path(m), !no_recurse, include_pdfs, sel.files, seen);
+                    collect_directory_images(normalize_path(m), !no_recurse,
+                                             include_pdfs, include_office, include_archives, sel.files, seen);
                 }
             }
         }

@@ -1,6 +1,7 @@
 #include "tile_manager.h"
 #include "../platform.h"
 #include "../pdf_image_provider.h"
+#include "../archive_image_provider.h"
 #include "utils.h"
 #include <png.h>
 #include <jpeglib.h>
@@ -763,7 +764,7 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
 
     bool built = false;
     const auto vp = parse_virtual_image_path(req.path);
-    if (vp.is_virtual) {
+    if (vp.is_virtual && vp.kind == ContainerKind::Pdf) {
         const int total_stripes = (probe.height + TILE_SIZE - 1) / TILE_SIZE;
         int streamed_w = 0, streamed_h = 0;
         int rows_pushed = 0;
@@ -782,15 +783,22 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
             built = (rows_pushed == probe.height) && builder.finish();
         }
     } else {
+        std::string stream_path = req.path;
+        if (vp.is_virtual) {
+            if (!default_archive_image_provider().materialize_member_file(
+                    vp.container_path, vp.member_path, stream_path, &stop_) || stream_path.empty()) {
+                return false;
+            }
+        }
         switch (probe.format) {
             case ImageFormat::PNG:
-                built = stream_png_to_pyramid(req.path, builder, keep_going, on_progress);
+                built = stream_png_to_pyramid(stream_path, builder, keep_going, on_progress);
                 break;
             case ImageFormat::JPEG:
-                built = stream_jpeg_to_pyramid(req.path, probe.orientation, builder, keep_going, on_progress, &stop_);
+                built = stream_jpeg_to_pyramid(stream_path, probe.orientation, builder, keep_going, on_progress, &stop_);
                 break;
             case ImageFormat::TIFF:
-                built = stream_tiff_to_pyramid(req.path, builder, keep_going, on_progress);
+                built = stream_tiff_to_pyramid(stream_path, builder, keep_going, on_progress);
                 break;
             default:
                 return false;

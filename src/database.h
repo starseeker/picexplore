@@ -35,6 +35,7 @@
 #include "lmdb.h"
 #include "utils.h"
 #include "pdf_image_provider.h"
+#include "archive_image_provider.h"
 #include "concurrentqueue.h"
 
 struct SiftFeatureData;
@@ -89,6 +90,12 @@ struct CachedPdfContainer {
     std::vector<PdfImageDescriptor> images;
 };
 
+// Cached embedded-image directory index for an Office/Archive container file.
+struct CachedArchiveContainer {
+    FileStamp stamp;
+    std::vector<ArchiveImageDescriptor> images;
+};
+
 // Thread-safe LMDB manager backed by named sub-databases (meta, files, hashes, thumbs, sift, containers).
 // All read methods use independent lock-free scoped read transactions.
 // All write mutations happen exclusively through a scoped WriteTransaction handle.
@@ -129,11 +136,16 @@ public:
         bool mark_hash_ready(const std::string& hash);
         bool delete_hash_data(const std::string& hash);
 
-        // PDF container image index cache
+        // PDF & Archive/Office container image index cache
         bool store_pdf_container(const std::string& pdf_path, const FileStamp& stamp,
                                  const std::vector<PdfImageDescriptor>& images);
         bool delete_pdf_container(const std::string& pdf_path);
         bool get_pdf_container(const std::string& pdf_path, CachedPdfContainer& out) const;
+
+        bool store_archive_container(const std::string& container_path, const FileStamp& stamp,
+                                     const std::vector<ArchiveImageDescriptor>& images);
+        bool delete_archive_container(const std::string& container_path);
+        bool get_archive_container(const std::string& container_path, CachedArchiveContainer& out) const;
 
         // Transactional reads (see uncommitted writes in this transaction)
         bool get_hash_for_path(const std::string& filepath, std::string& hash_out) const;
@@ -162,9 +174,11 @@ public:
 
     // Scanning and thumbnail generation
     int scan_directory_parallel(const std::string& directory, Timer& timer, StatusReporter& reporter,
-                                int num_threads = 0, bool recursive = true, bool include_pdfs = true);
+                                int num_threads = 0, bool recursive = true,
+                                bool include_pdfs = true, bool include_office = true, bool include_archives = true);
     int scan_files_parallel(const std::vector<std::string>& image_files, Timer& timer,
-                            StatusReporter& reporter, int num_threads = 0, bool include_pdfs = true);
+                            StatusReporter& reporter, int num_threads = 0,
+                            bool include_pdfs = true, bool include_office = true, bool include_archives = true);
 
     // Lock-free concurrent reads (safe from any thread, even during active writes)
     std::vector<ImageInfo> get_all_images() const;
@@ -191,10 +205,13 @@ public:
     bool add_path_for_hash(const std::string& hash, const std::string& filepath);
     bool remove_path_for_hash(const std::string& hash, const std::string& filepath);
 
-    // PDF container image index cache
+    // PDF & Archive/Office container image index cache
     bool get_pdf_container(const std::string& pdf_path, CachedPdfContainer& out) const;
     bool store_pdf_container(const std::string& pdf_path, const FileStamp& stamp,
                              const std::vector<PdfImageDescriptor>& images);
+    bool get_archive_container(const std::string& container_path, CachedArchiveContainer& out) const;
+    bool store_archive_container(const std::string& container_path, const FileStamp& stamp,
+                                 const std::vector<ArchiveImageDescriptor>& images);
 
     // Batched database maintenance & cleanup
     int garbage_collect(const std::string& tile_cache_dir,
