@@ -1032,7 +1032,7 @@ ImageProbe probe_image(const std::string& path) {
             result.height = desc.height;
             result.orientation = 1;
             result.encoded_size = desc.encoded_size;
-            result.supports_tiles = false;
+            result.supports_tiles = PdfImageProvider::supports_streaming(desc);
         } else {
             result.error = "Cannot identify embedded PDF image: " + path;
         }
@@ -1119,7 +1119,9 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     if (vp.is_virtual) {
         const uint64_t pixels = uint64_t(source.width) * source.height;
         const bool scaled = max_w > 0 && max_h > 0;
-        if ((!scaled && pixels > 64000000) || (source.format != ImageFormat::JPEG && pixels > 32000000)) {
+        const bool stream_scaled = scaled && source.supports_tiles;
+        if ((!scaled && pixels > 64000000) ||
+            (source.format != ImageFormat::JPEG && !stream_scaled && pixels > 32000000)) {
             result.status = DecodeStatus::TOO_LARGE;
             result.error = "This embedded PDF image exceeds the decoder memory limit; a smaller copy is required.";
             return result;
@@ -1130,6 +1132,11 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
             while (scale < 8 && source.width / (scale * 2) >= unsigned(max_w) &&
                    source.height / (scale * 2) >= unsigned(max_h)) scale *= 2;
             estimate = pixels / (scale * scale) * 6 + 1024 * 1024;
+        } else if (stream_scaled) {
+            const double sc = std::min({1.0, double(max_w) / source.width, double(max_h) / source.height});
+            const uint64_t out_px = uint64_t(std::max(1, int(source.width * sc))) *
+                                    uint64_t(std::max(1, int(source.height * sc)));
+            estimate = out_px * 6 + uint64_t(source.width) * 48 + source.encoded_size + 2 * 1024 * 1024;
         }
         WorkPermit work(cancelled);
         if (!work) { result.status = DecodeStatus::CANCELLED; return result; }

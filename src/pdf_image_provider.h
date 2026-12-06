@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -82,6 +83,27 @@ public:
                                     int obj_num,
                                     std::string& hash_out,
                                     const std::atomic<bool>* cancelled = nullptr) const = 0;
+
+    // Stream full-resolution 8-bit RGB scanlines (y = 0..height-1) with O(width) memory
+    // for deep-zoom tile pyramid generation. Returns false if unsupported, failed, or cancelled.
+    virtual bool stream_image_rows(const std::string& pdf_path,
+                                   int obj_num,
+                                   int& out_width,
+                                   int& out_height,
+                                   const std::function<bool(int y, const uint8_t* rgb_row)>& row_cb,
+                                   const std::atomic<bool>* cancelled = nullptr) const = 0;
+
+    // Returns true if stream_image_rows() can stream this image with bounded memory.
+    static bool supports_streaming(const PdfImageDescriptor& desc) {
+        if (desc.has_smask || desc.width <= 0 || desc.height <= 0) return false;
+        return desc.filter == "DCTDecode" || desc.filter == "DCT" ||
+               desc.filter == "CCITTFaxDecode" || desc.filter == "CCF" ||
+               desc.filter == "FlateDecode" || desc.filter == "Fl" ||
+#ifdef PICEXPLORE_HAVE_JBIG2
+               desc.filter == "JBIG2Decode" ||
+#endif
+               desc.filter == "Raw";
+    }
 };
 
 // Returns the process-wide default PdfImageProvider instance (thread-safe).

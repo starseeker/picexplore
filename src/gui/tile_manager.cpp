@@ -1,5 +1,6 @@
 #include "tile_manager.h"
 #include "../platform.h"
+#include "../pdf_image_provider.h"
 #include "utils.h"
 #include <png.h>
 #include <jpeglib.h>
@@ -761,18 +762,39 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
     };
 
     bool built = false;
-    switch (probe.format) {
-        case ImageFormat::PNG:
-            built = stream_png_to_pyramid(req.path, builder, keep_going, on_progress);
-            break;
-        case ImageFormat::JPEG:
-            built = stream_jpeg_to_pyramid(req.path, probe.orientation, builder, keep_going, on_progress, &stop_);
-            break;
-        case ImageFormat::TIFF:
-            built = stream_tiff_to_pyramid(req.path, builder, keep_going, on_progress);
-            break;
-        default:
-            return false;
+    const auto vp = parse_virtual_image_path(req.path);
+    if (vp.is_virtual) {
+        const int total_stripes = (probe.height + TILE_SIZE - 1) / TILE_SIZE;
+        int streamed_w = 0, streamed_h = 0;
+        int rows_pushed = 0;
+        built = default_pdf_image_provider().stream_image_rows(
+            vp.container_path, vp.obj_num, streamed_w, streamed_h,
+            [&](int y, const uint8_t* rgb_row) -> bool {
+                if (!keep_going() || streamed_w != probe.width || streamed_h != probe.height) return false;
+                if (!builder.push_row(rgb_row)) return false;
+                ++rows_pushed;
+                if (((y + 1) % TILE_SIZE) == 0 || y + 1 == probe.height) {
+                    on_progress((y + 1 + TILE_SIZE - 1) / TILE_SIZE, total_stripes);
+                }
+                return true;
+            }, &stop_);
+        if (built) {
+            built = (rows_pushed == probe.height) && builder.finish();
+        }
+    } else {
+        switch (probe.format) {
+            case ImageFormat::PNG:
+                built = stream_png_to_pyramid(req.path, builder, keep_going, on_progress);
+                break;
+            case ImageFormat::JPEG:
+                built = stream_jpeg_to_pyramid(req.path, probe.orientation, builder, keep_going, on_progress, &stop_);
+                break;
+            case ImageFormat::TIFF:
+                built = stream_tiff_to_pyramid(req.path, builder, keep_going, on_progress);
+                break;
+            default:
+                return false;
+        }
     }
 
     if (!built || !current(req) || !read_file_stamp(req.path, after) || before != after) {
