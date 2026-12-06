@@ -6,6 +6,7 @@
 #include "gui/full_res_loader.h"
 #include "pdfimg.hpp"
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -702,6 +703,393 @@ void test_end_to_end_scanner_db_dedup_gc(const std::string& base) {
     std::cout << "[PASS] end-to-end scanner, LMDB v4 container cache, cross-dedup, FullResLoader, and GC\n";
 }
 
+// Independent minimal encrypt helpers for testing Standard Security Handler R2/R3/R4/R5.
+namespace enc_test {
+
+std::array<uint8_t, 16> md5(const uint8_t* data, size_t len) {
+    static constexpr uint32_t k[64] = {
+        0xd76aa478u,0xe8c7b756u,0x242070dbu,0xc1bdceeeu,0xf57c0fafu,0x4787c62au,0xa8304613u,0xfd469501u,
+        0x698098d8u,0x8b44f7afu,0xffff5bb1u,0x895cd7beu,0x6b901122u,0xfd987193u,0xa679438eu,0x49b40821u,
+        0xf61e2562u,0xc040b340u,0x265e5a51u,0xe9b6c7aau,0xd62f105du,0x02441453u,0xd8a1e681u,0xe7d3fbc8u,
+        0x21e1cde6u,0xc33707d6u,0xf4d50d87u,0x455a14edu,0xa9e3e905u,0xfcefa3f8u,0x676f02d9u,0x8d2a4c8au,
+        0xfffa3942u,0x8771f681u,0x6d9d6122u,0xfde5380cu,0xa4beea44u,0x4bdecfa9u,0xf6bb4b60u,0xbebfbc70u,
+        0x289b7ec6u,0xeaa127fau,0xd4ef3085u,0x04881d05u,0xd9d4d039u,0xe6db99e5u,0x1fa27cf8u,0xc4ac5665u,
+        0xf4292244u,0x432aff97u,0xab9423a7u,0xfc93a039u,0x655b59c3u,0x8f0ccc92u,0xffeff47du,0x85845dd1u,
+        0x6fa87e4fu,0xfe2ce6e0u,0xa3014314u,0x4e0811a1u,0xf7537e82u,0xbd3af235u,0x2ad7d2bbu,0xeb86d391u
+    };
+    static constexpr uint32_t s[64] = {
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22, 5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23, 6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+    };
+    uint32_t a0 = 0x67452301u, b0 = 0xefcdab89u, c0 = 0x98badcfeu, d0 = 0x10325476u;
+    const size_t nlen = ((len + 8) / 64 + 1) * 64;
+    std::vector<uint8_t> msg(nlen, 0);
+    if (len > 0) std::memcpy(msg.data(), data, len);
+    msg[len] = 0x80;
+    uint64_t bl = uint64_t(len) * 8;
+    for (int i = 0; i < 8; ++i) msg[nlen - 8 + i] = uint8_t((bl >> (i * 8)) & 0xFF);
+    auto rotl = [](uint32_t x, uint32_t r) { return (x << r) | (x >> (32 - r)); };
+    for (size_t off = 0; off < nlen; off += 64) {
+        uint32_t m[16];
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t* p = msg.data() + off + i * 4;
+            m[i] = uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+        }
+        uint32_t A = a0, B = b0, C = c0, D = d0;
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t F = (i < 16) ? ((B & C) | ((~B) & D)) : (i < 32) ? ((D & B) | ((~D) & C)) : (i < 48) ? (B ^ C ^ D) : (C ^ (B | (~D)));
+            uint32_t g = (i < 16) ? i : (i < 32) ? ((5 * i + 1) & 15) : (i < 48) ? ((3 * i + 5) & 15) : ((7 * i) & 15);
+            uint32_t t = D; D = C; C = B; B = B + rotl(A + F + k[i] + m[g], s[i]); A = t;
+        }
+        a0 += A; b0 += B; c0 += C; d0 += D;
+    }
+    std::array<uint8_t, 16> out{};
+    uint32_t st[4] = {a0, b0, c0, d0};
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) out[i * 4 + j] = uint8_t((st[i] >> (j * 8)) & 0xFF);
+    return out;
+}
+
+std::array<uint8_t, 32> sha256(const uint8_t* data, size_t len) {
+    static constexpr uint32_t k[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t h[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+    const size_t nlen = ((len + 8) / 64 + 1) * 64;
+    std::vector<uint8_t> msg(nlen, 0);
+    if (len > 0) std::memcpy(msg.data(), data, len);
+    msg[len] = 0x80;
+    uint64_t bl = uint64_t(len) * 8;
+    for (int i = 0; i < 8; ++i) msg[nlen - 1 - i] = uint8_t((bl >> (i * 8)) & 0xFF);
+    auto rotr = [](uint32_t x, uint32_t r) { return (x >> r) | (x << (32 - r)); };
+    for (size_t off = 0; off < nlen; off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t* p = msg.data() + off + i * 4;
+            w[i] = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ ((~e) & g)) + k[i] + w[i];
+            uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+            hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    std::array<uint8_t, 32> out{};
+    for (int i = 0; i < 8; ++i) for (int j = 0; j < 4; ++j) out[i * 4 + j] = uint8_t((h[i] >> ((3 - j) * 8)) & 0xFF);
+    return out;
+}
+
+void rc4(const uint8_t* key, size_t klen, uint8_t* data, size_t dlen) {
+    uint8_t S[256];
+    for (int i = 0; i < 256; ++i) S[i] = uint8_t(i);
+    uint8_t j = 0;
+    for (int i = 0; i < 256; ++i) { j = uint8_t(j + S[i] + key[i % klen]); std::swap(S[i], S[j]); }
+    uint8_t i = 0; j = 0;
+    for (size_t k = 0; k < dlen; ++k) {
+        i = uint8_t(i + 1); j = uint8_t(j + S[i]); std::swap(S[i], S[j]);
+        data[k] ^= S[uint8_t(S[i] + S[j])];
+    }
+}
+
+std::vector<uint8_t> aes_cbc_encrypt(const uint8_t* key, size_t klen, const uint8_t iv[16],
+                                     const std::vector<uint8_t>& plain, bool add_pkcs7) {
+    static constexpr uint8_t sbox[256] = {
+        0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+        0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+        0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+        0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+        0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+        0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+        0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+        0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+        0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+        0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+        0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+        0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+        0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+        0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+        0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+        0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+    };
+    static constexpr uint8_t rcon[11] = {0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36};
+    const int nk = int(klen / 4), nr = nk + 6;
+    uint8_t rk[240]{};
+    std::memcpy(rk, key, klen);
+    int gen = int(klen), ri = 1;
+    while (gen < (nr + 1) * 16) {
+        uint8_t tmp[4]; std::memcpy(tmp, rk + gen - 4, 4);
+        if ((gen % int(klen)) == 0) {
+            uint8_t t = tmp[0]; tmp[0] = sbox[tmp[1]] ^ rcon[ri++]; tmp[1] = sbox[tmp[2]]; tmp[2] = sbox[tmp[3]]; tmp[3] = sbox[t];
+        } else if (nk == 8 && (gen % int(klen)) == 16) {
+            for (int c = 0; c < 4; ++c) tmp[c] = sbox[tmp[c]];
+        }
+        for (int c = 0; c < 4; ++c) rk[gen + c] = rk[gen - int(klen) + c] ^ tmp[c];
+        gen += 4;
+    }
+    auto xtime = [](uint8_t x) -> uint8_t { return uint8_t((x << 1) ^ ((x & 0x80) ? 0x1b : 0)); };
+    std::vector<uint8_t> in = plain;
+    if (add_pkcs7) {
+        uint8_t pad = uint8_t(16 - (in.size() % 16));
+        in.insert(in.end(), pad, pad);
+    }
+    std::vector<uint8_t> out(in.size());
+    uint8_t prev[16]; std::memcpy(prev, iv, 16);
+    for (size_t off = 0; off < in.size(); off += 16) {
+        uint8_t st[16];
+        for (int i = 0; i < 16; ++i) st[i] = in[off + i] ^ prev[i] ^ rk[i];
+        for (int r = 1; r <= nr; ++r) {
+            for (int i = 0; i < 16; ++i) st[i] = sbox[st[i]];
+            uint8_t t = st[1]; st[1] = st[5]; st[5] = st[9]; st[9] = st[13]; st[13] = t;
+            std::swap(st[2], st[10]); std::swap(st[6], st[14]);
+            t = st[15]; st[15] = st[11]; st[11] = st[7]; st[7] = st[3]; st[3] = t;
+            if (r < nr) {
+                for (int c = 0; c < 4; ++c) {
+                    uint8_t a0 = st[c*4+0], a1 = st[c*4+1], a2 = st[c*4+2], a3 = st[c*4+3];
+                    uint8_t xr = a0 ^ a1 ^ a2 ^ a3;
+                    st[c*4+0] ^= xr ^ xtime(a0 ^ a1);
+                    st[c*4+1] ^= xr ^ xtime(a1 ^ a2);
+                    st[c*4+2] ^= xr ^ xtime(a2 ^ a3);
+                    st[c*4+3] ^= xr ^ xtime(a3 ^ a0);
+                }
+            }
+            for (int i = 0; i < 16; ++i) st[i] ^= rk[r * 16 + i];
+        }
+        std::memcpy(out.data() + off, st, 16);
+        std::memcpy(prev, st, 16);
+    }
+    return out;
+}
+
+std::string to_hex(const uint8_t* p, size_t n) {
+    static constexpr char h[] = "0123456789ABCDEF";
+    std::string out; out.reserve(n * 2);
+    for (size_t i = 0; i < n; ++i) { out.push_back(h[p[i] >> 4]); out.push_back(h[p[i] & 0xF]); }
+    return out;
+}
+
+} // namespace enc_test
+
+void test_encrypted_pdfs(const std::string& base) {
+    static constexpr uint8_t kPad[32] = {
+        0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,0x01,0x08,
+        0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,0x64,0x53,0x69,0x7A
+    };
+    const auto& provider = default_pdf_image_provider();
+    const uint8_t file_id[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    const std::string id_hex = enc_test::to_hex(file_id, 16);
+    const uint8_t owner_o[32] = {
+        0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x00,
+        0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xA0,0xB0,0xC0,0xD0,0xE0,0xF0,0x01
+    };
+    const int32_t perm_p = -3904;
+
+    auto derive_legacy_key = [&](const std::string& user_pw, int R, size_t key_len) {
+        uint8_t padded[32];
+        size_t n = std::min<size_t>(user_pw.size(), 32);
+        std::memcpy(padded, user_pw.data(), n);
+        if (n < 32) std::memcpy(padded + n, kPad, 32 - n);
+        std::vector<uint8_t> buf(padded, padded + 32);
+        buf.insert(buf.end(), owner_o, owner_o + 32);
+        uint32_t p32 = uint32_t(perm_p);
+        buf.push_back(uint8_t(p32 & 0xFF)); buf.push_back(uint8_t((p32 >> 8) & 0xFF));
+        buf.push_back(uint8_t((p32 >> 16) & 0xFF)); buf.push_back(uint8_t((p32 >> 24) & 0xFF));
+        buf.insert(buf.end(), file_id, file_id + 16);
+        auto d = enc_test::md5(buf.data(), buf.size());
+        if (R >= 3) for (int i = 0; i < 50; ++i) d = enc_test::md5(d.data(), key_len);
+        return std::vector<uint8_t>(d.begin(), d.begin() + key_len);
+    };
+
+    auto make_u = [&](const std::vector<uint8_t>& fk, int R) {
+        std::array<uint8_t, 32> u{};
+        if (R == 2) {
+            std::memcpy(u.data(), kPad, 32);
+            enc_test::rc4(fk.data(), fk.size(), u.data(), 32);
+        } else {
+            std::vector<uint8_t> in(kPad, kPad + 32);
+            in.insert(in.end(), file_id, file_id + 16);
+            auto h = enc_test::md5(in.data(), in.size());
+            std::vector<uint8_t> k(fk.size());
+            for (int i = 0; i < 20; ++i) {
+                for (size_t j = 0; j < fk.size(); ++j) k[j] = uint8_t(fk[j] ^ uint8_t(i));
+                enc_test::rc4(k.data(), k.size(), h.data(), 16);
+            }
+            std::memcpy(u.data(), h.data(), 16);
+        }
+        return u;
+    };
+
+    auto obj_key = [&](const std::vector<uint8_t>& fk, int obj_num, bool aes) {
+        std::vector<uint8_t> in = fk;
+        in.push_back(uint8_t(obj_num & 0xFF)); in.push_back(uint8_t((obj_num >> 8) & 0xFF));
+        in.push_back(uint8_t((obj_num >> 16) & 0xFF)); in.push_back(0); in.push_back(0);
+        if (aes) in.insert(in.end(), {'s','A','l','T'});
+        auto d = enc_test::md5(in.data(), in.size());
+        size_t len = std::min<size_t>(fk.size() + 5, 16);
+        return std::vector<uint8_t>(d.begin(), d.begin() + len);
+    };
+
+    // 1. V1/R2 RC4-40 empty-password PDF with encrypted Indexed palette string + encrypted stream
+    {
+        const std::string pdf_path = base + "/enc_r2_rc4_40.pdf";
+        auto fk = derive_legacy_key("", 2, 5);
+        auto u = make_u(fk, 2);
+        auto ok5 = obj_key(fk, 5, false);
+
+        std::vector<uint8_t> pal = {11, 222, 33}; // index 0 = (11, 222, 33)
+        enc_test::rc4(ok5.data(), ok5.size(), pal.data(), pal.size());
+        std::vector<uint8_t> raw(64 * 64, 0);
+        auto z = zlib_compress(raw.data(), raw.size());
+        enc_test::rc4(ok5.data(), ok5.size(), z.data(), z.size());
+
+        SimplePdfBuilder b;
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> >>");
+        b.add_obj(4, "<< /Filter /Standard /V 1 /R 2 /P " + std::to_string(perm_p) +
+                     " /O <" + enc_test::to_hex(owner_o, 32) + "> /U <" + enc_test::to_hex(u.data(), 32) + "> >>");
+        b.add_stream_obj(5,
+            "/Type /XObject /Subtype /Image /Width 64 /Height 64 /BitsPerComponent 8 "
+            "/ColorSpace [/Indexed /DeviceRGB 0 <" + enc_test::to_hex(pal.data(), pal.size()) + ">] /Filter /FlateDecode", z);
+        write_bytes(pdf_path, b.build(1, "/Encrypt 4 0 R /ID [<" + id_hex + "> <" + id_hex + ">]"));
+
+        std::vector<PdfImageDescriptor> list;
+        assert(provider.list_images(pdf_path, list, 64));
+        assert(list.size() == 1);
+        auto dec = provider.decode_image(pdf_path, 5, 0, 0);
+        assert(dec && dec.width == 64 && dec.height == 64);
+        assert(dec.rgb[0] == 11 && dec.rgb[1] == 222 && dec.rgb[2] == 33);
+    }
+
+    // 2. V2/R3 RC4-128 empty-password PDF + non-empty password rejection test
+    {
+        auto fk_empty = derive_legacy_key("", 3, 16);
+        auto u_empty = make_u(fk_empty, 3);
+        auto ok5 = obj_key(fk_empty, 5, false);
+
+        std::vector<uint8_t> rgb(64 * 64 * 3);
+        for (size_t i = 0; i < 64 * 64; ++i) { rgb[i*3+0] = 45; rgb[i*3+1] = 120; rgb[i*3+2] = 210; }
+        auto z = zlib_compress(rgb.data(), rgb.size());
+        enc_test::rc4(ok5.data(), ok5.size(), z.data(), z.size());
+
+        const std::string pdf_ok = base + "/enc_r3_rc4_128.pdf";
+        SimplePdfBuilder b;
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> >>");
+        b.add_obj(4, "<< /Filter /Standard /V 2 /R 3 /Length 128 /P " + std::to_string(perm_p) +
+                     " /O <" + enc_test::to_hex(owner_o, 32) + "> /U <" + enc_test::to_hex(u_empty.data(), 32) + "> >>");
+        b.add_stream_obj(5, "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode", z);
+        write_bytes(pdf_ok, b.build(1, "/Encrypt 4 0 R /ID [<" + id_hex + "> <" + id_hex + ">]"));
+
+        auto dec = provider.decode_image(pdf_ok, 5, 0, 0);
+        assert(dec && dec.width == 64 && dec.height == 64);
+        assert(dec.rgb[0] == 45 && dec.rgb[1] == 120 && dec.rgb[2] == 210);
+
+        // Same structure with non-empty user password "secret" -> MUST fail cleanly!
+        auto fk_pw = derive_legacy_key("secret", 3, 16);
+        auto u_pw = make_u(fk_pw, 3);
+        const std::string pdf_pw = base + "/enc_r3_user_pw.pdf";
+        SimplePdfBuilder b2;
+        b2.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b2.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b2.add_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> >>");
+        b2.add_obj(4, "<< /Filter /Standard /V 2 /R 3 /Length 128 /P " + std::to_string(perm_p) +
+                      " /O <" + enc_test::to_hex(owner_o, 32) + "> /U <" + enc_test::to_hex(u_pw.data(), 32) + "> >>");
+        b2.add_stream_obj(5, "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode", z);
+        write_bytes(pdf_pw, b2.build(1, "/Encrypt 4 0 R /ID [<" + id_hex + "> <" + id_hex + ">]"));
+
+        std::vector<PdfImageDescriptor> list;
+        std::string err;
+        assert(!provider.list_images(pdf_pw, list, 64, &err));
+        assert(err.find("password") != std::string::npos);
+    }
+
+    // 3. V4/R4 AES-128-CBC empty-password PDF
+    {
+        const std::string pdf_path = base + "/enc_r4_aes128.pdf";
+        auto fk = derive_legacy_key("", 4, 16);
+        auto u = make_u(fk, 4);
+        auto ok5 = obj_key(fk, 5, true);
+
+        std::vector<uint8_t> rgb(64 * 64 * 3);
+        for (size_t i = 0; i < 64 * 64; ++i) { rgb[i*3+0] = 200; rgb[i*3+1] = 75; rgb[i*3+2] = 15; }
+        auto z = zlib_compress(rgb.data(), rgb.size());
+        const uint8_t iv[16] = {9,8,7,6,5,4,3,2,1,0,15,14,13,12,11,10};
+        auto ct = enc_test::aes_cbc_encrypt(ok5.data(), 16, iv, z, true);
+        std::vector<uint8_t> stm(iv, iv + 16);
+        stm.insert(stm.end(), ct.begin(), ct.end());
+
+        SimplePdfBuilder b;
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> >>");
+        b.add_obj(4, "<< /Filter /Standard /V 4 /R 4 /Length 128 /P " + std::to_string(perm_p) +
+                     " /CF << /StdCF << /CFM /AESV2 /Length 16 >> >> /StmF /StdCF /StrF /StdCF "
+                     " /O <" + enc_test::to_hex(owner_o, 32) + "> /U <" + enc_test::to_hex(u.data(), 32) + "> >>");
+        b.add_stream_obj(5, "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode", stm);
+        write_bytes(pdf_path, b.build(1, "/Encrypt 4 0 R /ID [<" + id_hex + "> <" + id_hex + ">]"));
+
+        auto dec = provider.decode_image(pdf_path, 5, 0, 0);
+        assert(dec && dec.width == 64 && dec.height == 64);
+        assert(dec.rgb[0] == 200 && dec.rgb[1] == 75 && dec.rgb[2] == 15);
+    }
+
+    // 4. V5/R5 AES-256-CBC empty-password PDF
+    {
+        const std::string pdf_path = base + "/enc_r5_aes256.pdf";
+        std::vector<uint8_t> fk(32);
+        for (size_t i = 0; i < 32; ++i) fk[i] = uint8_t(0xA0 + i);
+        const uint8_t val_salt[8] = {1,3,5,7,9,11,13,15};
+        const uint8_t key_salt[8] = {2,4,6,8,10,12,14,16};
+        auto u_hash = enc_test::sha256(val_salt, 8);
+        std::vector<uint8_t> u48(u_hash.begin(), u_hash.end());
+        u48.insert(u48.end(), val_salt, val_salt + 8);
+        u48.insert(u48.end(), key_salt, key_salt + 8);
+
+        auto wrap_key = enc_test::sha256(key_salt, 8);
+        const uint8_t zero_iv[16] = {};
+        auto ue = enc_test::aes_cbc_encrypt(wrap_key.data(), 32, zero_iv, fk, false);
+
+        std::vector<uint8_t> rgb(64 * 64 * 3);
+        for (size_t i = 0; i < 64 * 64; ++i) { rgb[i*3+0] = 88; rgb[i*3+1] = 177; rgb[i*3+2] = 66; }
+        auto z = zlib_compress(rgb.data(), rgb.size());
+        const uint8_t iv[16] = {16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1};
+        auto ct = enc_test::aes_cbc_encrypt(fk.data(), 32, iv, z, true);
+        std::vector<uint8_t> stm(iv, iv + 16);
+        stm.insert(stm.end(), ct.begin(), ct.end());
+
+        SimplePdfBuilder b;
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im1 5 0 R >> >> >>");
+        b.add_obj(4, "<< /Filter /Standard /V 5 /R 5 /Length 256 /P " + std::to_string(perm_p) +
+                     " /CF << /StdCF << /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF "
+                     " /O <" + enc_test::to_hex(owner_o, 32) + "> /U <" + enc_test::to_hex(u48.data(), 48) +
+                     "> /UE <" + enc_test::to_hex(ue.data(), 32) + "> >>");
+        b.add_stream_obj(5, "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode", stm);
+        write_bytes(pdf_path, b.build(1, "/Encrypt 4 0 R /ID [<" + id_hex + "> <" + id_hex + ">]"));
+
+        auto dec = provider.decode_image(pdf_path, 5, 0, 0);
+        assert(dec && dec.width == 64 && dec.height == 64);
+        assert(dec.rgb[0] == 88 && dec.rgb[1] == 177 && dec.rgb[2] == 66);
+    }
+
+    std::cout << "[PASS] empty-password encrypted PDFs (R2 RC4-40, R3 RC4-128, R4 AES-128, R5 AES-256, password rejection)\n";
+}
+
 } // namespace
 
 int main() {
@@ -713,6 +1101,7 @@ int main() {
     test_virtual_path_roundtrip();
     test_pdfimg_roundtrip(base);
     test_synthetic_pdf_features(base);
+    test_encrypted_pdfs(base);
     test_end_to_end_scanner_db_dedup_gc(base);
 
     fs::remove_all(base);
