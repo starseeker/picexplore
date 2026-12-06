@@ -67,9 +67,9 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
   - **Hierarchical (Nested) Treemap** (<kbd>Ctrl+3</kbd>): Recursively clusters images by directory hierarchy into nested subfolder containers with depth-themed border frames and directory labels. Supports **interactive directory drill-down** (click any folder header to zoom in) and **parent directory navigation** (click the top parent bar to navigate back up).
 - **SIFT Visual Similarity Search**:
   - Embedded, zero-dependency C++ SIFT feature engine (derived from VLFeat) compiled directly into the executable.
-  - **Fast Mode**: Instant whole-collection similarity ranking using 128-dimensional global Root-SIFT vectors and cosine distance (<5 ms for thousands of images).
-  - **High Accuracy Mode**: Two-stage search combining global vector pre-filtering with fine-grained Lowe's ratio test keypoint matching.
-  - **Configurable Extraction Resolution**: Standard (256px) for fast general indexing or Fine Detail (512px) for intricate blueprints, drawings, and textures.
+  - **Fast Mode**: Instant whole-collection similarity ranking using 64-dimensional L2-normalized global embeddings (combining color, gradient-orientation, spatial, and aspect cues) with cosine distance (<5 ms for thousands of images).
+  - **High Accuracy Mode**: Keypoint matching on up to 48 salient 128-dimensional Root-SIFT descriptors per image using Lowe's ratio test.
+  - **Configurable Extraction Resolution**: Standard (256px) for fast general indexing or Fine Detail (512px) for intricate blueprints, drawings, and textures (cached independently per resolution in LMDB).
   - **Right-Click Instant Search**: Right-click any image in the collection to immediately sort the entire gallery by visual similarity.
 - **Triple Treemap Visual Styles**:
   - **All Thumbnails** *(Default)*: Center-cropped square thumbnail mosaic rendered across all tiles down to 1px with customizable hierarchy density thresholds (1px to 32px).
@@ -173,7 +173,7 @@ Options:
 ## Performance & Architecture
 
 - **Unified User Content Cache (`~/.cache/picexplore/cache.db`)**: Global content-addressable LMDB database caches metadata, multi-scale thumbnails, and SIFT vectors across all viewed folders. Opening subdirectories and subsequently opening parent directories instantly reuses cached thumbnails with zero re-decoding.
-- **Embedded SIFT Visual Search Engine**: Self-contained C++ implementation (derived from VLFeat) extracting 128-dimensional Root-SIFT descriptors directly from aspect-ratio thumbnails without requiring external computer vision frameworks.
+- **Embedded SIFT Visual Search Engine**: Self-contained C++ implementation (derived from VLFeat) extracting 64-D global embeddings and 128-D Root-SIFT keypoint descriptors directly from aspect-ratio thumbnails without requiring external computer vision frameworks.
 - **Squarified Treemap Layout Engine**: Zero-allocation C++17 algorithm utilizing sorted area index bounds and constant-time ratio evaluation to lay out 10,000+ images in under 1 millisecond.
 - **Lock-Free Multi-Core LMDB Reads**: Employs thread-local read-only transactions (`MDB_RDONLY`) without mutex locks, allowing worker threads across all CPU cores to decode thumbnails simultaneously.
 - **DCT-Domain JPEG Decoding**: Uses `libjpeg-turbo`'s IDCT scaling factors (1/1, 1/2, 1/4, 1/8) to decode JPEGs directly at requested thumbnail resolutions, saving significant CPU time and memory bandwidth.

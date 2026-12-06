@@ -1,5 +1,6 @@
 #include <iostream>
 #include <vector>
+#include <filesystem>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -57,7 +58,8 @@ void test_multiple_items_and_svg() {
 
     // Output SVG document for visual validation
     svg::Dimensions d(W, H);
-    svg::Document doc("treemap_test.svg", svg::Layout(d, svg::Layout::TopLeft));
+    svg::Document doc((std::filesystem::temp_directory_path() / "picexplore_treemap_test.svg").string(),
+                      svg::Layout(d, svg::Layout::TopLeft));
 
     std::vector<svg::Color> colors = {
         svg::Color(230, 126, 34),
@@ -146,7 +148,8 @@ void test_hierarchical_treemap() {
 
     // Export SVG for hierarchical visualization
     svg::Dimensions d(W, H);
-    svg::Document doc("hierarchical_treemap_test.svg", svg::Layout(d, svg::Layout::TopLeft));
+    svg::Document doc((std::filesystem::temp_directory_path() / "picexplore_hierarchical_treemap_test.svg").string(),
+                      svg::Layout(d, svg::Layout::TopLeft));
 
     // Draw background
     doc << svg::Rectangle(svg::Point(0, 0), W, H, svg::Fill(svg::Color(25, 25, 25)));

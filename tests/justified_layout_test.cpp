@@ -27,6 +27,7 @@
  */
 
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -135,7 +136,8 @@ int main(int argc, const char* argv[]) {
                   << std::chrono::duration_cast<std::chrono::milliseconds>(layout_end - layout_start).count()
                   << " ms.\n";
 
-        output_layout_svg(jl.boxes(), cfg.w, jl.height(), "jrl.svg");
+        output_layout_svg(jl.boxes(), cfg.w, jl.height(),
+                          (std::filesystem::temp_directory_path() / "picexplore_jrl.svg").string());
 
         return 0;
     } catch (const std::exception& e) {
