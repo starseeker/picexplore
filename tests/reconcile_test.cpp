@@ -201,5 +201,36 @@ int main() {
         assert(dstar.files.size() == 3);
     }
 
+    // 5. Existing filenames containing literal '[' / '{' characters are resolved as literal paths, not globs
+    {
+        const std::string bracket_img = root + "/photo[1]{a}.jpg";
+        write_jpeg(bracket_img, 20, 20, 90);
+        InputSelection lit = resolve_input_targets({bracket_img}, false);
+        assert(lit.error.empty() && lit.explicit_selection && lit.files.size() == 1);
+        assert(lit.files[0] == normalize_path(bracket_img));
+        fs::remove(bracket_img);
+    }
+
+    // 6. Unreadable sibling subdirectory does not block scanning readable sibling folders
+    if (geteuid() != 0) {
+        const std::string blocked = root + "/aaa_blocked";
+        const std::string readable = root + "/zzz_readable";
+        fs::create_directories(blocked);
+        fs::create_directories(readable);
+        write_jpeg(blocked + "/secret.jpg", 16, 16, 40);
+        write_jpeg(readable + "/visible.jpg", 16, 16, 140);
+        fs::permissions(blocked, fs::perms::none);
+
+        catalog.clear();
+        {
+            ScanCoordinator partial_scan(root, queue, base + "/cache.db");
+            partial_scan.start();
+            scan(false);
+            partial_scan.stop();
+        }
+        assert(catalog.find_by_filepath(readable + "/visible.jpg") != static_cast<size_t>(-1));
+        fs::permissions(blocked, fs::perms::owner_all);
+    }
+
     fs::remove_all(base);
 }

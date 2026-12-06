@@ -28,13 +28,14 @@ private:
     void expire_renames();
     void remove_subtree(const std::string& path);
     void changed();
-    void degraded(const std::string& reason);
+    void degraded(const std::string& reason, bool transient = false);
     std::string directory_;
     EventPublisher update_queue_;
     int inotify_fd_ = -1;
     std::atomic<bool> stop_requested_{false};
     std::thread watch_thread_;
     bool degraded_ = false;
+    bool transient_degraded_ = false;
     bool rebuild_ = false;
     bool changed_ = false;
     bool recursive_ = true;

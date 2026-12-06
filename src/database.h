@@ -1,7 +1,7 @@
 /*
- * database.h - LMDB database and thumbnail operations for picscan
+ * database.h - LMDB database and thumbnail operations for picexplore
  *
- * Copyright (c) 2025 Clifford Yapp
+ * Copyright (c) 2025-2026 Clifford Yapp
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -31,10 +31,12 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
-#include <future>
+#include <functional>
 #include "lmdb.h"
 #include "utils.h"
 #include "concurrentqueue.h"
+
+struct SiftFeatureData;
 
 // Image metadata structure for cached file attributes
 struct ImageMetadata {
@@ -59,146 +61,145 @@ struct ImageInfo {
     int orig_height = 0;
 };
 
-// Write task for batch database operations
+// Write task for batch database operations during parallel scanning
 struct WriteTask {
     enum TaskType {
-	STORE_PATH,
-	STORE_THUMBNAIL,
-	ADD_PATH_FOR_HASH,
-    STORE_FILE_RECORD
+        STORE_FILE_RECORD,
+        STORE_METADATA,
+        STORE_THUMBNAIL,
+        STORE_SIFT,
+        MARK_HASH_READY
     };
 
-    FileStamp stamp;
-    TaskType type;
-    std::string key;
-    std::vector<uint8_t> data;
-    std::string string_value; // For path storage
-
-    WriteTask() = default;
-    WriteTask(TaskType t, const std::string& k, const std::string& val)
-	: type(t), key(k), string_value(val) {}
-
-    WriteTask(TaskType t, const std::string& k, const std::vector<uint8_t>& d)
-	: type(t), key(k), data(d) {}
+    TaskType type = STORE_FILE_RECORD;
+    std::string hash;
+    std::string key;          // filepath for STORE_FILE_RECORD, tier for STORE_THUMBNAIL
+    int resolution = 0;       // for STORE_SIFT
+    FileStamp stamp;          // for STORE_FILE_RECORD
+    ImageMetadata meta{};     // for STORE_METADATA
+    std::vector<uint8_t> data;// JPEG bytes or serialized SIFT bytes
 };
 
 struct DatabaseEnvironment;
 
-// Database manager class
+// Thread-safe LMDB manager backed by named sub-databases (meta, files, hashes, thumbs, sift).
+// All read methods use independent lock-free scoped read transactions.
+// All write mutations happen exclusively through a scoped WriteTransaction handle.
 class DatabaseManager {
+public:
+    static constexpr int SCHEMA_VERSION = 3;
+
+    DatabaseManager();
+    ~DatabaseManager();
+
+    DatabaseManager(const DatabaseManager&) = delete;
+    DatabaseManager& operator=(const DatabaseManager&) = delete;
+
+    class WriteTransaction {
     public:
-	DatabaseManager();
-	~DatabaseManager();
+        explicit WriteTransaction(DatabaseManager& db);
+        ~WriteTransaction();
 
-        DatabaseManager(const DatabaseManager&) = delete;
-        DatabaseManager& operator=(const DatabaseManager&) = delete;
-        // A connection's explicit transaction belongs to its caller. Parallel
-        // readers use the *_concurrent methods; writers use this scoped guard.
-        class WriteTransaction {
-        public:
-            explicit WriteTransaction(DatabaseManager& db)
-                : db_(db), lock_(db.db_mutex_), active_(db.begin_transaction()) {}
-            ~WriteTransaction() { if (active_) db_.abort_transaction(); }
-            explicit operator bool() const { return active_; }
-            bool commit() {
-                if (!active_) return false;
-                active_ = false;
-                return db_.commit_transaction();
-            }
-        private:
-            DatabaseManager& db_;
-            std::unique_lock<std::mutex> lock_;
-            bool active_;
-        };
+        WriteTransaction(const WriteTransaction&) = delete;
+        WriteTransaction& operator=(const WriteTransaction&) = delete;
 
-        bool open(const std::string& db_path);
-	void close();
+        explicit operator bool() const { return txn_ != nullptr; }
+        bool commit();
+        void abort();
 
-	// Scanning and thumbnail generation
-	int scan_directory_parallel(const std::string& directory, Timer& timer, StatusReporter& reporter, int num_threads = 0, bool recursive = true);
-	int scan_files_parallel(const std::vector<std::string>& image_files, Timer& timer, StatusReporter& reporter, int num_threads = 0);
+        // File <-> Hash mapping & freshness
+        bool store_file_record(const std::string& filepath, const std::string& hash, const FileStamp& stamp);
+        bool remove_file_record(const std::string& filepath);
+        bool add_path_for_hash(const std::string& hash, const std::string& filepath);
+        bool remove_path_for_hash(const std::string& hash, const std::string& filepath);
+        bool set_paths_for_hash(const std::string& hash, const std::vector<std::string>& paths);
 
-	// Database querying
-	std::vector<ImageInfo> get_all_images();
-	std::vector<ImageInfo> get_images_for_directory(const std::string& directory);
+        // Metadata, thumbnails, SIFT, readiness
+        bool store_image_metadata(const std::string& hash, const ImageMetadata& meta);
+        bool store_thumbnail(const std::string& hash, const std::string& tier, const std::vector<uint8_t>& jpeg);
+        bool store_sift_features(const std::string& hash, int resolution, const SiftFeatureData& data);
+        bool store_sift_bytes(const std::string& hash, int resolution, const std::vector<uint8_t>& bytes);
+        bool mark_hash_ready(const std::string& hash);
+        bool delete_hash_data(const std::string& hash);
+
+        // Transactional reads (see uncommitted writes in this transaction)
+        bool get_hash_for_path(const std::string& filepath, std::string& hash_out) const;
+        std::vector<std::string> get_paths_for_hash(const std::string& hash) const;
+        bool get_image_metadata(const std::string& hash, ImageMetadata& meta) const;
+        bool has_thumbnail(const std::string& hash, const std::string& tier) const;
+        bool is_hash_ready(const std::string& hash) const;
 
     private:
-    std::shared_ptr<DatabaseEnvironment> environment_;
-	MDB_env* env_;
-	MDB_txn* txn_;
-	MDB_dbi dbi_;
-	bool is_open_;
-    int transaction_error_ = 0;
-    bool record_write_result(int error);
+        bool put_bytes(MDB_dbi dbi, const std::string& key, const void* data, size_t size);
+        bool put_string(MDB_dbi dbi, const std::string& key, const std::string& value);
+        bool del_key(MDB_dbi dbi, const std::string& key);
+        bool delete_prefix(MDB_dbi dbi, const std::string& prefix);
+        bool record_error(int rc);
 
-	// Parallel processing
-	mutable std::mutex db_mutex_;
-	std::atomic<bool> stop_processing_;
+        std::shared_ptr<DatabaseEnvironment> env_;
+        std::unique_lock<std::mutex> lock_;
+        MDB_txn* txn_ = nullptr;
+        int error_ = 0;
+    };
 
-	// Worker thread functions
-	void worker_thread(const std::vector<std::string>& files, size_t start_idx, size_t end_idx,
-		moodycamel::ConcurrentQueue<WriteTask>& write_queue,
-		Timer& timer, StatusReporter& reporter,
-		std::atomic<int>& processed_count, std::atomic<int>& skipped_count);
+    bool open(const std::string& db_path);
+    void close();
+    bool is_open() const { return is_open_; }
+    MDB_env* get_env() const;
 
-	// Writer thread function
-	void writer_thread(moodycamel::ConcurrentQueue<WriteTask>& write_queue,
-		std::atomic<bool>& workers_done,
-		Timer& timer, StatusReporter& reporter,
-		std::atomic<int>& write_count);
+    // Scanning and thumbnail generation
+    int scan_directory_parallel(const std::string& directory, Timer& timer, StatusReporter& reporter,
+                                int num_threads = 0, bool recursive = true);
+    int scan_files_parallel(const std::vector<std::string>& image_files, Timer& timer,
+                            StatusReporter& reporter, int num_threads = 0);
 
-	public:
-	// Database operations
-	bool begin_transaction();
-	bool commit_transaction();
-	void abort_transaction();
-	bool store_key_value(const std::string& key, const std::string& value);
-	bool store_key_data(const std::string& key, const std::vector<uint8_t>& data);
-	bool delete_key(const std::string& key);
-	bool get_key_value(const std::string& key, std::string& value);
-	bool get_key_value_concurrent(const std::string& key, std::string& value) const;
-	bool get_key_data(const std::string& key, std::vector<uint8_t>& data);
-	bool get_key_data_concurrent(const std::string& key, std::vector<uint8_t>& data) const;
-	bool get_hash_for_path(const std::string& filepath, std::string& hash_out);
-	bool get_hash_for_path_concurrent(const std::string& filepath, std::string& hash_out) const;
+    // Lock-free concurrent reads (safe from any thread, even during active writes)
+    std::vector<ImageInfo> get_all_images() const;
+    std::vector<ImageInfo> get_images_for_directory(const std::string& directory) const;
+    bool get_hash_for_path(const std::string& filepath, std::string& hash_out) const;
     bool get_valid_hash_for_path(const std::string& filepath, std::string& hash_out,
-                                FileStamp* stamp = nullptr) const;
+                                 FileStamp* stamp = nullptr) const;
     bool get_cached_file_record(const std::string& filepath, const FileStamp& current_stamp,
                                 std::string& hash_out, ImageMetadata& meta_out,
                                 int& best_thumb_size_out, bool* had_stale_record = nullptr) const;
-    // Called inside a write transaction. Both directions and file freshness change together.
-    bool store_file_record(const std::string& filepath, const std::string& hash, const FileStamp& stamp);
-    bool remove_file_record(const std::string& filepath);
-	std::vector<std::string> get_paths_for_hash(const std::string& hash);
-	bool set_paths_for_hash(const std::string& hash, const std::vector<std::string>& paths);
-	bool add_path_for_hash(const std::string& hash, const std::string& filepath);
-	bool remove_path_for_hash(const std::string& hash, const std::string& filepath);
-	bool load_image_info(const std::string& hash, ImageInfo& info);
-	bool store_image_metadata(const std::string& hash, const ImageMetadata& meta);
-	bool get_image_metadata(const std::string& hash, ImageMetadata& meta);
-	bool store_sift_features(const std::string& hash, const struct SiftFeatureData& data);
-	bool get_sift_features(const std::string& hash, struct SiftFeatureData& out_data) const;
-	bool extract_sift_from_cached_thumbnail(const std::string& hash, struct SiftFeatureData& out_data, int preferred_size = 512);
-	bool is_open() const { return is_open_; }
-	MDB_env* get_env() const { return env_; }
-	std::mutex& get_mutex() { return db_mutex_; }
+    std::vector<std::string> get_paths_for_hash(const std::string& hash) const;
+    bool get_image_metadata(const std::string& hash, ImageMetadata& meta) const;
+    bool get_thumbnail(const std::string& hash, const std::string& tier, std::vector<uint8_t>& jpeg_out) const;
+    bool is_hash_ready(const std::string& hash) const;
+    bool load_image_info(const std::string& hash, ImageInfo& info) const;
 
-	// Database maintenance & cleanup
-	int garbage_collect(const std::string& tile_cache_dir,
-	                    std::function<void(int checked, int total, int pruned)> progress_cb = nullptr,
-	                    std::atomic<bool>* stop_flag = nullptr);
+    // Resolution-tagged SIFT cache (e.g. resolution = 256 or 512)
+    bool store_sift_features(const std::string& hash, int resolution, const SiftFeatureData& data);
+    bool get_sift_features(const std::string& hash, int resolution, SiftFeatureData& out_data) const;
+    bool extract_sift_from_cached_thumbnail(const std::string& hash, SiftFeatureData& out_data,
+                                            int preferred_size = 512);
 
-	// Image processing helper
-	bool process_image_file(const std::string& filepath,
-		std::vector<WriteTask>& write_tasks,
-		Timer& timer, bool& should_skip);
+    // Convenience single-transaction mutators
+    bool add_path_for_hash(const std::string& hash, const std::string& filepath);
+    bool remove_path_for_hash(const std::string& hash, const std::string& filepath);
+
+    // Batched database maintenance & cleanup
+    int garbage_collect(const std::string& tile_cache_dir,
+                        std::function<void(int checked, int total, int pruned)> progress_cb = nullptr,
+                        std::atomic<bool>* stop_flag = nullptr);
+
+    // Image processing helper for headless parallel scanning
+    bool process_image_file(const std::string& filepath,
+                            std::vector<WriteTask>& write_tasks,
+                            Timer& timer, bool& should_skip);
+
+private:
+    std::shared_ptr<DatabaseEnvironment> environment_;
+    bool is_open_ = false;
+    std::atomic<bool> stop_processing_{false};
+
+    void worker_thread(const std::vector<std::string>& files, size_t start_idx, size_t end_idx,
+                       moodycamel::ConcurrentQueue<WriteTask>& write_queue,
+                       Timer& timer, StatusReporter& reporter,
+                       std::atomic<int>& processed_count, std::atomic<int>& skipped_count);
+
+    void writer_thread(moodycamel::ConcurrentQueue<WriteTask>& write_queue,
+                       std::atomic<bool>& workers_done,
+                       Timer& timer, StatusReporter& reporter,
+                       std::atomic<int>& write_count);
 };
-
-// Local Variables:
-// tab-width: 8
-// mode: C++
-// c-basic-offset: 4
-// indent-tabs-mode: t
-// c-file-style: "stroustrup"
-// End:
-// ex: shiftwidth=4 tabstop=8 cino=N-s

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
+#include <memory>
 #include "../third_party/concurrentqueue/concurrentqueue.h"
 #include "update_events.h"
 
@@ -18,18 +19,19 @@ public:
 
 private:
     EventPublisher update_queue_;
-    
+
     std::thread worker_;
     std::atomic<bool> stop_requested_{false};
-    
+
     std::mutex mutex_;
     std::condition_variable cv_;
-    
+
     bool has_request_{false};
     size_t pending_index_{0};
     std::string pending_filepath_;
     JobToken pending_token_;
     uint64_t cancellation_ = 0;
+    std::shared_ptr<std::atomic<bool>> active_cancel_;
 
     void worker_thread();
 };

@@ -1,6 +1,10 @@
 #include "scan_coordinator.h"
 #include <filesystem>
 #include <unordered_set>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <cerrno>
+#include <cstring>
 
 namespace fs = std::filesystem;
 
@@ -21,12 +25,14 @@ void ScanCoordinator::stop() {
 void ScanCoordinator::request_rescan() {
     std::lock_guard<std::mutex> lock(mutex_);
     dirty_ = true;
+    explicit_rescan_ = true;
     wake_.notify_one();
 }
 void ScanCoordinator::request_rename(const std::string& from, const std::string& to) {
     std::lock_guard<std::mutex> lock(mutex_);
     renames_.emplace_back(normalize_path(from), normalize_path(to));
     dirty_ = true;
+    explicit_rescan_ = true;
     wake_.notify_one();
 }
 void ScanCoordinator::error(const std::string& message) {
@@ -51,7 +57,7 @@ void ScanCoordinator::rename(DatabaseManager& db, const std::string& from, const
             stamp.inode != item.second.stamp.inode) continue;
         if (db.is_open()) {
             DatabaseManager::WriteTransaction tx(db);
-            if (!tx || !db.remove_file_record(item.first) || !tx.commit())
+            if (!tx || !tx.remove_file_record(item.first) || !tx.commit())
                 error("Could not update the cache after a rename. Use File > Rescan to retry.");
         }
         if (has_explicit_files_) {
@@ -71,6 +77,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
     std::unordered_set<std::string> seen;
     std::vector<std::string> stale_db_paths;
     bool complete = true, retry = false;
+    bool any_changes = !initial_db_reconciled_;
     std::unordered_multimap<std::string, std::string> identities;
     auto identity = [](const FileStamp& stamp) {
         return std::to_string(stamp.device) + ":" + std::to_string(stamp.inode);
@@ -123,6 +130,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                 retry = true;
                 continue;
             }
+            auto known = known_.find(item.path);
             Record record;
             record.stamp = item.before;
             record.width = item.width;
@@ -130,14 +138,20 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             bool ok = item.identified && record.width > 0 && record.height > 0;
             if (!ok) {
                 record.width = record.height = 0;
-                retry = true;
-                error("Cannot identify " + item.path + ". The file may be incomplete or damaged; use File > Rescan to retry.");
+                int prev_fails = (known != known_.end() && known->second.stamp == item.before) ? known->second.fail_count : 0;
+                record.fail_count = prev_fails + 1;
+                if (record.fail_count < 3) {
+                    retry = true;
+                }
+                if (record.fail_count == 1) {
+                    error("Cannot identify " + item.path + ". The file may be incomplete or damaged; use File > Rescan to retry.");
+                }
             }
-            auto known = known_.find(item.path);
             bool changed = known == known_.end() || known->second.stamp != item.before ||
                 known->second.width != record.width || known->second.height != record.height;
             known_[item.path] = record;
             if (changed) {
+                any_changes = true;
                 auto event = UpdateEvent::make_image_discovered(item.path, "",
                     record.width, record.height, record.height > 0 ? double(record.width) / record.height : 1.0,
                     item.before.size, item.before.modified_ns / 1000000000,
@@ -161,12 +175,14 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                     FileStamp previous;
                     if (candidate->second != path && !read_file_stamp(candidate->second, previous) && errno == ENOENT) {
                         rename(db, candidate->second, path);
+                        any_changes = true;
                         known = known_.find(path);
                         break;
                     }
                 }
             }
-            if (known != known_.end() && known->second.stamp == before && known->second.width > 0) {
+            if (known != known_.end() && known->second.stamp == before &&
+                (known->second.width > 0 || known->second.fail_count >= 3)) {
                 return true;
             }
             std::string cached_hash;
@@ -183,10 +199,11 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                     known->second.width != record.width || known->second.hash != record.hash;
                 known_[path] = record;
                 if (changed) {
+                    any_changes = true;
                     auto event = UpdateEvent::make_image_discovered(path, record.hash,
                         record.width, record.height, record.height > 0 ? double(record.width) / record.height : 1.0,
                         before.size, before.modified_ns / 1000000000,
-                        best_thumb_size > 0 ? ThumbQuality::SMALL : ThumbQuality::NONE);
+                        best_thumb_size > 0 ? canonical_thumb_quality(best_thumb_size) : ThumbQuality::NONE);
                     event.image.stamp = before;
                     update_queue_.enqueue(std::move(event));
                 }
@@ -215,52 +232,99 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             if (!is_cache_or_db_path(path, db_path_) && is_image_file(path)) {
                 if (!process_file(path, true)) break;
             }
-            if (++found % 1000 == 0) update_queue_.enqueue(UpdateEvent::make_scan_progress(found));
-        }
-    } else if (!recursive_) {
-        std::error_code ec;
-        fs::directory_iterator it(directory_, fs::directory_options::none, ec), end;
-        if (ec) {
-            complete = ec == std::errc::no_such_file_or_directory;
-            if (!complete) error("Cannot read " + directory_ + ": " + ec.message() + ". Use File > Rescan to retry.");
-        }
-        while (it != end && !stop_requested_) {
-            const auto entry = *it;
-            const std::string path = entry.path().lexically_normal().string();
-            std::error_code type_error;
-            bool is_dir = entry.is_directory(type_error);
-            if (type_error) complete = false;
-            if (!is_dir && !is_cache_or_db_path(path, db_path_) && is_image_file(path)) {
-                if (!process_file(path, false)) break;
-            }
-            it.increment(ec);
-            if (ec) { complete = false; error("Directory scan incomplete: " + ec.message() + ". Existing images have been kept; use File > Rescan to retry."); }
-            if (++found % 1000 == 0) update_queue_.enqueue(UpdateEvent::make_scan_progress(found));
+            if (++found % 1000 == 0) update_queue_.enqueue(UpdateEvent::make_scan_progress(static_cast<int>(found)));
         }
     } else {
-        std::error_code ec;
-        fs::recursive_directory_iterator it(directory_, fs::directory_options::none, ec), end;
-        if (ec) {
-            // Only confirmed absence permits removal. Permission and I/O failures do not.
-            complete = ec == std::errc::no_such_file_or_directory;
-            if (!complete) error("Cannot read " + directory_ + ": " + ec.message() + ". Use File > Rescan to retry.");
-        }
-        while (it != end && !stop_requested_) {
-            const auto entry = *it;
-            const std::string path = entry.path().lexically_normal().string();
-            std::error_code type_error;
-            bool is_dir = entry.is_directory(type_error);
-            if (type_error) complete = false;
-            if (is_cache_or_db_path(path, db_path_)) {
-                if (is_dir) it.disable_recursion_pending();
-            } else if (!is_dir && is_image_file(path)) {
-                if (!process_file(path, false)) break;
+        // Iterative POSIX opendir/readdir traversal:
+        // - Zero std::filesystem::path allocations per file
+        // - Continues scanning readable sibling folders when one subdirectory fails with EACCES
+        std::vector<std::string> dir_stack;
+        dir_stack.push_back(directory_);
+
+        while (!dir_stack.empty() && !stop_requested_) {
+            std::string cur_dir = std::move(dir_stack.back());
+            dir_stack.pop_back();
+
+            DIR* dp = opendir(cur_dir.c_str());
+            if (!dp) {
+                const int err = errno;
+                if (cur_dir == directory_ && err == ENOENT) {
+                    // Root directory itself is gone; confirmed absence.
+                } else {
+                    complete = false;
+                    if (!reported_dir_error_) {
+                        reported_dir_error_ = true;
+                        error("Cannot read " + cur_dir + ": " + std::strerror(err) +
+                              ". Existing images have been kept; use File > Rescan to retry.");
+                    }
+                }
+                continue;
             }
-            it.increment(ec);
-            if (ec) { complete = false; error("Directory scan incomplete: " + ec.message() + ". Existing images have been kept; use File > Rescan to retry."); }
-            if (++found % 1000 == 0) update_queue_.enqueue(UpdateEvent::make_scan_progress(found));
+
+            const bool cur_has_slash = (!cur_dir.empty() && cur_dir.back() == '/');
+            struct dirent* ent = nullptr;
+            while (!stop_requested_ && (ent = readdir(dp)) != nullptr) {
+                const char* name = ent->d_name;
+                if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+                    continue;
+                }
+
+                std::string child;
+                child.reserve(cur_dir.size() + 1 + std::strlen(name));
+                child.append(cur_dir);
+                if (!cur_has_slash) child.push_back('/');
+                child.append(name);
+
+                bool is_dir = false;
+                bool is_reg = false;
+#ifdef DT_DIR
+                if (ent->d_type == DT_DIR) {
+                    is_dir = true;
+                } else if (ent->d_type == DT_REG) {
+                    is_reg = true;
+                } else if (ent->d_type == DT_LNK) {
+                    struct stat st{};
+                    if (stat(child.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                        is_reg = true;
+                    }
+                } else if (ent->d_type == DT_UNKNOWN)
+#endif
+                {
+                    struct stat lst{};
+                    if (lstat(child.c_str(), &lst) == 0) {
+                        if (S_ISDIR(lst.st_mode)) is_dir = true;
+                        else if (S_ISREG(lst.st_mode)) is_reg = true;
+                        else if (S_ISLNK(lst.st_mode)) {
+                            struct stat st{};
+                            if (stat(child.c_str(), &st) == 0 && S_ISREG(st.st_mode)) is_reg = true;
+                        }
+                    } else {
+                        complete = false;
+                    }
+                }
+
+                if (is_cache_or_db_path(child, db_path_)) {
+                    continue;
+                }
+
+                if (is_dir) {
+                    if (recursive_) dir_stack.push_back(std::move(child));
+                } else if (is_reg && is_image_file(child)) {
+                    if (!process_file(child, false)) {
+                        closedir(dp);
+                        dp = nullptr;
+                        break;
+                    }
+                }
+
+                if (++found % 1000 == 0) {
+                    update_queue_.enqueue(UpdateEvent::make_scan_progress(static_cast<int>(found)));
+                }
+            }
+            if (dp) closedir(dp);
         }
     }
+
     if (!flush_header_batch() || stop_requested_) return false;
     std::vector<std::string> deleted_paths;
     if (complete) {
@@ -286,19 +350,22 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         DatabaseManager::WriteTransaction tx(db);
         bool ok = static_cast<bool>(tx);
         for (const auto& path : stale_db_paths) {
-            if (ok && !db.remove_file_record(path)) ok = false;
+            if (ok && !tx.remove_file_record(path)) ok = false;
         }
         for (const auto& path : deleted_paths) {
-            if (ok && !db.remove_file_record(path)) ok = false;
+            if (ok && !tx.remove_file_record(path)) ok = false;
         }
         if (!ok || !tx.commit()) {
             error("Could not remove a stale cache record. Use File > Rescan to retry.");
         }
     }
     for (const auto& path : deleted_paths) {
-        if (known_.erase(path)) update_queue_.enqueue(UpdateEvent::make_image_deleted(path));
+        if (known_.erase(path)) {
+            any_changes = true;
+            update_queue_.enqueue(UpdateEvent::make_image_deleted(path));
+        }
     }
-    update_queue_.enqueue(UpdateEvent::make_scan_complete());
+    update_queue_.enqueue(UpdateEvent::make_scan_complete(any_changes));
     return retry;
 }
 
@@ -309,6 +376,7 @@ void ScanCoordinator::run() {
     bool retry = reconcile(db);
     while (!stop_requested_) {
         std::vector<std::pair<std::string, std::string>> renames;
+        bool was_explicit = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             const auto delay = retry && retries < 3 ? std::chrono::milliseconds(250 << retries++) : std::chrono::milliseconds(30000);
@@ -320,7 +388,12 @@ void ScanCoordinator::run() {
                 retries = 0;
             }
             dirty_ = false;
+            was_explicit = explicit_rescan_;
+            explicit_rescan_ = false;
             renames.swap(renames_);
+        }
+        if (was_explicit) {
+            reported_dir_error_ = false;
         }
         for (const auto& item : renames) rename(db, item.first, item.second);
         retry = reconcile(db);

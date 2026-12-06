@@ -16,6 +16,7 @@ enum class ThumbQuality {
     MEDIUM = 128,  // 128px thumbnail
     LARGE = 256,   // 256px thumbnail
     XLARGE = 512,  // 512px thumbnail
+    XXLARGE = 1024,// 1024px thumbnail
     FULL = 2048,   // 2048px thumbnail
     SQUARE_64 = 6400,   // 64x64 square crop thumbnail
     SQUARE_128 = 12800  // 128x128 square crop thumbnail
@@ -23,6 +24,16 @@ enum class ThumbQuality {
 
 inline bool is_square_quality(ThumbQuality q) {
     return q == ThumbQuality::SQUARE_64 || q == ThumbQuality::SQUARE_128;
+}
+
+inline ThumbQuality canonical_thumb_quality(int max_dim) {
+    if (max_dim <= 32) return ThumbQuality::TINY;
+    if (max_dim <= 64) return ThumbQuality::SMALL;
+    if (max_dim <= 128) return ThumbQuality::MEDIUM;
+    if (max_dim <= 256) return ThumbQuality::LARGE;
+    if (max_dim <= 512) return ThumbQuality::XLARGE;
+    if (max_dim <= 1024) return ThumbQuality::XXLARGE;
+    return ThumbQuality::FULL;
 }
 
 // Identity of the catalog version a background job was allowed to read.
@@ -131,6 +142,11 @@ struct UpdateEvent {
     struct {
         int found;
     } progress;
+
+    // Payload for SCAN_COMPLETE
+    struct {
+        bool changed;
+    } scan_complete;
 
     // Payload for IMAGE_DELETED
     struct {
@@ -299,9 +315,10 @@ struct UpdateEvent {
         return e;
     }
 
-    static UpdateEvent make_scan_complete() {
+    static UpdateEvent make_scan_complete(bool changed = true) {
         UpdateEvent e{};
         e.type = Type::SCAN_COMPLETE;
+        e.scan_complete.changed = changed;
         return e;
     }
 

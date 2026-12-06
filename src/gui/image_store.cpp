@@ -23,9 +23,6 @@ void ImageStore::clear() {
     entries_.clear();
     order_.clear();
     path_to_index_.clear();
-    all_aspects_cache_.clear();
-    filtered_aspects_cache_.clear();
-    aspects_dirty_ = true;
     currently_visible_set_.clear();
     lru_list_.clear();
     lru_map_.clear();
@@ -65,7 +62,6 @@ size_t ImageStore::add_image(std::string filepath, double aspect_ratio,
     entry.file_timestamp = file_timestamp;
     if (stamp.valid) entry.file_stamp = stamp;
     if (!hash.empty()) entry.content_hash = hash;
-    aspects_dirty_ = true;
     return idx;
 }
 
@@ -92,7 +88,6 @@ void ImageStore::remove_image(std::string filepath) {
     path_to_index_.erase(filepath);
     order_.erase(std::remove(order_.begin(), order_.end(), index), order_.end());
     currently_visible_set_.erase(index);
-    aspects_dirty_ = true;
 }
 
 void ImageStore::rename_image(std::string old_filepath, std::string new_filepath) {
@@ -106,7 +101,6 @@ void ImageStore::rename_image(std::string old_filepath, std::string new_filepath
     ++entries_[index].revision;
     entries_[index].last_requested_generation = 0;
     path_to_index_[new_filepath] = index;
-    aspects_dirty_ = true;
 }
 
 
@@ -225,8 +219,9 @@ void ImageStore::set_thumbnail_rgb(size_t index, const std::string& filepath, Th
     entry.decoded.width = 0;
     entry.decoded.height = 0;
 
-    evict_memory_if_needed();
+    // Update LRU BEFORE evicting so the newly arrived thumbnail is never evicted immediately.
     update_lru(index);
+    evict_memory_if_needed();
 }
 
 ImageEntry& ImageStore::get(size_t index) {
@@ -259,30 +254,34 @@ std::vector<double> ImageStore::get_aspect_ratios() const {
     return ratios;
 }
 
-const std::vector<std::pair<size_t,double>>& ImageStore::get_filtered_aspects(const std::string& dir) const {
-    if (dir.empty()) {
-        if (aspects_dirty_) {
-            all_aspects_cache_.clear();
-            all_aspects_cache_.reserve(entries_.size());
-            for (size_t i = 0; i < entries_.size(); ++i) {
-                all_aspects_cache_.emplace_back(order_[i], at_position(i).aspect_ratio);
-            }
-            aspects_dirty_ = false;
-        }
-        return all_aspects_cache_;
-    } else {
-        filtered_aspects_cache_.clear();
-        filtered_aspects_cache_.reserve(entries_.size());
-        std::string prefix = dir;
-        if (prefix.back() != '/') prefix += '/';
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            const std::string& fp = at_position(i).filepath;
-            if (fp.size() > prefix.size() && fp.compare(0, prefix.size(), prefix) == 0) {
-                filtered_aspects_cache_.emplace_back(order_[i], at_position(i).aspect_ratio);
-            }
-        }
-        return filtered_aspects_cache_;
+std::vector<std::pair<size_t,double>> ImageStore::get_filtered_aspects(const std::string& dir, bool deduplicate) const {
+    std::vector<std::pair<size_t, double>> result;
+    result.reserve(order_.size());
+
+    std::string prefix = dir;
+    if (!prefix.empty() && prefix.back() != '/' && prefix.back() != '\\') {
+        prefix += '/';
     }
+
+    std::unordered_set<std::string> seen_hashes;
+    if (deduplicate) seen_hashes.reserve(order_.size());
+
+    for (size_t id : order_) {
+        const auto& entry = entries_.at(id);
+        if (!prefix.empty()) {
+            const std::string& fp = entry.filepath;
+            if (fp.size() <= prefix.size() || fp.compare(0, prefix.size(), prefix) != 0) {
+                continue;
+            }
+        }
+        if (deduplicate && !entry.content_hash.empty()) {
+            if (!seen_hashes.insert(entry.content_hash).second) {
+                continue;
+            }
+        }
+        result.emplace_back(id, entry.aspect_ratio);
+    }
+    return result;
 }
 
 
@@ -343,8 +342,6 @@ void ImageStore::sort_entries(SortCriteria criteria, bool ascending) {
         }
         return a.filepath < b.filepath;
     });
-
-    aspects_dirty_ = true;
 }
 
 struct SimilarityResult {
@@ -365,11 +362,12 @@ bool ImageStore::sort_by_similarity(size_t query_index, bool high_accuracy, Data
         db->get_valid_hash_for_path(query_path, query_hash);
     }
 
-    // Ensure query has SIFT features
+    // Ensure query has SIFT features at requested resolution tier
+    const int target_res = (preferred_size >= 512) ? 512 : 256;
     SiftFeatureData query_sift;
     if (db && !query_hash.empty()) {
-        if (!db->get_sift_features(query_hash, query_sift)) {
-            db->extract_sift_from_cached_thumbnail(query_hash, query_sift, preferred_size);
+        if (!db->get_sift_features(query_hash, target_res, query_sift)) {
+            db->extract_sift_from_cached_thumbnail(query_hash, query_sift, target_res);
         }
     }
     if (!query_sift.valid) {
@@ -382,10 +380,10 @@ bool ImageStore::sort_by_similarity(size_t query_index, bool high_accuracy, Data
             FileStamp current;
             if (entries_[query_index].file_stamp.valid &&
                 (!read_file_stamp(query_path, current) || current != entries_[query_index].file_stamp)) return false;
-            auto decoded = decode_image(query_path, preferred_size, preferred_size, stop_requested);
+            auto decoded = decode_image(query_path, target_res, target_res, stop_requested);
             if (decoded && SiftFeatureEngine::extract_from_rgb(decoded.rgb.data(), decoded.width, decoded.height, query_sift)) {
                 if (db && !query_hash.empty()) {
-                    db->store_sift_features(query_hash, query_sift);
+                    db->store_sift_features(query_hash, target_res, query_sift);
                 }
             }
         }
@@ -414,7 +412,7 @@ bool ImageStore::sort_by_similarity(size_t query_index, bool high_accuracy, Data
         size_t end = std::min(total, start + chunk_size);
         if (start >= end) continue;
 
-        workers.emplace_back([this, start, end, &query_sift, db, progress_counter, query_index, preferred_size, &results, high_accuracy, stop_requested]() {
+        workers.emplace_back([this, start, end, &query_sift, db, progress_counter, query_index, target_res, &results, high_accuracy, stop_requested]() {
             for (size_t i = start; i < end; ++i) {
                 if (stop_requested && stop_requested->load(std::memory_order_relaxed)) {
                     break;
@@ -436,9 +434,9 @@ bool ImageStore::sort_by_similarity(size_t query_index, bool high_accuracy, Data
                 }
 
                 if (db && !hash.empty()) {
-                    if (db->get_sift_features(hash, entry_sift)) {
+                    if (db->get_sift_features(hash, target_res, entry_sift)) {
                         has_sift = true;
-                    } else if (db->extract_sift_from_cached_thumbnail(hash, entry_sift, preferred_size)) {
+                    } else if (db->extract_sift_from_cached_thumbnail(hash, entry_sift, target_res)) {
                         has_sift = true;
                     }
                 }
@@ -457,14 +455,14 @@ bool ImageStore::sort_by_similarity(size_t query_index, bool high_accuracy, Data
                     bool stamp_ok = !entry.file_stamp.valid ||
                                     (read_file_stamp(entry.filepath, current) && current == entry.file_stamp);
                     if (stamp_ok) {
-                        auto decoded = decode_image(entry.filepath, preferred_size, preferred_size, stop_requested);
+                        auto decoded = decode_image(entry.filepath, target_res, target_res, stop_requested);
                         if (decoded && SiftFeatureEngine::extract_from_rgb(decoded.rgb.data(),
                                                                            decoded.width,
                                                                            decoded.height,
                                                                            entry_sift)) {
                             has_sift = true;
                             if (db && !hash.empty()) {
-                                db->store_sift_features(hash, entry_sift);
+                                db->store_sift_features(hash, target_res, entry_sift);
                             }
                         }
                     }
@@ -523,7 +521,6 @@ bool ImageStore::sort_by_similarity(size_t query_index, bool high_accuracy, Data
         return a.filepath < b.filepath;
     });
 
-    aspects_dirty_ = true;
     return true;
 }
 
@@ -550,12 +547,21 @@ void ImageStore::mark_visible(const std::vector<size_t>& visible_indices) {
 }
 
 void ImageStore::evict_memory_if_needed() {
+    bool all_cached_visible = false;
     while ((decoded_rgb_memory_used_ > MAX_DECODED_MEMORY || scaled_rgb_memory_used_ > MAX_SCALED_MEMORY) && !lru_list_.empty()) {
         auto victim = std::prev(lru_list_.end());
-        // Prefer off-screen entries, but visibility is not permission to exceed
-        // the byte budget (a treemap may expose the entire catalog at once).
-        for (auto it = lru_list_.rbegin(); it != lru_list_.rend(); ++it) {
-            if (!currently_visible_set_.count(*it)) { victim = std::prev(it.base()); break; }
+        // Prefer off-screen entries, but avoid O(N^2) rescans when every cached
+        // entry is currently visible (e.g. dense treemap mode).
+        if (!all_cached_visible) {
+            bool found_offscreen = false;
+            for (auto it = lru_list_.rbegin(); it != lru_list_.rend(); ++it) {
+                if (!currently_visible_set_.count(*it)) {
+                    victim = std::prev(it.base());
+                    found_offscreen = true;
+                    break;
+                }
+            }
+            if (!found_offscreen) all_cached_visible = true;
         }
         const auto id = *victim;
         auto& entry = entries_.at(id);
@@ -565,6 +571,8 @@ void ImageStore::evict_memory_if_needed() {
         entry.square_thumb = {};
         entry.scaled = {};
         entry.best_quality = ThumbQuality::NONE;
+        entry.last_requested_generation = 0;
+        entry.last_fulfilled_generation = 0;
         lru_map_.erase(id);
         lru_list_.erase(victim);
     }
@@ -621,6 +629,5 @@ bool ImageStore::apply_similarity(const ImageStore& result, size_t query_id) {
             return left.similarity_score > right.similarity_score;
         return left.filepath < right.filepath;
     });
-    aspects_dirty_ = true;
     return true;
 }

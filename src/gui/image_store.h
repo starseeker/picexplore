@@ -114,9 +114,10 @@ public:
     std::vector<double> get_aspect_ratios() const;
 
     // Filtered aspect ratios for layout engine.
-    // Returns {image_id, aspect_ratio} pairs.
-    // If dir is empty, returns all images (equivalent to get_aspect_ratios with indices).
-    const std::vector<std::pair<size_t,double>>& get_filtered_aspects(const std::string& dir) const;
+    // Returns {image_id, aspect_ratio} pairs by value (thread-safe on const snapshots).
+    // If dir is empty, returns all images. If deduplicate is true, keeps the first
+    // representative per unique non-empty content_hash in current sort order.
+    std::vector<std::pair<size_t,double>> get_filtered_aspects(const std::string& dir, bool deduplicate = false) const;
 
     enum class SortCriteria {
         ALPHABETICAL,
@@ -149,10 +150,6 @@ private:
     std::vector<size_t> order_;
     size_t next_id_ = 0;
     std::unordered_map<std::string, size_t> path_to_index_;
-
-    mutable std::vector<std::pair<size_t, double>> all_aspects_cache_;
-    mutable std::vector<std::pair<size_t, double>> filtered_aspects_cache_;
-    mutable bool aspects_dirty_ = true;
 
     // To manage memory budget, we track LRU of DecodedThumb and ScaledImage
     std::unordered_set<size_t> currently_visible_set_;

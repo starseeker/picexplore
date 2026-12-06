@@ -23,6 +23,7 @@
  */
 
 #include "sift_feature.h"
+#include <unistd.h>
 #include "database.h"
 #include <iostream>
 #include <vector>
@@ -334,30 +335,10 @@ void benchmark_real_cache(const std::string& db_path, size_t max_images = 60) {
     }
 
     std::vector<std::pair<std::string, std::string>> path_and_hashes;
-    MDB_txn* txn = nullptr;
-    if (mdb_txn_begin(db.get_env(), nullptr, MDB_RDONLY, &txn) == 0) {
-        MDB_dbi dbi;
-        if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
-            MDB_cursor* cursor = nullptr;
-            if (mdb_cursor_open(txn, dbi, &cursor) == 0) {
-                std::string prefix = "file:";
-                MDB_val key, data;
-                key.mv_data = (void*)prefix.c_str();
-                key.mv_size = prefix.length();
-
-                int rc = mdb_cursor_get(cursor, &key, &data, MDB_SET_RANGE);
-                while (rc == 0 && path_and_hashes.size() < max_images) {
-                    std::string k((const char*)key.mv_data, key.mv_size);
-                    if (k.rfind("file:", 0) != 0) break;
-                    std::string v((const char*)data.mv_data, data.mv_size);
-                    std::string filepath = k.substr(5);
-                    path_and_hashes.push_back({filepath, v});
-                    rc = mdb_cursor_get(cursor, &key, &data, MDB_NEXT);
-                }
-                mdb_cursor_close(cursor);
-            }
-        }
-        mdb_txn_abort(txn);
+    auto all_imgs = db.get_all_images();
+    for (const auto& img : all_imgs) {
+        if (path_and_hashes.size() >= max_images) break;
+        path_and_hashes.push_back({img.path, img.hash});
     }
 
     if (path_and_hashes.empty()) {
@@ -460,15 +441,76 @@ void compare_thumbnail_sizes() {
     std::cout << "========================================================\n" << std::endl;
 }
 
+void test_large_image_quantile_and_resolution_cache() {
+    std::cout << "--- Testing >2.15MP SIFT Quantile Safety & Resolution-Tagged DB Cache ---" << std::endl;
+
+    // 1600x1400 = 2,240,000 pixels (2,240,000 * 999 > INT32_MAX; previously overflowed 32-bit int).
+    const int lw = 1600, lh = 1400;
+    std::vector<uint8_t> big(static_cast<size_t>(lw) * lh * 3, 128);
+    for (int y = 0; y < lh; ++y) {
+        for (int x = 0; x < lw; ++x) {
+            const size_t off = (static_cast<size_t>(y) * lw + x) * 3;
+            uint8_t v = static_cast<uint8_t>(((x / 32) ^ (y / 32)) * 37);
+            big[off + 0] = v;
+            big[off + 1] = static_cast<uint8_t>(255 - v);
+            big[off + 2] = static_cast<uint8_t>((x + y) & 255);
+        }
+    }
+    SiftFeatureData big_feat;
+    bool extracted = SiftFeatureEngine::extract_from_rgb(big.data(), lw, lh, big_feat);
+    assert(extracted && !big_feat.keypoints.empty());
+
+    // Verify 256px and 512px SIFT features coexist independently in LMDB v3 without overwriting.
+    char pattern[] = "/tmp/px-sift-db-XXXXXX";
+    char* tmp = mkdtemp(pattern);
+    assert(tmp);
+    const std::string db_dir(tmp);
+    {
+        DatabaseManager db;
+        assert(db.open(db_dir + "/sift.db"));
+
+        auto img256 = generate_pattern(256, 256, 0);
+        auto img512 = generate_pattern(512, 512, 3);
+        SiftFeatureData f256, f512;
+        assert(SiftFeatureEngine::extract_from_rgb(img256.data(), 256, 256, f256));
+        assert(SiftFeatureEngine::extract_from_rgb(img512.data(), 512, 512, f512));
+
+        assert(f256.keypoints.size() != f512.keypoints.size() || f256.global_vector != f512.global_vector);
+
+        {
+            DatabaseManager::WriteTransaction tx(db);
+            assert(tx);
+            assert(tx.store_sift_features("hash_abc", 256, f256));
+            assert(tx.store_sift_features("hash_abc", 512, f512));
+            assert(tx.commit());
+        }
+
+        SiftFeatureData got256, got512;
+        assert(db.get_sift_features("hash_abc", 256, got256));
+        assert(db.get_sift_features("hash_abc", 512, got512));
+        assert(got256.keypoints.size() == f256.keypoints.size());
+        assert(got512.keypoints.size() == f512.keypoints.size());
+        assert(got256.global_vector == f256.global_vector);
+        assert(got512.global_vector == f512.global_vector);
+        db.close();
+    }
+    fs::remove_all(db_dir);
+    std::cout << "[PASS] >2.15MP quantile safety and resolution-tagged SIFT cache verified!" << std::endl;
+}
+
 int main(int argc, char** argv) {
     std::cout << "=== Running PicExplore SIFT Similarity Tests ===" << std::endl;
 
     test_sift_serialization();
     test_similarity_consistency();
-    benchmark_and_compare(100);
+    test_large_image_quantile_and_resolution_cache();
+    benchmark_and_compare(60);
 
-    std::string home_db = (fs::path(getenv("HOME") ? getenv("HOME") : ".") / ".cache" / "picexplore" / "cache.db").string();
-    benchmark_real_cache(home_db, 60);
+    // Only benchmark an external cache DB when explicitly requested via argv[1],
+    // so automated ctest runs never touch the user's live ~/.cache/picexplore/cache.db.
+    if (argc > 1 && argv[1] && argv[1][0] != '\0') {
+        benchmark_real_cache(argv[1], 60);
+    }
     compare_thumbnail_sizes();
 
     std::cout << "All SIFT tests completed successfully!" << std::endl;

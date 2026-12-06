@@ -1,9 +1,5 @@
 #include "full_res_loader.h"
 #include "utils.h"
-#include "stb_image.h"
-#include <iostream>
-#include <filesystem>
-#include <algorithm>
 
 FullResLoader::FullResLoader(moodycamel::ConcurrentQueue<UpdateEvent>& update_queue, uint64_t session)
     : update_queue_(update_queue, session, &stop_requested_) {
@@ -14,6 +10,7 @@ FullResLoader::~FullResLoader() {
     stop_requested_ = true;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (active_cancel_) active_cancel_->store(true);
         cv_.notify_one();
     }
     if (worker_.joinable()) {
@@ -24,6 +21,7 @@ FullResLoader::~FullResLoader() {
 void FullResLoader::request(size_t image_index, const std::string& filepath, uint64_t revision, uint64_t request) {
     std::lock_guard<std::mutex> lock(mutex_);
     ++cancellation_;
+    if (active_cancel_) active_cancel_->store(true);
     pending_token_ = {update_queue_.session(), image_index, revision, request};
     pending_index_ = image_index;
     pending_filepath_ = filepath;
@@ -34,6 +32,7 @@ void FullResLoader::request(size_t image_index, const std::string& filepath, uin
 void FullResLoader::cancel() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++cancellation_;
+    if (active_cancel_) active_cancel_->store(true);
     has_request_ = false;
 }
 
@@ -43,26 +42,29 @@ void FullResLoader::worker_thread() {
         std::string filepath;
         JobToken token;
         uint64_t cancellation;
-        
+        std::shared_ptr<std::atomic<bool>> req_cancel;
+
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this] { return stop_requested_ || has_request_; });
-            
+
             if (stop_requested_) break;
-            
+
             token = pending_token_;
             cancellation = cancellation_;
             image_index = pending_index_;
             filepath = pending_filepath_;
             has_request_ = false;
+            req_cancel = std::make_shared<std::atomic<bool>>(false);
+            active_cancel_ = req_cancel;
         }
 
-        WorkPermit work(&stop_requested_, true);
-        if (!work) break;
-        auto decoded = decode_image(filepath, 0, 0, &stop_requested_);
+        WorkPermit work(req_cancel.get(), true);
+        if (!work) continue;
+        auto decoded = decode_image(filepath, 0, 0, req_cancel.get());
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_requested_ || cancellation != cancellation_) continue;
+            if (stop_requested_ || cancellation != cancellation_ || req_cancel->load()) continue;
         }
         if (decoded) {
             update_queue_.enqueue(UpdateEvent::make_full_res_ready(image_index, filepath,

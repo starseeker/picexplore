@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <string>
 #include <map>
+#include <unordered_set>
 #include "../third_party/concurrentqueue/concurrentqueue.h"
 #include "update_events.h"
 #include "../database.h"
@@ -49,6 +50,7 @@ private:
 
     // One latest request per image and priority class, bounded across the session.
     std::map<std::pair<size_t, bool>, ThumbRequest> requests_;
+    std::unordered_set<size_t> in_flight_;
     static constexpr size_t MAX_REQUESTS = 512;
     std::mutex wake_mutex_;
     std::condition_variable wake_cv_;

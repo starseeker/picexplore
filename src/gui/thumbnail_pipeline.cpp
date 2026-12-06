@@ -1,13 +1,11 @@
 #include "thumbnail_pipeline.h"
-#include <jpeglib.h>
-#include <png.h>
-#include <setjmp.h>
 #include <filesystem>
 #include "../third_party/stb/stb_image.h"
 #include "../third_party/stb/stb_image_resize2.h"
 #include "../utils.h"
+#include <algorithm>
+#include <cmath>
 #include <iostream>
-#include <xxhash.h>
 
 ThumbnailPipeline::ThumbnailPipeline(moodycamel::ConcurrentQueue<UpdateEvent>& update_queue,
                                      const std::string& db_path, uint64_t session)
@@ -51,10 +49,17 @@ void ThumbnailPipeline::set_generation(uint64_t gen) {
         else ++it;
     }
 }
+
 uint64_t ThumbnailPipeline::get_generation() const { return current_generation_; }
 
 bool ThumbnailPipeline::request_thumbnail(size_t id, const std::string& path, const std::string& hash,
         ThumbQuality quality, bool urgent, uint64_t generation, int w, int h, uint64_t revision) {
+    // Always normalize non-square quality requests to canonical power-of-2 tiers
+    // so LMDB never accumulates arbitrary uncollectable pixel keys.
+    if (!is_square_quality(quality)) {
+        quality = canonical_thumb_quality(static_cast<int>(quality));
+    }
+
     std::lock_guard<std::mutex> lock(wake_mutex_);
     if (stop_requested_) return false;
     const auto key = std::make_pair(id, urgent);
@@ -72,24 +77,47 @@ bool ThumbnailPipeline::request_thumbnail(size_t id, const std::string& path, co
     wake_cv_.notify_one();
     return true;
 }
+
 void ThumbnailPipeline::worker_thread() {
     while (!stop_requested_) {
         ThumbRequest req;
         bool urgent = false;
         {
             std::unique_lock<std::mutex> lock(wake_mutex_);
-            wake_cv_.wait(lock, [this] { return stop_requested_ || !requests_.empty(); });
+            auto pick_ready = [&]() {
+                // Prefer urgent items that are not already being decoded by another worker.
+                auto best = requests_.end();
+                for (auto it = requests_.begin(); it != requests_.end(); ++it) {
+                    if (in_flight_.count(it->second.image_index)) continue;
+                    if (it->first.second) return it;
+                    if (best == requests_.end()) best = it;
+                }
+                return best;
+            };
+            wake_cv_.wait(lock, [&] { return stop_requested_ || pick_ready() != requests_.end(); });
             if (stop_requested_) break;
-            auto next = std::find_if(requests_.begin(), requests_.end(), [](const auto& item) { return item.first.second; });
-            if (next == requests_.end()) next = requests_.begin();
+            auto next = pick_ready();
+            if (next == requests_.end()) continue;
             urgent = next->first.second;
             req = std::move(next->second);
             requests_.erase(next);
+            in_flight_.insert(req.image_index);
         }
+
+        struct InFlightGuard {
+            ThumbnailPipeline* self;
+            size_t id;
+            ~InFlightGuard() {
+                std::lock_guard<std::mutex> lock(self->wake_mutex_);
+                self->in_flight_.erase(id);
+                self->wake_cv_.notify_one();
+            }
+        } guard{this, req.image_index};
+
         if (req.generation && req.generation < current_generation_) continue;
         WorkPermit work(&stop_requested_, urgent);
         if (!work) break;
-        process_request(req);
+        process_request(req, false);
     }
 }
 
@@ -106,107 +134,122 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
         if ((!req.hash.empty() && req.hash != hash) ||
             !read_file_stamp(req.filepath, after) || before != after) return false;
 
-        std::vector<uint8_t> jpeg_data;
-        bool target_found = false;
-        ThumbQuality found_quality = ThumbQuality::NONE;
+        const bool want_square = is_square_quality(req.target_quality);
+        const int tier_dim = want_square
+            ? (req.target_quality == ThumbQuality::SQUARE_64 ? 64 : 128)
+            : static_cast<int>(canonical_thumb_quality(static_cast<int>(req.target_quality)));
 
-        if (!hash.empty() && db_.is_open()) {
-            if (req.target_quality == ThumbQuality::SQUARE_128 || req.target_quality == ThumbQuality::SQUARE_64) {
-                std::string sq_key = (req.target_quality == ThumbQuality::SQUARE_64) ? (hash + ":sq64") : (hash + ":sq128");
-                if (db_.get_key_data_concurrent(sq_key, jpeg_data)) {
+        if (!is_upgrade && !hash.empty() && db_.is_open()) {
+            std::vector<uint8_t> jpeg_data;
+            bool target_found = false;
+            ThumbQuality found_quality = ThumbQuality::NONE;
+
+            if (want_square) {
+                std::string sq_tier = (req.target_quality == ThumbQuality::SQUARE_64) ? "sq64" : "sq128";
+                if (db_.get_thumbnail(hash, sq_tier, jpeg_data)) {
                     target_found = true;
                     found_quality = req.target_quality;
-                } else if (db_.get_key_data_concurrent(hash + ":sq128", jpeg_data)) {
+                } else if (db_.get_thumbnail(hash, "sq128", jpeg_data)) {
                     target_found = true;
                     found_quality = ThumbQuality::SQUARE_128;
-                } else if (db_.get_key_data_concurrent(hash + ":sq64", jpeg_data)) {
+                } else if (db_.get_thumbnail(hash, "sq64", jpeg_data)) {
                     target_found = true;
                     found_quality = ThumbQuality::SQUARE_64;
                 }
-            }
-
-            if (!target_found) {
-                // 1. Try exact target quality first
-                std::string key = hash + ":" + std::to_string(static_cast<int>(req.target_quality));
-                if (db_.get_key_data_concurrent(key, jpeg_data)) {
+            } else {
+                std::string tier = std::to_string(tier_dim);
+                if (db_.get_thumbnail(hash, tier, jpeg_data)) {
                     target_found = true;
-                    found_quality = req.target_quality;
+                    found_quality = canonical_thumb_quality(tier_dim);
                 } else {
-                    // 2. Try best available quality in DB: check sizes from largest down to smallest
-                    std::vector<int> candidate_sizes = {2048, 1024, 512, 256, 128, 64, 32};
-                    for (int sz : candidate_sizes) {
-                        std::string cand_key = hash + ":" + std::to_string(sz);
-                        if (db_.get_key_data_concurrent(cand_key, jpeg_data)) {
+                    for (int sz : {2048, 1024, 512, 256, 128, 64, 32}) {
+                        if (db_.get_thumbnail(hash, std::to_string(sz), jpeg_data)) {
                             target_found = true;
                             found_quality = static_cast<ThumbQuality>(sz);
                             break;
                         }
                     }
-                    if (!target_found) {
-                        // Check fast square thumbnail cache as preliminary placeholder
-                        if (db_.get_key_data_concurrent(hash + ":sq128", jpeg_data)) {
-                            target_found = true;
-                            found_quality = ThumbQuality::SQUARE_128;
-                        } else if (db_.get_key_data_concurrent(hash + ":sq64", jpeg_data)) {
-                            target_found = true;
-                            found_quality = ThumbQuality::SQUARE_64;
-                        }
-                    }
                 }
             }
-        }
 
-        int target_w = req.layout_w;
-        int target_h = req.layout_h;
-        if (target_w <= 0 || target_h <= 0) {
-            target_w = req.target_quality == ThumbQuality::SQUARE_64 ? 64 :
-                req.target_quality == ThumbQuality::SQUARE_128 ? 128 : static_cast<int>(req.target_quality);
-            target_h = target_w;
-        }
-
-        if (target_found && !is_upgrade) {
-            int cache_w = 0, cache_h = 0, cache_channels = 0;
-            if (!stbi_info_from_memory(jpeg_data.data(), jpeg_data.size(), &cache_w, &cache_h, &cache_channels) ||
-                cache_w <= 0 || cache_h <= 0 || uint64_t(cache_w) * cache_h > 16000000) target_found = false;
-        }
-        if (target_found && !is_upgrade) {
-            auto memory = ByteBudget::decode().acquire(64ULL * 1024 * 1024, &stop_requested_);
-            if (!memory) return false;
-            std::vector<uint8_t> rgb_decoded;
-            int dec_w = 0, dec_h = 0;
-            if (decode_jpeg(jpeg_data.data(), jpeg_data.size(), rgb_decoded, dec_w, dec_h)) {
-                if (!read_file_stamp(req.filepath, after) || before != after) return false;
-                if (!had_valid_record && db_.is_open() && !hash.empty()) {
-                    DatabaseManager::WriteTransaction transaction(db_);
-                    FileStamp tx_stamp;
-                    if (transaction && read_file_stamp(req.filepath, tx_stamp) && tx_stamp == before) {
-                        db_.store_file_record(req.filepath, hash, before);
-                        db_.store_key_value(hash + ":render-policy", "2");
-                        transaction.commit();
-                    }
-                }
-                update_queue_.enqueue(UpdateEvent::make_thumb_rgb_ready(
-                    req.image_index, req.filepath, hash, found_quality, std::vector<uint8_t>(rgb_decoded), dec_w, dec_h, req.generation
-                ), req.token);
-
-                if (is_square_quality(req.target_quality)) {
-                    if (static_cast<int>(found_quality) >= static_cast<int>(req.target_quality)) {
-                        return true;
-                    }
+            if (target_found) {
+                int cache_w = 0, cache_h = 0, cache_channels = 0;
+                if (!stbi_info_from_memory(jpeg_data.data(), static_cast<int>(jpeg_data.size()),
+                                           &cache_w, &cache_h, &cache_channels) ||
+                    cache_w <= 0 || cache_h <= 0 || uint64_t(cache_w) * cache_h > 16000000) {
+                    target_found = false;
                 } else {
-                    // Cached square thumbnails must not satisfy non-square layout requests
-                    if (!is_square_quality(found_quality) && static_cast<int>(found_quality) >= static_cast<int>(req.target_quality)) {
-                        return true;
+                    // Reserve accurate decode memory instead of a hardcoded 64 MB slab.
+                    const size_t est_bytes = std::max<size_t>(
+                        2ULL * 1024 * 1024,
+                        static_cast<size_t>(cache_w) * cache_h * 4 + 512 * 1024);
+                    auto memory = ByteBudget::decode().acquire(est_bytes, &stop_requested_);
+                    if (!memory) return false;
+
+                    std::vector<uint8_t> rgb_decoded;
+                    int dec_w = 0, dec_h = 0;
+                    if (decode_jpeg(jpeg_data.data(), jpeg_data.size(), rgb_decoded, dec_w, dec_h)) {
+                        if (!read_file_stamp(req.filepath, after) || before != after) return false;
+                        if (!had_valid_record && db_.is_open() && !hash.empty()) {
+                            DatabaseManager::WriteTransaction transaction(db_);
+                            FileStamp tx_stamp;
+                            if (transaction && read_file_stamp(req.filepath, tx_stamp) && tx_stamp == before) {
+                                transaction.store_file_record(req.filepath, hash, before);
+                                transaction.commit();
+                            }
+                        }
+
+                        // Check if this cached thumbnail already satisfies the requested quality
+                        // (including when the source image itself is smaller than req.target_quality).
+                        bool sufficient = false;
+                        if (want_square) {
+                            sufficient = (static_cast<int>(found_quality) >= static_cast<int>(req.target_quality));
+                        } else if (!is_square_quality(found_quality)) {
+                            if (static_cast<int>(found_quality) >= tier_dim) {
+                                sufficient = true;
+                            } else {
+                                ImageMetadata meta{};
+                                if (db_.get_image_metadata(hash, meta) &&
+                                    meta.orig_width > 0 && meta.orig_height > 0 &&
+                                    std::max(dec_w, dec_h) >= std::max(meta.orig_width, meta.orig_height)) {
+                                    sufficient = true;
+                                }
+                            }
+                        }
+
+                        // Scale to requested layout dimensions for display if needed (justified grid),
+                        // without polluting the canonical LMDB cache.
+                        std::vector<uint8_t> display_rgb;
+                        int disp_w = dec_w, disp_h = dec_h;
+                        if (!want_square && req.layout_w > 0 && req.layout_h > 0 &&
+                            (req.layout_w != dec_w || req.layout_h != dec_h)) {
+                            disp_w = std::clamp(req.layout_w, 1, 4096);
+                            disp_h = std::clamp(req.layout_h, 1, 4096);
+                            display_rgb.resize(static_cast<size_t>(disp_w) * disp_h * 3);
+                            stbir_resize_uint8_linear(rgb_decoded.data(), dec_w, dec_h, 0,
+                                                      display_rgb.data(), disp_w, disp_h, 0, STBIR_RGB);
+                        } else {
+                            display_rgb = std::move(rgb_decoded);
+                        }
+
+                        update_queue_.enqueue(UpdateEvent::make_thumb_rgb_ready(
+                            req.image_index, req.filepath, hash, found_quality,
+                            std::move(display_rgb), disp_w, disp_h, req.generation
+                        ), req.token);
+
+                        if (sufficient) return true;
+                        if (req.generation && req.generation < current_generation_) return true;
+                        memory.reset();
+                        return process_request(req, true);
                     }
                 }
-
-                // The fast placeholder is visible while this bounded worker upgrades it.
-                if (req.generation && req.generation < current_generation_) return true;
-                memory.reset();
-                return process_request(req, true);
             }
         }
-        auto decoded = decode_image(req.filepath, target_w, target_h, &stop_requested_);
+
+        // Decode from source file at the canonical tier dimension (never upscaling).
+        const int decode_dim = std::max(tier_dim, want_square ? tier_dim : std::max(req.layout_w, req.layout_h));
+        auto decoded = decode_image(req.filepath, std::clamp(decode_dim, 32, 2048),
+                                    std::clamp(decode_dim, 32, 2048), &stop_requested_);
         if (!decoded) {
             if (decoded.status != DecodeStatus::CANCELLED) {
                 auto event = UpdateEvent::make_thumb_failed(req.image_index, req.filepath, req.target_quality);
@@ -215,73 +258,76 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
             }
             return false;
         }
-        int w = decoded.width, h = decoded.height;
-        int orig_w = decoded.source.width, orig_h = decoded.source.height;
-        auto& rgb_decoded = decoded.rgb;
-        const bool fast_decoded = true;
-        unsigned char* img = nullptr;
 
-        int full_w = (orig_w > 0) ? orig_w : w;
-        int full_h = (orig_h > 0) ? orig_h : h;
-        double ar = (full_h > 0) ? (static_cast<double>(full_w) / full_h) : 1.0;
-        if (req.layout_w <= 0 || req.layout_h <= 0) {
-            int tw = static_cast<int>(req.target_quality);
-            if (full_w > full_h) {
-                target_w = tw;
-                target_h = static_cast<int>(tw / ar);
-            } else {
-                target_h = tw;
-                target_w = static_cast<int>(tw * ar);
-            }
-        }
+        const int w = decoded.width;
+        const int h = decoded.height;
+        const int orig_w = decoded.source.width;
+        const int orig_h = decoded.source.height;
+        const uint8_t* source_data = decoded.rgb.data();
 
-        target_h = std::clamp(target_h, 1, 4096);
-        target_w = std::clamp(target_w, 1, 4096);
-
-        const uint8_t* source_data = fast_decoded ? rgb_decoded.data() : img;
-        std::vector<uint8_t> resized;
+        std::vector<uint8_t> cache_rgb;
+        int cache_w = 0, cache_h = 0;
+        std::vector<uint8_t> display_rgb;
+        int disp_w = 0, disp_h = 0;
         std::vector<uint8_t> sq128_jpeg;
 
-        if (req.target_quality == ThumbQuality::SQUARE_128 || req.target_quality == ThumbQuality::SQUARE_64) {
-            int sq_target = (req.target_quality == ThumbQuality::SQUARE_64) ? 64 : 128;
-            target_w = sq_target;
-            target_h = sq_target;
-
+        if (want_square) {
+            cache_w = tier_dim;
+            cache_h = tier_dim;
             int sq_dim = std::min(w, h);
             int crop_x = (w - sq_dim) / 2;
             int crop_y = (h - sq_dim) / 2;
-            const uint8_t* crop_src = source_data + (crop_y * w + crop_x) * 3;
-
-            resized.resize(sq_target * sq_target * 3);
+            const uint8_t* crop_src = source_data + (static_cast<size_t>(crop_y) * w + crop_x) * 3;
+            cache_rgb.resize(static_cast<size_t>(cache_w) * cache_h * 3);
             stbir_resize_uint8_linear(crop_src, sq_dim, sq_dim, w * 3,
-                                     resized.data(), sq_target, sq_target, 0, STBIR_RGB);
+                                      cache_rgb.data(), cache_w, cache_h, 0, STBIR_RGB);
+            disp_w = cache_w;
+            disp_h = cache_h;
         } else {
-            if (fast_decoded && w == target_w && h == target_h) {
-                resized = rgb_decoded;
+            // Canonical aspect-preserving tier dimensions (never upscale past decoded dimensions).
+            const double tier_scale = std::min({1.0, static_cast<double>(tier_dim) / w, static_cast<double>(tier_dim) / h});
+            cache_w = std::max(1, static_cast<int>(std::round(w * tier_scale)));
+            cache_h = std::max(1, static_cast<int>(std::round(h * tier_scale)));
+            if (cache_w == w && cache_h == h) {
+                cache_rgb = std::move(decoded.rgb);
+                source_data = cache_rgb.data();
             } else {
-                resized.resize(target_w * target_h * 3);
-                stbir_resize_uint8_linear(source_data, w, h, 0, resized.data(), target_w, target_h, 0, STBIR_RGB);
+                cache_rgb.resize(static_cast<size_t>(cache_w) * cache_h * 3);
+                stbir_resize_uint8_linear(source_data, w, h, 0,
+                                          cache_rgb.data(), cache_w, cache_h, 0, STBIR_RGB);
             }
 
-            if (source_data && w > 0 && h > 0) {
-                int sq_dim = std::min(w, h);
-                int crop_x = (w - sq_dim) / 2;
-                int crop_y = (h - sq_dim) / 2;
-                const uint8_t* crop_src = source_data + (crop_y * w + crop_x) * 3;
+            // Produce display RGB at requested layout box dimensions (or canonical tier if unspecified).
+            if (req.layout_w > 0 && req.layout_h > 0) {
+                disp_w = std::clamp(req.layout_w, 1, 4096);
+                disp_h = std::clamp(req.layout_h, 1, 4096);
+            } else {
+                disp_w = cache_w;
+                disp_h = cache_h;
+            }
+            if (disp_w != cache_w || disp_h != cache_h) {
+                display_rgb.resize(static_cast<size_t>(disp_w) * disp_h * 3);
+                stbir_resize_uint8_linear(cache_rgb.data(), cache_w, cache_h, 0,
+                                          display_rgb.data(), disp_w, disp_h, 0, STBIR_RGB);
+            }
+
+            // Generate sq128 companion thumbnail for instant treemap switching
+            if (cache_w > 0 && cache_h > 0) {
+                int sq_dim = std::min(cache_w, cache_h);
+                int crop_x = (cache_w - sq_dim) / 2;
+                int crop_y = (cache_h - sq_dim) / 2;
+                const uint8_t* crop_src = cache_rgb.data() + (static_cast<size_t>(crop_y) * cache_w + crop_x) * 3;
                 std::vector<uint8_t> sq128_rgb(128 * 128 * 3);
-                stbir_resize_uint8_linear(crop_src, sq_dim, sq_dim, w * 3,
-                                         sq128_rgb.data(), 128, 128, 0, STBIR_RGB);
+                stbir_resize_uint8_linear(crop_src, sq_dim, sq_dim, cache_w * 3,
+                                          sq128_rgb.data(), 128, 128, 0, STBIR_RGB);
                 sq128_jpeg = encode_jpeg(sq128_rgb.data(), 128, 128, 85);
             }
         }
-        
-        if (img) stbi_image_free(img);
-        img = nullptr;
 
         if (!read_file_stamp(req.filepath, after) || before != after || stop_requested_) return false;
-        std::vector<uint8_t> jpeg_data_out = encode_jpeg(resized.data(), target_w, target_h, 85);
+        std::vector<uint8_t> jpeg_data_out = encode_jpeg(cache_rgb.data(), cache_w, cache_h, 85);
 
-        if (db_.is_open() && !hash.empty()) {
+        if (db_.is_open() && !hash.empty() && !jpeg_data_out.empty()) {
             DatabaseManager::WriteTransaction transaction(db_);
             bool cached = false;
             if (transaction) {
@@ -289,32 +335,19 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
                 if (!read_file_stamp(req.filepath, tx_stamp) || tx_stamp != before) {
                     return false;
                 }
-                std::string policy;
-                if (!db_.get_key_value(hash + ":render-policy", policy) || policy != "2") {
-                    for (const auto* suffix : {"32", "64", "128", "256", "512", "1024", "2048", "4096", "8192", "sq64", "sq128", "sift"}) {
-                        db_.delete_key(hash + ":" + suffix);
-                    }
-                    db_.store_key_value(hash + ":render-policy", "2");
-                }
-                std::string key;
-                if (req.target_quality == ThumbQuality::SQUARE_128) key = hash + ":sq128";
-                else if (req.target_quality == ThumbQuality::SQUARE_64) key = hash + ":sq64";
-                else key = hash + ":" + std::to_string(static_cast<int>(req.target_quality));
+                std::string tier = want_square
+                    ? (req.target_quality == ThumbQuality::SQUARE_64 ? "sq64" : "sq128")
+                    : std::to_string(tier_dim);
 
-                if (db_.store_key_data(key, jpeg_data_out) &&
-                    db_.store_file_record(req.filepath, hash, before)) {
+                if (transaction.store_thumbnail(hash, tier, jpeg_data_out) &&
+                    transaction.store_file_record(req.filepath, hash, before)) {
 
-                    // Also ensure square thumbnail is cached in DB if we didn't just write it
-                    if (!sq128_jpeg.empty()) {
-                        std::vector<uint8_t> sq_check;
-                        if (!db_.get_key_data(hash + ":sq128", sq_check)) {
-                            db_.store_key_data(hash + ":sq128", sq128_jpeg);
-                        }
+                    if (!sq128_jpeg.empty() && !transaction.has_thumbnail(hash, "sq128")) {
+                        transaction.store_thumbnail(hash, "sq128", sq128_jpeg);
                     }
 
-                    // Ensure metadata is stored in DB with true original image dimensions
-                    ImageMetadata meta;
-                    bool meta_exists = db_.get_image_metadata(hash, meta);
+                    ImageMetadata meta{};
+                    bool meta_exists = transaction.get_image_metadata(hash, meta);
                     int true_w = (orig_w > 0) ? orig_w : w;
                     int true_h = (orig_h > 0) ? orig_h : h;
                     if (!meta_exists || (true_w > meta.orig_width || true_h > meta.orig_height)) {
@@ -322,12 +355,12 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
                         meta.file_timestamp = static_cast<uint64_t>(before.modified_ns / 1000000000);
                         meta.orig_width = true_w;
                         meta.orig_height = true_h;
-                        db_.store_image_metadata(hash, meta);
+                        transaction.store_image_metadata(hash, meta);
                     }
 
                     cached = transaction.commit();
                 } else {
-                    db_.abort_transaction();
+                    transaction.abort();
                 }
             }
             if (!cached) {
@@ -336,8 +369,10 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
             }
         }
 
+        if (display_rgb.empty()) display_rgb = std::move(cache_rgb);
         update_queue_.enqueue(UpdateEvent::make_thumb_rgb_ready(
-            req.image_index, req.filepath, hash, req.target_quality, std::move(resized), target_w, target_h, req.generation
+            req.image_index, req.filepath, hash, req.target_quality,
+            std::move(display_rgb), disp_w, disp_h, req.generation
         ), req.token);
         return true;
     } catch (const std::exception& e) {

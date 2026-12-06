@@ -36,6 +36,7 @@ private:
         FileStamp stamp;
         std::string hash;
         int width = 0, height = 0;
+        int fail_count = 0;
     };
     std::string directory_, db_path_;
     EventPublisher update_queue_;
@@ -44,9 +45,11 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_;
     bool dirty_ = false;
+    bool explicit_rescan_ = false;
     bool recursive_ = true;
     bool has_explicit_files_ = false;
     bool initial_db_reconciled_ = false;
+    bool reported_dir_error_ = false;
     std::vector<std::string> explicit_files_;
     std::vector<std::pair<std::string, std::string>> renames_;
     std::unordered_map<std::string, Record> known_;

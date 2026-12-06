@@ -2,25 +2,33 @@
 #include "utils.h"
 #include <unistd.h>
 #include <poll.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <filesystem>
 #include <cstring>
 #include <cerrno>
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
+
 InotifyWatcher::~InotifyWatcher() { stop(); }
+
 void InotifyWatcher::start(const std::string& directory, moodycamel::ConcurrentQueue<UpdateEvent>& queue, uint64_t session) {
     if (watch_thread_.joinable()) return;
     directory_ = normalize_path(directory);
     update_queue_ = EventPublisher(queue, session, &stop_requested_);
     stop_requested_ = false;
+    degraded_ = false;
+    transient_degraded_ = false;
+    rebuild_ = false;
     inotify_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inotify_fd_ == -1) {
-        degraded("Could not initialize file watching");
+        degraded("Could not initialize file watching", true);
         return;
     }
     watch_thread_ = std::thread(&InotifyWatcher::watch_thread_func, this);
 }
+
 void InotifyWatcher::stop() {
     stop_requested_ = true;
     if (watch_thread_.joinable()) watch_thread_.join();
@@ -29,36 +37,94 @@ void InotifyWatcher::stop() {
     wd_to_path_.clear();
     pending_renames_.clear();
 }
+
 void InotifyWatcher::changed() { changed_ = true; }
-void InotifyWatcher::degraded(const std::string& reason) {
-    if (!degraded_) update_queue_.enqueue(UpdateEvent::make_message(UpdateEvent::Type::WATCH_STATUS,
-        reason + ". Periodic scans remain active; File > Rescan retries now."));
+
+void InotifyWatcher::degraded(const std::string& reason, bool transient) {
+    if (!degraded_) {
+        update_queue_.enqueue(UpdateEvent::make_message(UpdateEvent::Type::WATCH_STATUS,
+            reason + ". Periodic scans remain active; File > Rescan retries now."));
+    }
     degraded_ = true;
+    if (transient) transient_degraded_ = true;
     changed();
 }
-void InotifyWatcher::add_watch_recursive(const std::string& path) {
-    if (stop_requested_ || is_cache_or_db_path(path)) return;
-    auto add = [this](const std::string& dir) {
-        if (wd_to_path_.size() >= 16384) { degraded("File watch limit reached"); return; }
+
+void InotifyWatcher::add_watch_recursive(const std::string& root_path) {
+    if (stop_requested_ || is_cache_or_db_path(root_path)) return;
+
+    auto add = [this](const std::string& dir) -> bool {
+        if (wd_to_path_.size() >= 16384) {
+            // Watch limit is a permanent OS/app cap for this tree; do not thrash rebuilding every 10s.
+            degraded("File watch limit reached", false);
+            return false;
+        }
         int wd = inotify_add_watch(inotify_fd_, dir.c_str(), IN_CLOSE_WRITE | IN_DELETE | IN_MOVED_FROM |
             IN_MOVED_TO | IN_CREATE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW);
-        if (wd < 0) { degraded("Cannot watch " + dir + ": " + std::strerror(errno)); return; }
+        if (wd < 0) {
+            const int err = errno;
+            const bool is_permanent = (err == EACCES || err == EPERM || err == ENOSPC);
+            degraded("Cannot watch " + dir + ": " + std::strerror(err), !is_permanent);
+            return false;
+        }
         wd_to_path_[wd] = dir;
+        return true;
     };
-    add(path);
-    if (!recursive_) return;
-    std::error_code ec;
-    fs::recursive_directory_iterator it(path, fs::directory_options::none, ec), end;
-    if (ec) degraded("Cannot enumerate watched directories in " + path);
-    while (it != end && !stop_requested_) {
-        const std::string child = it->path().string();
-        std::error_code status_error;
-        if (is_cache_or_db_path(child)) it.disable_recursion_pending();
-        else if (it->is_directory(status_error) && !it->is_symlink(status_error)) add(child);
-        it.increment(ec);
-        if (ec) degraded("Some directories could not be watched");
+
+    if (!add(root_path) || !recursive_) return;
+
+    // Iterative POSIX opendir/readdir walker: skips unreadable subdirs without aborting sibling watches.
+    std::vector<std::string> stack;
+    stack.push_back(root_path);
+
+    while (!stack.empty() && !stop_requested_) {
+        std::string cur = std::move(stack.back());
+        stack.pop_back();
+
+        DIR* dp = opendir(cur.c_str());
+        if (!dp) {
+            const int err = errno;
+            const bool is_permanent = (err == EACCES || err == EPERM);
+            degraded("Some directories could not be watched: " + std::string(std::strerror(err)), !is_permanent);
+            continue;
+        }
+
+        const bool has_slash = (!cur.empty() && cur.back() == '/');
+        struct dirent* ent = nullptr;
+        while (!stop_requested_ && (ent = readdir(dp)) != nullptr) {
+            const char* name = ent->d_name;
+            if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+
+            bool is_dir = false;
+#ifdef DT_DIR
+            if (ent->d_type == DT_DIR) {
+                is_dir = true;
+            } else if (ent->d_type != DT_UNKNOWN) {
+                continue;
+            }
+#endif
+            std::string child;
+            child.reserve(cur.size() + 1 + std::strlen(name));
+            child.append(cur);
+            if (!has_slash) child.push_back('/');
+            child.append(name);
+
+            if (!is_dir) {
+                struct stat st{};
+                if (lstat(child.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+            }
+
+            if (is_cache_or_db_path(child)) continue;
+            if (add(child)) {
+                stack.push_back(std::move(child));
+            } else if (wd_to_path_.size() >= 16384) {
+                break;
+            }
+        }
+        closedir(dp);
     }
 }
+
 void InotifyWatcher::remove_subtree(const std::string& path) {
     for (auto it = wd_to_path_.begin(); it != wd_to_path_.end();) {
         if (path_is_within(it->second, path)) {
@@ -67,6 +133,7 @@ void InotifyWatcher::remove_subtree(const std::string& path) {
         } else ++it;
     }
 }
+
 void InotifyWatcher::expire_renames() {
     const auto now = Clock::now();
     for (auto it = pending_renames_.begin(); it != pending_renames_.end();) {
@@ -77,10 +144,11 @@ void InotifyWatcher::expire_renames() {
         } else ++it;
     }
 }
+
 void InotifyWatcher::handle_event(const inotify_event& event) {
     // Overflow and watch lifecycle events have no filename.
     if (event.mask & IN_Q_OVERFLOW) {
-        degraded("File notifications overflowed; reconciling the directory");
+        degraded("File notifications overflowed; reconciling the directory", true);
         rebuild_ = true;
         return;
     }
@@ -91,7 +159,7 @@ void InotifyWatcher::handle_event(const inotify_event& event) {
     if (event.mask & (IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) {
         changed();
         if (dir == directory_ || (event.mask & IN_UNMOUNT)) rebuild_ = true;
-        if (event.mask & IN_UNMOUNT) degraded("A watched filesystem was unmounted");
+        if (event.mask & IN_UNMOUNT) degraded("A watched filesystem was unmounted", true);
     }
     if (event.len == 0) return;
     const std::string path = (fs::path(dir) / event.name).lexically_normal().string();
@@ -121,6 +189,7 @@ void InotifyWatcher::handle_event(const inotify_event& event) {
         changed();
     }
 }
+
 void InotifyWatcher::watch_thread_func() {
     auto install_initial_watches = [this]() {
         if (!watch_dirs_.empty()) {
@@ -132,16 +201,17 @@ void InotifyWatcher::watch_thread_func() {
     install_initial_watches();
     // Rescan after watch installation closes the initial scan/registration race.
     changed();
-    auto retry_at = Clock::now() + std::chrono::seconds(10);
+    int backoff_seconds = 10;
+    auto retry_at = Clock::now() + std::chrono::seconds(backoff_seconds);
     alignas(inotify_event) char buffer[65536];
     while (!stop_requested_) {
         pollfd fd{inotify_fd_, POLLIN, 0};
         const int ready = poll(&fd, 1, 100);
-        if (ready < 0 && errno != EINTR) { degraded("File watcher read failed"); break; }
+        if (ready < 0 && errno != EINTR) { degraded("File watcher read failed", true); break; }
         for (;;) {
             ssize_t len = read(inotify_fd_, buffer, sizeof(buffer));
             if (len <= 0) {
-                if (len < 0 && errno != EAGAIN && errno != EINTR) degraded("File watcher read failed");
+                if (len < 0 && errno != EAGAIN && errno != EINTR) degraded("File watcher read failed", true);
                 break;
             }
             for (size_t offset = 0; offset + sizeof(inotify_event) <= size_t(len);) {
@@ -153,18 +223,24 @@ void InotifyWatcher::watch_thread_func() {
             if (stop_requested_) break;
         }
         expire_renames();
-        if (rebuild_ || (degraded_ && Clock::now() >= retry_at)) {
+        // Only rebuild on explicit overflow/unmount/move-self or transient failure with backoff.
+        // Permanent errors (EACCES, watch cap) keep existing healthy watches alive without thrashing.
+        if (rebuild_ || (transient_degraded_ && Clock::now() >= retry_at)) {
             rebuild_ = false;
             degraded_ = false;
-            // Rebuild the descriptor set too: after overflow, a path can now name a
-            // different inode while its old watch still follows a moved-out directory.
+            transient_degraded_ = false;
             close(inotify_fd_);
             inotify_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
             wd_to_path_.clear();
             pending_renames_.clear();
-            if (inotify_fd_ < 0) { degraded("Could not restart file watching"); break; }
+            if (inotify_fd_ < 0) { degraded("Could not restart file watching", true); break; }
             install_initial_watches();
-            retry_at = Clock::now() + std::chrono::seconds(10);
+            if (transient_degraded_) {
+                backoff_seconds = std::min(backoff_seconds * 2, 300);
+            } else {
+                backoff_seconds = 10;
+            }
+            retry_at = Clock::now() + std::chrono::seconds(backoff_seconds);
             changed();
         }
         if (changed_) {
