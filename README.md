@@ -76,16 +76,16 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
   - **Cushion Treemap**: 3D shaded cushion treemap based on the classic van Wijk & van de Wetering algorithm, accumulating multi-level parabolic height profiles down the directory tree with real-time Lambertian diffuse lighting.
   - **File Type Colors**: Categorical color-coded cards with file extension badges (JPG, PNG, WebP, GIF, TIFF, BMP, TGA, PDF, SVG) and a live status-bar color key.
 - **Deep Zoom & LOD Tiling for Gigapixel Images**:
-  - Smooth single-image inspection mode with level-of-detail (LOD) JPEG tile streaming for extreme resolutions (tested on 60,000+ pixel blueprints, panoramas, and aerial scans).
-  - Smooth fixed-point bilinear interpolation for base overviews and anti-aliased $2\times 2$ box downsampling for tiles to keep fine lines, text, and hatches razor sharp.
-  - Hardware-adaptive tile cache dynamically scaling up to 1.25 GB / $\sim$1,700 tiles in RAM.
-  - Interactive minimap navigator with draggable viewport indicator box.
-- **Progressive Multi-Resolution Streaming**: Generates and loads thumbnails asynchronously across 6 resolution tiers (32px &rarr; 64px &rarr; 128px &rarr; 256px &rarr; 512px &rarr; 1024px), prioritizing visible viewport regions.
-- **Content-Based Deduplication**: Employs xxHash (XXH3 128-bit) content hashing to detect identical images across different folders or filenames without duplicate thumbnail generation. Includes a toggleable filter to hide redundant copies in flat views while keeping full duplicate paths accessible in the Info Panel.
-- **High-Performance LMDB Database**: Fast embedded LMDB storage caches paths, hashes, EXIF metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`hash:sq128`, `hash:sq64`), and SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
+  - Smooth single-image inspection mode with multi-resolution mipmap pyramid (`z0..z7`) JPEG tile streaming for PNG, JPEG, and TIFF inputs at extreme resolutions (tested on 60,000+ pixel blueprints, panoramas, and aerial scans).
+  - Viewport-clipped tile rendering with instant coarse-level fallback, smooth fixed-point bilinear interpolation for base overviews, and anti-aliased $2\times 2$ box downsampling for tiles to keep fine lines, text, and hatches razor sharp.
+  - Bounded in-memory tile cache (384 MB / 512 tiles in RAM) with multi-threaded `libjpeg-turbo` tile decoding.
+  - Interactive minimap navigator with draggable viewport indicator box and bounded panning.
+- **Progressive Multi-Resolution Streaming**: Generates and loads thumbnails asynchronously across canonical resolution tiers (64px &rarr; 128px &rarr; 256px &rarr; 512px &rarr; 1024px &rarr; 2048px), prioritizing visible viewport regions.
+- **Content-Based Deduplication**: Employs xxHash (XXH3 128-bit) content hashing to detect identical images across different folders or filenames without duplicate thumbnail generation. Includes a toggleable filter to hide redundant copies in flat views (GUI and PDF export) while keeping full duplicate paths accessible in the Info Panel.
+- **High-Performance LMDB Database**: Fast embedded LMDB storage (schema v3 with dedicated named sub-databases) caches paths, hashes, versioned metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`sq128`, `sq64`), and resolution-tagged SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
 - **Live Directory Watching**: Automatically detects added, deleted, or modified files in real time (via `inotify` on Linux).
-- **Metadata & EXIF Inspector**: Collapsible info panel displaying image dimensions, file size, timestamps, EXIF metadata, duplicate occurrences, customizable font sizes (11pt to 24pt, or custom), and clickable folder breadcrumbs for directory filtering.
-- **Comprehensive PDF Export**: Interactive dialog (<kbd>Ctrl+E</kbd>) and CLI exporter supporting Justified Grid, Flat Treemap, and Hierarchical Treemap layouts across diverse paper sizes (Letter, Legal, Tabloid, A4–A1), orientations, margins, and print DPIs.
+- **Metadata & EXIF Inspector**: Collapsible info panel displaying image dimensions, file size, timestamps, asynchronous background-loaded EXIF metadata, duplicate occurrences, customizable font sizes (11pt to 24pt, or custom), and clickable folder breadcrumbs for directory filtering.
+- **Comprehensive PDF Export**: Interactive dialog (<kbd>Ctrl+E</kbd>) and CLI exporter supporting Justified Grid, Flat Treemap, and Hierarchical Treemap layouts across diverse paper sizes (Letter, Legal, Tabloid, A4–A1), orientations, margins, print DPIs, and configurable compression (`DCTDecode`/JPEG by default for compact files, or lossless `FlateDecode`).
 
 ---
 
@@ -141,6 +141,8 @@ Options:
   --orientation NAME           Page Orientation: portrait, landscape (default: portrait)
   --page-margin INCHES         Page margin in inches (default: 0.5)
   --dpi N                      Print resolution DPI (default: 300)
+  --compression NAME           PDF image compression: jpeg (DCTDecode, default), flate (lossless)
+  --deduplicate                Deduplicate identical images in flat PDF layouts
   --no-container-labels        Disable container banners/borders in hierarchical treemap
   --root-dir PATH              Root directory for hierarchical treemap
   --row-height N               Target row height in pixels for justified PDF layout (default: 150)
