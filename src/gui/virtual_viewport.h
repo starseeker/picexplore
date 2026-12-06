@@ -86,6 +86,8 @@ public:
     std::function<void()> on_escape_pressed;
     std::function<void(int screen_x, int screen_y, const std::string& hit_image, const std::string& hit_dir)> on_context_menu;
 
+    void resize(int x, int y, int w, int h) override;
+
 protected:
     void draw() override;
     int handle(int event) override;
@@ -139,6 +141,10 @@ private:
     std::vector<double>  cushion_nx_buf_;
     std::vector<double>  cushion_ny_buf_;
     std::vector<uint8_t> cushion_rgb_buf_;
+
+    void get_single_image_dims(float& out_w, float& out_h) const;
+    void clamp_pan();
+    const LayoutEngine::LayoutResult::Box* find_box_at(int mx, int my) const;
 
     void draw_single_image();
     void draw_grid();

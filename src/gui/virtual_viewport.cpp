@@ -1,7 +1,10 @@
 #include "virtual_viewport.h"
-#include <iostream>
-#include <filesystem>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <iostream>
 #include <FL/fl_draw.H>
 #include <FL/Fl.H>
 #include "../third_party/stb/stb_image_resize2.h"
@@ -230,79 +233,84 @@ static void fast_subrect_scale_image(const uint8_t* src, int sw, int sh,
     }
 }
 
-static void fast_scale_tile(const uint8_t* src, int sw, int sh,
-                            uint8_t* dst, int dw, int dh,
-                            std::vector<int>& x_coords_buf) {
-    if (!src || !dst || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+static void fast_subrect_tile_scale(const uint8_t* src, int sw, int sh,
+                                    int full_w, int full_h,
+                                    int sub_x, int sub_y,
+                                    uint8_t* dst, int out_w, int out_h,
+                                    std::vector<int>& x_coords_buf) {
+    if (!src || !dst || sw <= 0 || sh <= 0 || full_w <= 0 || full_h <= 0 || out_w <= 0 || out_h <= 0) return;
 
-    if (dw < sw || dh < sh) {
-        x_coords_buf.resize(dw * 2);
+    const int src_stride = sw * 3;
+    const int dst_stride = out_w * 3;
+
+    if (full_w < sw || full_h < sh) {
+        // 2x2 box-averaged downscaling over only the clipped sub-rectangle [sub_x, sub_x + out_w).
+        x_coords_buf.resize(static_cast<size_t>(out_w) * 2);
         int* x_coords = x_coords_buf.data();
-        for (int x = 0; x < dw; ++x) {
-            int sx0 = (x * sw) / dw;
-            int sx1 = ((x + 1) * sw) / dw - 1;
+        for (int ox = 0; ox < out_w; ++ox) {
+            const int x = sub_x + ox;
+            int sx0 = static_cast<int>((static_cast<int64_t>(x) * sw) / full_w);
+            int sx1 = static_cast<int>((static_cast<int64_t>(x + 1) * sw) / full_w) - 1;
             if (sx1 < sx0) sx1 = sx0;
-            int sx_mid0 = (sx0 * 3 + sx1) / 4;
-            int sx_mid1 = (sx0 + sx1 * 3) / 4;
-            x_coords[x * 2 + 0] = std::clamp(sx_mid0, 0, sw - 1) * 3;
-            x_coords[x * 2 + 1] = std::clamp(sx_mid1, 0, sw - 1) * 3;
+            int sx_mid0 = std::clamp((sx0 * 3 + sx1) / 4, 0, sw - 1);
+            int sx_mid1 = std::clamp((sx0 + sx1 * 3) / 4, 0, sw - 1);
+            x_coords[ox * 2 + 0] = sx_mid0 * 3;
+            x_coords[ox * 2 + 1] = sx_mid1 * 3;
         }
 
-        int src_stride = sw * 3;
-        int dst_stride = dw * 3;
-
-        for (int y = 0; y < dh; ++y) {
-            int sy0 = (y * sh) / dh;
-            int sy1 = ((y + 1) * sh) / dh - 1;
+        for (int oy = 0; oy < out_h; ++oy) {
+            const int y = sub_y + oy;
+            int sy0 = static_cast<int>((static_cast<int64_t>(y) * sh) / full_h);
+            int sy1 = static_cast<int>((static_cast<int64_t>(y + 1) * sh) / full_h) - 1;
             if (sy1 < sy0) sy1 = sy0;
             int sy_mid0 = std::clamp((sy0 * 3 + sy1) / 4, 0, sh - 1);
             int sy_mid1 = std::clamp((sy0 + sy1 * 3) / 4, 0, sh - 1);
 
-            const uint8_t* r0 = src + sy_mid0 * src_stride;
-            const uint8_t* r1 = src + sy_mid1 * src_stride;
-            uint8_t* dst_row = dst + y * dst_stride;
+            const uint8_t* r0 = src + static_cast<size_t>(sy_mid0) * src_stride;
+            const uint8_t* r1 = src + static_cast<size_t>(sy_mid1) * src_stride;
+            uint8_t* dst_row = dst + static_cast<size_t>(oy) * dst_stride;
 
-            for (int x = 0; x < dw; ++x) {
-                int off0 = x_coords[x * 2 + 0];
-                int off1 = x_coords[x * 2 + 1];
+            for (int ox = 0; ox < out_w; ++ox) {
+                const int off0 = x_coords[ox * 2 + 0];
+                const int off1 = x_coords[ox * 2 + 1];
                 for (int c = 0; c < 3; ++c) {
-                    int p00 = r0[off0 + c];
-                    int p01 = r0[off1 + c];
-                    int p10 = r1[off0 + c];
-                    int p11 = r1[off1 + c];
-                    dst_row[x * 3 + c] = static_cast<uint8_t>((p00 + p01 + p10 + p11 + 2) >> 2);
+                    const int sum = r0[off0 + c] + r0[off1 + c] + r1[off0 + c] + r1[off1 + c];
+                    dst_row[ox * 3 + c] = static_cast<uint8_t>((sum + 2) >> 2);
                 }
             }
         }
     } else {
-        x_coords_buf.resize(dw);
+        // Crisp nearest-neighbor upscaling over only the clipped sub-rectangle.
+        x_coords_buf.resize(static_cast<size_t>(out_w));
         int* x_coords = x_coords_buf.data();
-        for (int x = 0; x < dw; ++x) {
-            int sx = (x * sw) / dw;
-            if (sx < 0) sx = 0;
-            if (sx >= sw) sx = sw - 1;
-            x_coords[x] = sx * 3;
+        for (int ox = 0; ox < out_w; ++ox) {
+            const int x = sub_x + ox;
+            int sx = static_cast<int>((static_cast<int64_t>(x) * sw) / full_w);
+            sx = std::clamp(sx, 0, sw - 1);
+            x_coords[ox] = sx * 3;
         }
 
-        int src_stride = sw * 3;
-        int dst_stride = dw * 3;
+        for (int oy = 0; oy < out_h; ++oy) {
+            const int y = sub_y + oy;
+            int sy = static_cast<int>((static_cast<int64_t>(y) * sh) / full_h);
+            sy = std::clamp(sy, 0, sh - 1);
+            const uint8_t* src_row = src + static_cast<size_t>(sy) * src_stride;
+            uint8_t* dst_row = dst + static_cast<size_t>(oy) * dst_stride;
 
-        for (int y = 0; y < dh; ++y) {
-            int sy = (y * sh) / dh;
-            if (sy < 0) sy = 0;
-            if (sy >= sh) sy = sh - 1;
-
-            const uint8_t* src_row = src + sy * src_stride;
-            uint8_t* dst_row = dst + y * dst_stride;
-
-            for (int x = 0; x < dw; ++x) {
-                int sx_off = x_coords[x];
-                dst_row[x * 3 + 0] = src_row[sx_off + 0];
-                dst_row[x * 3 + 1] = src_row[sx_off + 1];
-                dst_row[x * 3 + 2] = src_row[sx_off + 2];
+            for (int ox = 0; ox < out_w; ++ox) {
+                const int sx_off = x_coords[ox];
+                dst_row[ox * 3 + 0] = src_row[sx_off + 0];
+                dst_row[ox * 3 + 1] = src_row[sx_off + 1];
+                dst_row[ox * 3 + 2] = src_row[sx_off + 2];
             }
         }
     }
+}
+
+static void fast_scale_tile(const uint8_t* src, int sw, int sh,
+                            uint8_t* dst, int dw, int dh,
+                            std::vector<int>& x_coords_buf) {
+    fast_subrect_tile_scale(src, sw, sh, dw, dh, 0, 0, dst, dw, dh, x_coords_buf);
 }
 
 static void render_cushion_shading(
@@ -409,20 +417,13 @@ void VirtualViewport::draw_grid() {
             if (entry.scaled.width == draw_w && entry.scaled.height == draw_h) {
                 img_data = entry.scaled.rgb_data.data();
             } else if (entry.scaled.width > 0 && entry.scaled.height > 0 && draw_w > 0 && draw_h > 0) {
-                draw_tmp_buf_.resize(draw_w * draw_h * 3);
+                draw_tmp_buf_.resize(static_cast<size_t>(draw_w) * draw_h * 3);
                 fast_scale_image(entry.scaled.rgb_data.data(),
                                  entry.scaled.width, entry.scaled.height,
                                  draw_tmp_buf_.data(), draw_w, draw_h,
                                  x_coords_buf_);
                 img_data = draw_tmp_buf_.data();
             }
-        } else if (!entry.square_thumb.rgb_data.empty() && entry.square_thumb.width > 0 && entry.square_thumb.height > 0 && draw_w > 0 && draw_h > 0) {
-            draw_tmp_buf_.resize(draw_w * draw_h * 3);
-            fast_scale_image(entry.square_thumb.rgb_data.data(),
-                             entry.square_thumb.width, entry.square_thumb.height,
-                             draw_tmp_buf_.data(), draw_w, draw_h,
-                             x_coords_buf_);
-            img_data = draw_tmp_buf_.data();
         }
 
         if (!img_data) {
@@ -450,7 +451,7 @@ void VirtualViewport::draw_grid() {
             } else {
                 std::string ext = p.extension().string();
                 if (!ext.empty()) ext = ext.substr(1); // Remove leading dot
-                for (auto& c : ext) c = toupper(c); // Convert to uppercase
+                for (auto& c : ext) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
 
                 text = filename + "\n";
                 if (entry.original_width > 0 && entry.original_height > 0) {
@@ -584,8 +585,11 @@ void VirtualViewport::draw_treemap() {
         Fl_Color bg_col = fl_rgb_color(rgb_col.r, rgb_col.g, rgb_col.b);
 
         // Sub-pixel / tiny tile fast path:
-        // Skip fl_draw_image and cushion calculations for tiny boxes below threshold
-        int min_draw_thresh = (hierarchy_thumbnail_threshold_ <= 1.0) ? 1 : 4;
+        // In ALL_THUMBNAILS mode align with hierarchy_thumbnail_threshold_ (matching get_visible_boxes())
+        // so boxes that will never load thumbnails skip expensive cushion placeholder rendering.
+        int min_draw_thresh = all_thumbs_mode
+            ? std::max(1, static_cast<int>(hierarchy_thumbnail_threshold_))
+            : ((hierarchy_thumbnail_threshold_ <= 1.0) ? 1 : 4);
         if (draw_w < min_draw_thresh || draw_h < min_draw_thresh) {
             if (is_selected) {
                 fl_color(fl_rgb_color(60, 160, 255));
@@ -795,6 +799,80 @@ void VirtualViewport::draw_treemap() {
     fl_pop_clip();
 }
 
+void VirtualViewport::resize(int X, int Y, int W, int H) {
+    Fl_Widget::resize(X, Y, W, H);
+    if (view_mode_ == ViewMode::SINGLE_IMAGE && zoom_ > 0.0f) {
+        clamp_pan();
+    }
+}
+
+void VirtualViewport::get_single_image_dims(float& out_w, float& out_h) const {
+    out_w = 0.0f;
+    out_h = 0.0f;
+    if (tile_manager_ && tile_orig_w_ > 0 && tile_orig_h_ > 0) {
+        out_w = static_cast<float>(tile_orig_w_);
+        out_h = static_cast<float>(tile_orig_h_);
+        return;
+    }
+    if (full_res_ready_ && full_res_w_ > 0 && full_res_h_ > 0) {
+        out_w = static_cast<float>(full_res_w_);
+        out_h = static_cast<float>(full_res_h_);
+        return;
+    }
+    if (store_.contains(single_idx_)) {
+        const auto& entry = store_.get(single_idx_);
+        out_w = static_cast<float>(entry.original_width > 0 ? entry.original_width : entry.scaled.width);
+        out_h = static_cast<float>(entry.original_height > 0 ? entry.original_height : entry.scaled.height);
+    }
+}
+
+void VirtualViewport::clamp_pan() {
+    if (zoom_ <= 0.0f) {
+        pan_x_ = 0.0f;
+        pan_y_ = 0.0f;
+        return;
+    }
+    float img_w = 0.0f, img_h = 0.0f;
+    get_single_image_dims(img_w, img_h);
+    if (img_w <= 0.0f || img_h <= 0.0f) return;
+
+    const float disp_w = img_w * zoom_;
+    const float disp_h = img_h * zoom_;
+    if (disp_w <= static_cast<float>(w())) {
+        pan_x_ = (static_cast<float>(w()) - disp_w) * 0.5f;
+    } else {
+        pan_x_ = std::clamp(pan_x_, static_cast<float>(w()) - disp_w, 0.0f);
+    }
+    if (disp_h <= static_cast<float>(h())) {
+        pan_y_ = (static_cast<float>(h()) - disp_h) * 0.5f;
+    } else {
+        pan_y_ = std::clamp(pan_y_, static_cast<float>(h()) - disp_h, 0.0f);
+    }
+}
+
+const LayoutEngine::LayoutResult::Box* VirtualViewport::find_box_at(int mx, int my) const {
+    if (!layout_ || layout_->boxes.empty()) return nullptr;
+    if (layout_->layout_type == LayoutEngine::LayoutType::JUSTIFIED) {
+        auto it = std::lower_bound(layout_->boxes.begin(), layout_->boxes.end(), static_cast<double>(my),
+            [](const auto& b, double y_pos) {
+                return (b.y + b.h) < y_pos;
+            });
+        for (; it != layout_->boxes.end(); ++it) {
+            if (it->y > my) break;
+            if (mx >= it->x && mx <= it->x + it->w && my >= it->y && my <= it->y + it->h) {
+                return &(*it);
+            }
+        }
+        return nullptr;
+    }
+    for (const auto& box : layout_->boxes) {
+        if (mx >= box.x && mx <= box.x + box.w && my >= box.y && my <= box.y + box.h) {
+            return &box;
+        }
+    }
+    return nullptr;
+}
+
 int VirtualViewport::handle(int event) {
     if (view_mode_ == ViewMode::SINGLE_IMAGE) {
         switch (event) {
@@ -804,73 +882,39 @@ int VirtualViewport::handle(int event) {
             case FL_MOUSEWHEEL: {
                 int dy = Fl::event_dy();
                 float zoom_factor = (dy < 0) ? 1.1f : 0.9f;
-                
-                // Get cursor position relative to the image
                 int mx = Fl::event_x() - x();
                 int my = Fl::event_y() - y();
 
+                float img_w = 0.0f, img_h = 0.0f;
+                get_single_image_dims(img_w, img_h);
+                if (img_w <= 0.0f || img_h <= 0.0f) return 1;
+
+                const float fit_zoom = std::min(static_cast<float>(w()) / img_w,
+                                                static_cast<float>(h()) / img_h);
                 if (zoom_ == 0.0f) {
-                    // Switch from fit-to-window to explicit zoom
-                    int img_w = 0, img_h = 0;
-                    if (tile_manager_ && tile_orig_w_ > 0 && tile_orig_h_ > 0) {
-                        img_w = tile_orig_w_;
-                        img_h = tile_orig_h_;
-                    } else if (full_res_ready_ && full_res_w_ > 0 && full_res_h_ > 0) {
-                        img_w = full_res_w_;
-                        img_h = full_res_h_;
-                    } else {
-                        try {
-                            const auto& entry = store_.get(single_idx_);
-                            img_w = entry.original_width > 0 ? entry.original_width : entry.scaled.width;
-                            img_h = entry.original_height > 0 ? entry.original_height : entry.scaled.height;
-                        } catch (...) {}
-                    }
-                    
-                    if (img_w == 0 || img_h == 0) return 1;
-                    float scale_x = (float)w() / img_w;
-                    float scale_y = (float)h() / img_h;
-                    zoom_ = std::min(scale_x, scale_y);
+                    zoom_ = fit_zoom;
                     pan_x_ = (w() - img_w * zoom_) / 2.0f;
                     pan_y_ = (h() - img_h * zoom_) / 2.0f;
                 }
 
-                // Zoom towards mouse cursor
                 float old_zoom = zoom_;
                 zoom_ *= zoom_factor;
-                
-                // Clamp zoom
-                float min_zoom = 0.1f;
-                int img_w = 0, img_h = 0;
-                if (tile_manager_ && tile_orig_w_ > 0 && tile_orig_h_ > 0) {
-                    img_w = tile_orig_w_;
-                    img_h = tile_orig_h_;
-                } else if (full_res_ready_ && full_res_w_ > 0 && full_res_h_ > 0) {
-                    img_w = full_res_w_;
-                    img_h = full_res_h_;
-                } else {
-                    try {
-                        const auto& entry = store_.get(single_idx_);
-                        img_w = entry.original_width > 0 ? entry.original_width : entry.scaled.width;
-                        img_h = entry.original_height > 0 ? entry.original_height : entry.scaled.height;
-                    } catch (...) {}
-                }
-                if (img_w > 0 && img_h > 0) {
-                    float fit_zoom = std::min((float)w() / img_w, (float)h() / img_h);
-                    if (fit_zoom < min_zoom) min_zoom = fit_zoom;
-                }
-                if (zoom_ < min_zoom) zoom_ = min_zoom;
-                if (zoom_ > 16.0f) zoom_ = 16.0f;
+
+                float min_zoom = std::min(0.1f, fit_zoom);
+                zoom_ = std::clamp(zoom_, min_zoom, 16.0f);
 
                 // Adjust pan to keep cursor at same image pixel
                 float fx = (mx - pan_x_) / old_zoom;
                 float fy = (my - pan_y_) / old_zoom;
                 pan_x_ = mx - fx * zoom_;
                 pan_y_ = my - fy * zoom_;
+                clamp_pan();
 
                 redraw();
                 return 1;
             }
             case FL_PUSH:
+                take_focus();
                 if (Fl::event_button() == FL_RIGHT_MOUSE) {
                     if (on_context_menu) {
                         on_context_menu(Fl::event_x(), Fl::event_y(), get_current_single_image_path(), "");
@@ -878,20 +922,8 @@ int VirtualViewport::handle(int event) {
                     return 1;
                 }
                 if (Fl::event_button() == FL_LEFT_MOUSE) {
-                    float target_orig_w = (tile_manager_ && tile_orig_w_ > 0) ? (float)tile_orig_w_ : ((full_res_ready_ && full_res_w_ > 0) ? (float)full_res_w_ : 0.0f);
-                    if (target_orig_w == 0.0f) {
-                        try {
-                            const auto& entry = store_.get(single_idx_);
-                            target_orig_w = entry.original_width > 0 ? entry.original_width : entry.scaled.width;
-                        } catch (...) {}
-                    }
-                    float target_orig_h = (tile_manager_ && tile_orig_h_ > 0) ? (float)tile_orig_h_ : ((full_res_ready_ && full_res_h_ > 0) ? (float)full_res_h_ : 0.0f);
-                    if (target_orig_h == 0.0f) {
-                        try {
-                            const auto& entry = store_.get(single_idx_);
-                            target_orig_h = entry.original_height > 0 ? entry.original_height : entry.scaled.height;
-                        } catch (...) {}
-                    }
+                    float target_orig_w = 0.0f, target_orig_h = 0.0f;
+                    get_single_image_dims(target_orig_w, target_orig_h);
                     MinimapGeometry geom = compute_minimap_geometry(target_orig_w, target_orig_h);
                     int mx = Fl::event_x();
                     int my = Fl::event_y();
@@ -899,13 +931,15 @@ int VirtualViewport::handle(int event) {
                         my >= geom.box_y && my <= geom.box_y + geom.box_h) {
                         minimap_dragging_ = true;
                         if (zoom_ == 0.0f) {
-                            float fit_scale = std::min((float)w() / target_orig_w, (float)h() / target_orig_h);
+                            float fit_scale = std::min(static_cast<float>(w()) / target_orig_w,
+                                                       static_cast<float>(h()) / target_orig_h);
                             zoom_ = std::max(fit_scale * 2.0f, 1.0f);
                         }
-                        float frac_x = std::max(0.0f, std::min(1.0f, (float)(mx - geom.img_x) / geom.img_w));
-                        float frac_y = std::max(0.0f, std::min(1.0f, (float)(my - geom.img_y) / geom.img_h));
+                        float frac_x = std::clamp(static_cast<float>(mx - geom.img_x) / geom.img_w, 0.0f, 1.0f);
+                        float frac_y = std::clamp(static_cast<float>(my - geom.img_y) / geom.img_h, 0.0f, 1.0f);
                         pan_x_ = (w() / 2.0f) - frac_x * target_orig_w * zoom_;
                         pan_y_ = (h() / 2.0f) - frac_y * target_orig_h * zoom_;
+                        clamp_pan();
                         redraw();
                         return 1;
                     }
@@ -917,28 +951,17 @@ int VirtualViewport::handle(int event) {
                 return 1;
             case FL_DRAG:
                 if (minimap_dragging_) {
-                    float target_orig_w = (tile_manager_ && tile_orig_w_ > 0) ? (float)tile_orig_w_ : ((full_res_ready_ && full_res_w_ > 0) ? (float)full_res_w_ : 0.0f);
-                    if (target_orig_w == 0.0f) {
-                        try {
-                            const auto& entry = store_.get(single_idx_);
-                            target_orig_w = entry.original_width > 0 ? entry.original_width : entry.scaled.width;
-                        } catch (...) {}
-                    }
-                    float target_orig_h = (tile_manager_ && tile_orig_h_ > 0) ? (float)tile_orig_h_ : ((full_res_ready_ && full_res_h_ > 0) ? (float)full_res_h_ : 0.0f);
-                    if (target_orig_h == 0.0f) {
-                        try {
-                            const auto& entry = store_.get(single_idx_);
-                            target_orig_h = entry.original_height > 0 ? entry.original_height : entry.scaled.height;
-                        } catch (...) {}
-                    }
+                    float target_orig_w = 0.0f, target_orig_h = 0.0f;
+                    get_single_image_dims(target_orig_w, target_orig_h);
                     MinimapGeometry geom = compute_minimap_geometry(target_orig_w, target_orig_h);
                     if (geom.is_valid) {
                         int mx = Fl::event_x();
                         int my = Fl::event_y();
-                        float frac_x = std::max(0.0f, std::min(1.0f, (float)(mx - geom.img_x) / geom.img_w));
-                        float frac_y = std::max(0.0f, std::min(1.0f, (float)(my - geom.img_y) / geom.img_h));
+                        float frac_x = std::clamp(static_cast<float>(mx - geom.img_x) / geom.img_w, 0.0f, 1.0f);
+                        float frac_y = std::clamp(static_cast<float>(my - geom.img_y) / geom.img_h, 0.0f, 1.0f);
                         pan_x_ = (w() / 2.0f) - frac_x * target_orig_w * zoom_;
                         pan_y_ = (h() / 2.0f) - frac_y * target_orig_h * zoom_;
+                        clamp_pan();
                         redraw();
                         return 1;
                     }
@@ -947,6 +970,7 @@ int VirtualViewport::handle(int event) {
                     pan_y_ += (Fl::event_y() - last_drag_y_);
                     last_drag_x_ = Fl::event_x();
                     last_drag_y_ = Fl::event_y();
+                    clamp_pan();
                     redraw();
                     return 1;
                 }
@@ -989,14 +1013,10 @@ int VirtualViewport::handle(int event) {
                             my += scroll_offset_;
                         }
 
-                        // Check image hit
-                        for (const auto& box : layout_->boxes) {
-                            if (mx >= box.x && mx <= box.x + box.w &&
-                                my >= box.y && my <= box.y + box.h) {
-                                try {
-                                    hit_image_path = store_.get(box.image_index).filepath;
-                                } catch (...) {}
-                                break;
+                        // Check image hit (O(log N) in JUSTIFIED mode)
+                        if (const auto* box = find_box_at(mx, my)) {
+                            if (store_.contains(box->image_index)) {
+                                hit_image_path = store_.get(box->image_index).filepath;
                             }
                         }
 
@@ -1050,25 +1070,18 @@ int VirtualViewport::handle(int event) {
                     }
 
                     if (on_image_clicked) {
-                        bool hit = false;
-                        for (const auto& box : layout_->boxes) {
-                            if (mx >= box.x && mx <= box.x + box.w &&
-                                my >= box.y && my <= box.y + box.h) {
-                                hit = true;
-                                try {
-                                    const auto& entry = store_.get(box.image_index);
-                                    if (Fl::event_clicks() > 0 && on_image_double_clicked) {
-                                        on_image_double_clicked(entry.filepath);
-                                    } else {
-                                        on_image_clicked(entry.filepath);
-                                    }
-                                } catch (...) {}
-                                return 1;
+                        if (const auto* box = find_box_at(mx, my)) {
+                            if (store_.contains(box->image_index)) {
+                                const auto& entry = store_.get(box->image_index);
+                                if (Fl::event_clicks() > 0 && on_image_double_clicked) {
+                                    on_image_double_clicked(entry.filepath);
+                                } else {
+                                    on_image_clicked(entry.filepath);
+                                }
                             }
+                            return 1;
                         }
-                        if (!hit) {
-                            on_image_clicked("");
-                        }
+                        on_image_clicked("");
                     }
                 }
                 return 1; // Consume clicks so they don't propagate incorrectly
@@ -1120,25 +1133,39 @@ void VirtualViewport::enter_single_image(size_t raw_idx) {
     view_mode_ = ViewMode::SINGLE_IMAGE;
     single_idx_ = raw_idx;
     zoom_ = 0.0f;
+    pan_x_ = 0.0f;
+    pan_y_ = 0.0f;
+    minimap_dragging_ = false;
     full_res_ready_ = false;
     load_error_.clear();
-    full_res_rgb_.clear();
+    std::vector<uint8_t>().swap(full_res_rgb_);
     full_res_w_ = 0;
     full_res_h_ = 0;
+    tile_manager_ = nullptr;
+    tile_hash_.clear();
+    tile_orig_w_ = 0;
+    tile_orig_h_ = 0;
     redraw();
 }
 
 void VirtualViewport::exit_single_image() {
     view_mode_ = ViewMode::GRID;
-    full_res_rgb_.clear();
+    minimap_dragging_ = false;
+    full_res_ready_ = false;
+    load_error_.clear();
+    std::vector<uint8_t>().swap(full_res_rgb_);
+    full_res_w_ = 0;
+    full_res_h_ = 0;
+    tile_manager_ = nullptr;
+    tile_hash_.clear();
+    tile_orig_w_ = 0;
+    tile_orig_h_ = 0;
     redraw();
 }
 
 std::string VirtualViewport::get_current_single_image_path() const {
     if (view_mode_ == ViewMode::SINGLE_IMAGE && store_.contains(single_idx_)) {
-        try {
-            return store_.get(single_idx_).filepath;
-        } catch (...) {}
+        return store_.get(single_idx_).filepath;
     }
     return "";
 }
@@ -1151,18 +1178,12 @@ void VirtualViewport::reset_zoom() {
 }
 
 void VirtualViewport::zoom_in_center() {
-    float target_orig_w = (tile_manager_ && tile_orig_w_ > 0) ? (float)tile_orig_w_ : ((full_res_ready_ && full_res_w_ > 0) ? (float)full_res_w_ : 0.0f);
-    float target_orig_h = (tile_manager_ && tile_orig_h_ > 0) ? (float)tile_orig_h_ : ((full_res_ready_ && full_res_h_ > 0) ? (float)full_res_h_ : 0.0f);
-    if (target_orig_w <= 0.0f || target_orig_h <= 0.0f) {
-        try {
-            const auto& entry = store_.get(single_idx_);
-            target_orig_w = entry.original_width > 0 ? entry.original_width : entry.scaled.width;
-            target_orig_h = entry.original_height > 0 ? entry.original_height : entry.scaled.height;
-        } catch (...) {}
-    }
+    float target_orig_w = 0.0f, target_orig_h = 0.0f;
+    get_single_image_dims(target_orig_w, target_orig_h);
     if (target_orig_w <= 0.0f || target_orig_h <= 0.0f) return;
 
-    float fit_scale = std::min((float)w() / target_orig_w, (float)h() / target_orig_h);
+    float fit_scale = std::min(static_cast<float>(w()) / target_orig_w,
+                               static_cast<float>(h()) / target_orig_h);
     float old_zoom = (zoom_ == 0.0f) ? fit_scale : zoom_;
     float new_zoom = std::min(old_zoom * 1.35f, 16.0f);
 
@@ -1174,22 +1195,17 @@ void VirtualViewport::zoom_in_center() {
     zoom_ = new_zoom;
     pan_x_ = center_x - fx * zoom_;
     pan_y_ = center_y - fy * zoom_;
+    clamp_pan();
     redraw();
 }
 
 void VirtualViewport::zoom_out_center() {
-    float target_orig_w = (tile_manager_ && tile_orig_w_ > 0) ? (float)tile_orig_w_ : ((full_res_ready_ && full_res_w_ > 0) ? (float)full_res_w_ : 0.0f);
-    float target_orig_h = (tile_manager_ && tile_orig_h_ > 0) ? (float)tile_orig_h_ : ((full_res_ready_ && full_res_h_ > 0) ? (float)full_res_h_ : 0.0f);
-    if (target_orig_w <= 0.0f || target_orig_h <= 0.0f) {
-        try {
-            const auto& entry = store_.get(single_idx_);
-            target_orig_w = entry.original_width > 0 ? entry.original_width : entry.scaled.width;
-            target_orig_h = entry.original_height > 0 ? entry.original_height : entry.scaled.height;
-        } catch (...) {}
-    }
+    float target_orig_w = 0.0f, target_orig_h = 0.0f;
+    get_single_image_dims(target_orig_w, target_orig_h);
     if (target_orig_w <= 0.0f || target_orig_h <= 0.0f) return;
 
-    float fit_scale = std::min((float)w() / target_orig_w, (float)h() / target_orig_h);
+    float fit_scale = std::min(static_cast<float>(w()) / target_orig_w,
+                               static_cast<float>(h()) / target_orig_h);
     if (zoom_ == 0.0f || zoom_ <= fit_scale * 1.05f) {
         reset_zoom();
         return;
@@ -1210,22 +1226,17 @@ void VirtualViewport::zoom_out_center() {
     zoom_ = new_zoom;
     pan_x_ = center_x - fx * zoom_;
     pan_y_ = center_y - fy * zoom_;
+    clamp_pan();
     redraw();
 }
 
 void VirtualViewport::zoom_actual_size() {
-    float target_orig_w = (tile_manager_ && tile_orig_w_ > 0) ? (float)tile_orig_w_ : ((full_res_ready_ && full_res_w_ > 0) ? (float)full_res_w_ : 0.0f);
-    float target_orig_h = (tile_manager_ && tile_orig_h_ > 0) ? (float)tile_orig_h_ : ((full_res_ready_ && full_res_h_ > 0) ? (float)full_res_h_ : 0.0f);
-    if (target_orig_w <= 0.0f || target_orig_h <= 0.0f) {
-        try {
-            const auto& entry = store_.get(single_idx_);
-            target_orig_w = entry.original_width > 0 ? entry.original_width : entry.scaled.width;
-            target_orig_h = entry.original_height > 0 ? entry.original_height : entry.scaled.height;
-        } catch (...) {}
-    }
+    float target_orig_w = 0.0f, target_orig_h = 0.0f;
+    get_single_image_dims(target_orig_w, target_orig_h);
     zoom_ = 1.0f;
     pan_x_ = (w() - target_orig_w) / 2.0f;
     pan_y_ = (h() - target_orig_h) / 2.0f;
+    clamp_pan();
     redraw();
 }
 
@@ -1272,7 +1283,7 @@ void VirtualViewport::draw_single_image() {
     const uint8_t* img_data = nullptr;
 
     int orig_w = 0, orig_h = 0;
-    try {
+    if (store_.contains(single_idx_)) {
         const auto& entry = store_.get(single_idx_);
         orig_w = entry.original_width;
         orig_h = entry.original_height;
@@ -1283,7 +1294,7 @@ void VirtualViewport::draw_single_image() {
                 img_h = entry.scaled.height;
             }
         }
-    } catch (...) {}
+    }
 
     if (full_res_ready_ && !full_res_rgb_.empty()) {
         img_w = full_res_w_;
@@ -1291,69 +1302,48 @@ void VirtualViewport::draw_single_image() {
         img_data = full_res_rgb_.data();
     }
 
-    float target_orig_w = (orig_w > 0) ? (float)orig_w : (float)img_w;
-    float target_orig_h = (orig_h > 0) ? (float)orig_h : (float)img_h;
+    float target_orig_w = (orig_w > 0) ? static_cast<float>(orig_w) : static_cast<float>(img_w);
+    float target_orig_h = (orig_h > 0) ? static_cast<float>(orig_h) : static_cast<float>(img_h);
     if (tile_manager_ && tile_orig_w_ > 0 && tile_orig_h_ > 0) {
-        target_orig_w = (float)tile_orig_w_;
-        target_orig_h = (float)tile_orig_h_;
+        target_orig_w = static_cast<float>(tile_orig_w_);
+        target_orig_h = static_cast<float>(tile_orig_h_);
     }
 
-    int ts = TileManager::TILE_SIZE;
-    float scaled_ts = ts * zoom_;
-
-    int start_tx = 0, start_ty = 0, end_tx = -1, end_ty = -1;
-    int num_visible_tiles = 0;
-    if (tile_manager_ && zoom_ > 0.0f && scaled_ts > 0.0f) {
-        start_tx = std::max(0, static_cast<int>(std::floor(-pan_x_ / scaled_ts)));
-        start_ty = std::max(0, static_cast<int>(std::floor(-pan_y_ / scaled_ts)));
-        end_tx = std::min((tile_orig_w_ + ts - 1) / ts - 1, static_cast<int>(std::floor((w() - pan_x_) / scaled_ts)));
-        end_ty = std::min((tile_orig_h_ + ts - 1) / ts - 1, static_cast<int>(std::floor((h() - pan_y_) / scaled_ts)));
-        if (end_tx >= start_tx && end_ty >= start_ty) {
-            num_visible_tiles = (end_tx - start_tx + 1) * (end_ty - start_ty + 1);
-        }
-    }
-
-    bool magnified = (img_w > 0 && img_h > 0) &&
-        (target_orig_w * zoom_ > (float)img_w * 0.95f || target_orig_h * zoom_ > (float)img_h * 0.95f);
-
-    size_t tile_budget = tile_manager_ ? tile_manager_->max_cached_tiles() : 512;
-    bool draw_tiles = (tile_manager_ && full_res_ready_ && zoom_ > 0.0f &&
-                       scaled_ts >= 24.0f &&
-                       static_cast<size_t>(num_visible_tiles) <= tile_budget &&
-                       (magnified || zoom_ >= 0.14f));
-
-    if (img_data && img_w > 0 && img_h > 0) {
+    // Draw base overview / full-res image first (always provides immediate coverage under tiles).
+    if (img_data && img_w > 0 && img_h > 0 && target_orig_w > 0.0f && target_orig_h > 0.0f) {
         fl_push_clip(x(), y(), w(), h());
 
         if (zoom_ == 0.0f) {
-            // Fit to window
-            float scale_x = (float)w() / target_orig_w;
-            float scale_y = (float)h() / target_orig_h;
-            float scale = std::min(scale_x, scale_y);
-            
-            int draw_w = std::max(1, (int)(target_orig_w * scale));
-            int draw_h = std::max(1, (int)(target_orig_h * scale));
+            float scale = std::min(static_cast<float>(w()) / target_orig_w,
+                                   static_cast<float>(h()) / target_orig_h);
+            int draw_w = std::max(1, static_cast<int>(std::round(target_orig_w * scale)));
+            int draw_h = std::max(1, static_cast<int>(std::round(target_orig_h * scale)));
             int draw_x = x() + (w() - draw_w) / 2;
             int draw_y = y() + (h() - draw_h) / 2;
 
-            if (draw_w > 0 && draw_h > 0 && (draw_w != img_w || draw_h != img_h)) { // Need resize
-                draw_tmp_buf_.resize(draw_w * draw_h * 3);
-                fast_scale_image(img_data, img_w, img_h,
-                                 draw_tmp_buf_.data(), draw_w, draw_h,
-                                 x_coords_buf_);
-                fl_draw_image(draw_tmp_buf_.data(), draw_x, draw_y, draw_w, draw_h, 3, 0);
-            } else if (draw_w > 0 && draw_h > 0) {
+            if (draw_w == img_w && draw_h == img_h) {
                 fl_draw_image(img_data, draw_x, draw_y, draw_w, draw_h, 3, 0);
+            } else if (draw_w > 0 && draw_h > 0) {
+                draw_tmp_buf_.resize(static_cast<size_t>(draw_w) * draw_h * 3);
+                if (draw_w * 2 < img_w || draw_h * 2 < img_h) {
+                    fast_scale_tile(img_data, img_w, img_h,
+                                    draw_tmp_buf_.data(), draw_w, draw_h,
+                                    x_coords_buf_);
+                } else {
+                    fast_subrect_scale_image(img_data, img_w, img_h,
+                                             0.0, 0.0, 1.0, 1.0,
+                                             draw_tmp_buf_.data(), draw_w, draw_h,
+                                             x_coords_buf_);
+                }
+                fl_draw_image(draw_tmp_buf_.data(), draw_x, draw_y, draw_w, draw_h, 3, 0);
             }
         } else {
-            // Custom zoom & pan: only resample the visible viewport sub-region!
-            
+            // Custom zoom & pan: only resample the visible viewport sub-region.
             int draw_w = static_cast<int>(std::round(target_orig_w * zoom_));
             int draw_h = static_cast<int>(std::round(target_orig_h * zoom_));
             int screen_x = static_cast<int>(std::round(x() + pan_x_));
             int screen_y = static_cast<int>(std::round(y() + pan_y_));
 
-            // Intersection between viewport [x(), y(), w(), h()] and drawn image rect [screen_x, screen_y, draw_w, draw_h]
             int clip_x0 = std::max(x(), screen_x);
             int clip_y0 = std::max(y(), screen_y);
             int clip_x1 = std::min(x() + w(), screen_x + draw_w);
@@ -1362,21 +1352,19 @@ void VirtualViewport::draw_single_image() {
             if (clip_x1 > clip_x0 && clip_y1 > clip_y0 && draw_w > 0 && draw_h > 0) {
                 int out_w = clip_x1 - clip_x0;
                 int out_h = clip_y1 - clip_y0;
-
                 int subx = clip_x0 - screen_x;
                 int suby = clip_y0 - screen_y;
 
-                double s0 = (double)subx / draw_w;
-                double t0 = (double)suby / draw_h;
-                double s1 = (double)(subx + out_w) / draw_w;
-                double t1 = (double)(suby + out_h) / draw_h;
+                double s0 = static_cast<double>(subx) / draw_w;
+                double t0 = static_cast<double>(suby) / draw_h;
+                double s1 = static_cast<double>(subx + out_w) / draw_w;
+                double t1 = static_cast<double>(suby + out_h) / draw_h;
 
-                draw_tmp_buf_.resize(out_w * out_h * 3);
+                draw_tmp_buf_.resize(static_cast<size_t>(out_w) * out_h * 3);
                 fast_subrect_scale_image(img_data, img_w, img_h,
                                          s0, t0, s1, t1,
                                          draw_tmp_buf_.data(), out_w, out_h,
                                          x_coords_buf_);
-
                 fl_draw_image(draw_tmp_buf_.data(), clip_x0, clip_y0, out_w, out_h, 3, 0);
             }
         }
@@ -1384,62 +1372,141 @@ void VirtualViewport::draw_single_image() {
         fl_pop_clip();
     }
 
-    if (draw_tiles) {
-        fl_push_clip(x(), y(), w(), h());
-        
-        float scale = zoom_;
-        for (int ty = start_ty; ty <= end_ty; ty++) {
-            for (int tx = start_tx; tx <= end_tx; tx++) {
-                auto tile = tile_manager_->get_tile(tile_hash_, tx, ty, 0);
-                if (tile) {
-                    const auto& rgb = tile->rgb;
-                    const int tw = tile->width, th = tile->height;
-                    int draw_x = static_cast<int>(std::round(x() + pan_x_ + tx * scaled_ts));
-                    int draw_y = static_cast<int>(std::round(y() + pan_y_ + ty * scaled_ts));
-                    int next_x = static_cast<int>(std::round(x() + pan_x_ + (tx * ts + tw) * scale));
-                    int next_y = static_cast<int>(std::round(y() + pan_y_ + (ty * ts + th) * scale));
-                    int draw_w = next_x - draw_x;
-                    int draw_h = next_y - draw_y;
-                    
-                    if (draw_w > 0 && draw_h > 0 && (draw_w != tw || draw_h != th)) {
-                        draw_tmp_buf_.resize(static_cast<size_t>(draw_w) * draw_h * 3);
-                        fast_scale_tile(
-                            rgb.data(), tw, th,
-                            draw_tmp_buf_.data(), draw_w, draw_h,
-                            x_coords_buf_
-                        );
-                        fl_draw_image(draw_tmp_buf_.data(), draw_x, draw_y, draw_w, draw_h, 3, 0);
-                    } else if (draw_w > 0 && draw_h > 0) {
-                        fl_draw_image(rgb.data(), draw_x, draw_y, draw_w, draw_h, 3, 0);
+    // Multi-resolution deep-zoom tile pyramid rendering with viewport clipping & coarse LOD fallback.
+    if (tile_manager_ && full_res_ready_ && !tile_hash_.empty() &&
+        tile_orig_w_ > 0 && tile_orig_h_ > 0 && zoom_ > 0.0f) {
+        const int ts = TileManager::TILE_SIZE;
+        const int max_lvl = tile_manager_->max_zoom_level(tile_hash_);
+        const int target_lvl = (zoom_ >= 1.0f)
+            ? 0
+            : std::clamp(static_cast<int>(std::floor(std::log2(1.0 / zoom_))), 0, max_lvl);
+
+        const int lvl_w = TileManager::level_dim(tile_orig_w_, target_lvl);
+        const int lvl_h = TileManager::level_dim(tile_orig_h_, target_lvl);
+        const double scale_x = (static_cast<double>(tile_orig_w_) * zoom_) / lvl_w;
+        const double scale_y = (static_cast<double>(tile_orig_h_) * zoom_) / lvl_h;
+        const double scaled_ts_x = ts * scale_x;
+        const double scaled_ts_y = ts * scale_y;
+
+        if (scaled_ts_x > 1.0 && scaled_ts_y > 1.0) {
+            const int tiles_x = (lvl_w + ts - 1) / ts;
+            const int tiles_y = (lvl_h + ts - 1) / ts;
+            const int start_tx = std::max(0, static_cast<int>(std::floor(-pan_x_ / scaled_ts_x)));
+            const int start_ty = std::max(0, static_cast<int>(std::floor(-pan_y_ / scaled_ts_y)));
+            const int end_tx = std::min(tiles_x - 1, static_cast<int>(std::floor((w() - pan_x_) / scaled_ts_x)));
+            const int end_ty = std::min(tiles_y - 1, static_cast<int>(std::floor((h() - pan_y_) / scaled_ts_y)));
+
+            const int num_visible = (end_tx >= start_tx && end_ty >= start_ty)
+                ? (end_tx - start_tx + 1) * (end_ty - start_ty + 1) : 0;
+            const size_t tile_budget = tile_manager_->max_cached_tiles();
+
+            if (num_visible > 0 && static_cast<size_t>(num_visible) <= tile_budget) {
+                fl_push_clip(x(), y(), w(), h());
+
+                for (int ty = start_ty; ty <= end_ty; ++ty) {
+                    const int expected_th = std::min(ts, lvl_h - ty * ts);
+                    const int draw_y = static_cast<int>(std::round(y() + pan_y_ + (ty * ts) * scale_y));
+                    const int next_y = static_cast<int>(std::round(y() + pan_y_ + (ty * ts + expected_th) * scale_y));
+                    const int cy0 = std::max(y(), draw_y);
+                    const int cy1 = std::min(y() + h(), next_y);
+                    if (cy1 <= cy0) continue;
+
+                    for (int tx = start_tx; tx <= end_tx; ++tx) {
+                        const int expected_tw = std::min(ts, lvl_w - tx * ts);
+                        const int draw_x = static_cast<int>(std::round(x() + pan_x_ + (tx * ts) * scale_x));
+                        const int next_x = static_cast<int>(std::round(x() + pan_x_ + (tx * ts + expected_tw) * scale_x));
+                        const int cx0 = std::max(x(), draw_x);
+                        const int cx1 = std::min(x() + w(), next_x);
+                        if (cx1 <= cx0) continue;
+
+                        const int out_w = cx1 - cx0;
+                        const int out_h = cy1 - cy0;
+                        const int full_w = next_x - draw_x;
+                        const int full_h = next_y - draw_y;
+                        if (full_w <= 0 || full_h <= 0) continue;
+
+                        auto tile = tile_manager_->get_tile(tile_hash_, tx, ty, target_lvl);
+                        if (tile && tile->width > 0 && tile->height > 0) {
+                            const int tw = tile->width;
+                            const int th = tile->height;
+                            const int sub_x = cx0 - draw_x;
+                            const int sub_y = cy0 - draw_y;
+                            if (full_w == tw && full_h == th) {
+                                const uint8_t* ptr = tile->rgb.data() +
+                                    (static_cast<size_t>(sub_y) * tw + sub_x) * 3;
+                                fl_draw_image(ptr, cx0, cy0, out_w, out_h, 3, tw * 3);
+                            } else {
+                                draw_tmp_buf_.resize(static_cast<size_t>(out_w) * out_h * 3);
+                                fast_subrect_tile_scale(
+                                    tile->rgb.data(), tw, th,
+                                    full_w, full_h, sub_x, sub_y,
+                                    draw_tmp_buf_.data(), out_w, out_h,
+                                    x_coords_buf_);
+                                fl_draw_image(draw_tmp_buf_.data(), cx0, cy0, out_w, out_h, 3, 0);
+                            }
+                        } else {
+                            // Instant coarse LOD fallback from any already-cached coarser pyramid level.
+                            for (int fb_lvl = target_lvl + 1; fb_lvl <= max_lvl; ++fb_lvl) {
+                                const int shift = fb_lvl - target_lvl;
+                                const int fb_tx = tx >> shift;
+                                const int fb_ty = ty >> shift;
+                                auto fb = tile_manager_->get_cached_tile_only(tile_hash_, fb_tx, fb_ty, fb_lvl);
+                                if (!fb || fb->width <= 0 || fb->height <= 0) continue;
+
+                                const int fb_lvl_w = TileManager::level_dim(tile_orig_w_, fb_lvl);
+                                const int fb_lvl_h = TileManager::level_dim(tile_orig_h_, fb_lvl);
+                                const double fb_scale_x = (static_cast<double>(tile_orig_w_) * zoom_) / fb_lvl_w;
+                                const double fb_scale_y = (static_cast<double>(tile_orig_h_) * zoom_) / fb_lvl_h;
+                                const double fb_x0 = x() + pan_x_ + (fb_tx * ts) * fb_scale_x;
+                                const double fb_y0 = y() + pan_y_ + (fb_ty * ts) * fb_scale_y;
+                                const double fb_w = fb->width * fb_scale_x;
+                                const double fb_h = fb->height * fb_scale_y;
+                                if (fb_w <= 0.0 || fb_h <= 0.0) continue;
+
+                                const double s0 = std::clamp((cx0 - fb_x0) / fb_w, 0.0, 1.0);
+                                const double t0 = std::clamp((cy0 - fb_y0) / fb_h, 0.0, 1.0);
+                                const double s1 = std::clamp((cx1 - fb_x0) / fb_w, 0.0, 1.0);
+                                const double t1 = std::clamp((cy1 - fb_y0) / fb_h, 0.0, 1.0);
+                                if (s1 > s0 && t1 > t0) {
+                                    draw_tmp_buf_.resize(static_cast<size_t>(out_w) * out_h * 3);
+                                    fast_subrect_scale_image(
+                                        fb->rgb.data(), fb->width, fb->height,
+                                        s0, t0, s1, t1,
+                                        draw_tmp_buf_.data(), out_w, out_h,
+                                        x_coords_buf_);
+                                    fl_draw_image(draw_tmp_buf_.data(), cx0, cy0, out_w, out_h, 3, 0);
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
+                fl_pop_clip();
             }
         }
-        fl_pop_clip();
     }
 
     // Draw loading overlay or zoom percentage
     fl_font(FL_HELVETICA_BOLD, 14);
     fl_color(FL_WHITE);
     if (!load_error_.empty()) {
-        fl_draw("Image unavailable at full resolution. F5 retries.", x() + 10, y() + h() - 10);
+        std::string msg = load_error_;
+        if (msg.size() > 100) msg = msg.substr(0, 97) + "...";
+        msg += " (F5 retries)";
+        fl_draw(msg.c_str(), x() + 10, y() + h() - 10);
     } else if (!full_res_ready_ && !tile_manager_) {
         fl_draw("Loading full resolution...", x() + 10, y() + h() - 10);
+    } else if (!full_res_ready_ && tile_manager_) {
+        fl_draw("Building deep-zoom tiles...", x() + 10, y() + h() - 10);
     } else {
         std::string text = "Zoom: ";
         if (zoom_ == 0.0f) text += "Fit";
-        else text += std::to_string((int)(zoom_ * 100)) + "%";
+        else text += std::to_string(static_cast<int>(std::round(zoom_ * 100.0f))) + "%";
         fl_draw(text.c_str(), x() + 10, y() + h() - 10);
     }
 
     // Draw minimap / navigator overlay
     if (show_minimap_) {
-        float target_orig_w = (orig_w > 0) ? (float)orig_w : (float)img_w;
-        float target_orig_h = (orig_h > 0) ? (float)orig_h : (float)img_h;
-        if (tile_manager_ && tile_orig_w_ > 0 && tile_orig_h_ > 0) {
-            target_orig_w = (float)tile_orig_w_;
-            target_orig_h = (float)tile_orig_h_;
-        }
         draw_minimap(target_orig_w, target_orig_h, img_data, img_w, img_h);
     }
 }
