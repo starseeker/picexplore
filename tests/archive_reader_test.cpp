@@ -1,5 +1,6 @@
 #include "archive_image_provider.h"
 #include "database.h"
+#include "lok_bridge.h"
 #include "gui/scan_coordinator.h"
 #include "gui/tile_manager.h"
 #include "utils.h"
@@ -462,6 +463,94 @@ void test_zip_office_and_libarchive(const std::string& base) {
     std::cout << "[PASS] ZIP/Office/libarchive extraction, dedup, tiling, 3-phase scan priority, toggles, and GC\n";
 }
 
+#ifdef PICEXPLORE_HAVE_LIBREOFFICEKIT
+void test_legacy_lok_helper(const std::string& base) {
+    if (!LokDocumentBridge::instance().is_available()) {
+        std::cout << "[SKIP] picexplore-lok-helper / LibreOffice runtime not available on this host\n";
+        return;
+    }
+
+    const std::string dir = base + "/lok_test";
+    fs::create_directories(dir);
+
+    // 1. Create a valid RTF containing an embedded 96x96 green PNG (\pict\pngblip)
+    const auto green_png = make_png_bytes(96, 96, 40, 190, 70);
+    std::string hex;
+    hex.reserve(green_png.size() * 2);
+    static const char* hd = "0123456789abcdef";
+    for (uint8_t b : green_png) {
+        hex.push_back(hd[(b >> 4) & 0xF]);
+        hex.push_back(hd[b & 0xF]);
+    }
+    const std::string rtf_content = "{\\rtf1\\ansi{\\pict\\pngblip\\picw960\\pich960 " + hex + "}}";
+    const std::string rtf_path = normalize_path(dir + "/embedded_pic.rtf");
+    {
+        std::ofstream f(rtf_path, std::ios::binary | std::ios::trunc);
+        assert(f.is_open());
+        f.write(rtf_content.data(), static_cast<std::streamsize>(rtf_content.size()));
+        assert(f.good());
+    }
+
+    // 2. Also create a corrupt .doc to verify crash/error isolation
+    const std::string bad_doc = normalize_path(dir + "/corrupt.doc");
+    write_bytes(bad_doc, {'N','O','T','_','A','_','D','O','C',0,1,2,3});
+
+    assert(classify_container_file(rtf_path) == ContainerKind::LegacyDoc);
+    assert(is_office_container_file(rtf_path));
+    assert(container_badge_label(rtf_path) == "RTF");
+
+    const auto& provider = default_archive_image_provider();
+    std::vector<ArchiveImageDescriptor> bad_imgs;
+    // Corrupt doc must not crash the helper or fail subsequent valid docs
+    (void)provider.list_images(bad_doc, bad_imgs);
+
+    std::vector<ArchiveImageDescriptor> imgs;
+    assert(provider.list_images(rtf_path, imgs));
+    assert(imgs.size() == 1);
+
+    const std::string vpath = make_virtual_archive_path(rtf_path, imgs[0].member_path);
+    auto vp = parse_virtual_image_path(vpath);
+    assert(vp.is_virtual && vp.kind == ContainerKind::LegacyDoc);
+    assert(vp.container_path == rtf_path);
+
+    auto dec = decode_image(vpath, 0, 0);
+    assert(dec && dec.width == 96 && dec.height == 96);
+    assert(std::abs(int(dec.rgb[0]) - 40) <= 2);
+    assert(std::abs(int(dec.rgb[1]) - 190) <= 2);
+    assert(std::abs(int(dec.rgb[2]) - 70) <= 2);
+
+    // 3. Verify ScanCoordinator prioritizes LegacyDoc (.rtf) ahead of generic archives (.zip)
+    const std::string zip_path = normalize_path(dir + "/later.zip");
+    {
+        ZipWriter zw;
+        zw.add("img.png", green_png, true);
+        write_bytes(zip_path, zw.finish());
+    }
+    const std::string db_path = base + "/lok_scan.db";
+    moodycamel::ConcurrentQueue<UpdateEvent> q;
+    ScanCoordinator sc(dir, q, db_path, 1);
+    sc.start();
+    std::vector<std::string> discovered;
+    bool done = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!done && std::chrono::steady_clock::now() < deadline) {
+        UpdateEvent ev;
+        while (q.try_dequeue(ev)) {
+            if (ev.type == UpdateEvent::Type::IMAGE_DISCOVERED) discovered.push_back(ev.image.filepath);
+            else if (ev.type == UpdateEvent::Type::SCAN_COMPLETE) done = true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    sc.stop();
+    assert(done && discovered.size() == 2);
+    assert(parse_virtual_image_path(discovered[0]).kind == ContainerKind::LegacyDoc);
+    assert(parse_virtual_image_path(discovered[1]).kind == ContainerKind::Archive);
+
+    LokDocumentBridge::instance().shutdown();
+    std::cout << "[PASS] isolated persistent LibreOfficeKit helper (RTF extraction, corrupt doc resilience, priority)\n";
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -472,6 +561,9 @@ int main() {
 
     test_classification_and_virtual_paths();
     test_zip_office_and_libarchive(base);
+#ifdef PICEXPLORE_HAVE_LIBREOFFICEKIT
+    test_legacy_lok_helper(base);
+#endif
 
     fs::remove_all(base);
     std::cout << "All archive_reader_test checks passed!\n";
