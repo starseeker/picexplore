@@ -2,10 +2,12 @@
 #include "utils.h"
 #include "stb_image_write.h"
 #include <tiffio.h>
+#include <zlib.h>
 #include <cassert>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -213,7 +215,97 @@ int main() {
         assert(std::abs(int(tiled_tile->rgb[2]) - 220) <= 6);
     }
 
-    // 5. A failed destination must not leave a successful completion marker.
+    // 5. Streaming virtual PDF tiling (DCTDecode + FlateDecode)
+    {
+        // Reuse jpg_path bytes for DCTDecode and zlib-compress RGB for FlateDecode
+        std::ifstream jf(jpg_path, std::ios::binary);
+        std::vector<uint8_t> jpg_bytes((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
+        assert(!jpg_bytes.empty());
+
+        std::vector<uint8_t> flate_rgb(600 * 560 * 3);
+        for (size_t i = 0; i < 600 * 560; ++i) {
+            flate_rgb[i * 3 + 0] = 30;
+            flate_rgb[i * 3 + 1] = 110;
+            flate_rgb[i * 3 + 2] = 210;
+        }
+        uLongf zlen = compressBound(static_cast<uLong>(flate_rgb.size()));
+        std::vector<uint8_t> zbytes(zlen);
+        assert(compress2(zbytes.data(), &zlen, flate_rgb.data(), static_cast<uLong>(flate_rgb.size()), 6) == Z_OK);
+        zbytes.resize(zlen);
+
+        // Build a minimal valid PDF with obj 4 (DCTDecode 1100x600) and obj 5 (FlateDecode 600x560)
+        std::string pdf = "%PDF-1.4\n";
+        std::vector<size_t> offs(6, 0);
+        auto add_raw = [&](int id, const std::string& body) {
+            offs[id] = pdf.size();
+            pdf += std::to_string(id) + " 0 obj\n" + body + "\nendobj\n";
+        };
+        auto add_stm = [&](int id, const std::string& dict, const std::vector<uint8_t>& stm) {
+            offs[id] = pdf.size();
+            pdf += std::to_string(id) + " 0 obj\n<< " + dict + " /Length " + std::to_string(stm.size()) + " >>\nstream\n";
+            pdf.append(reinterpret_cast<const char*>(stm.data()), stm.size());
+            pdf += "\nendstream\nendobj\n";
+        };
+        add_raw(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        add_raw(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        add_raw(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R /Im1 5 0 R >> >> >>");
+        add_stm(4, "/Type /XObject /Subtype /Image /Width 1100 /Height 600 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpg_bytes);
+        add_stm(5, "/Type /XObject /Subtype /Image /Width 600 /Height 560 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode", zbytes);
+        const size_t xref_off = pdf.size();
+        pdf += "xref\n0 6\n0000000000 65535 f \n";
+        for (int i = 1; i <= 5; ++i) {
+            char line[32];
+            snprintf(line, sizeof(line), "%010zu 00000 n \n", offs[i]);
+            pdf += line;
+        }
+        pdf += "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + std::to_string(xref_off) + "\n%%EOF\n";
+
+        const std::string pdf_path = normalize_path(root + "/embedded_tiles.pdf");
+        {
+            std::ofstream pf(pdf_path, std::ios::binary | std::ios::trunc);
+            pf.write(pdf.data(), static_cast<std::streamsize>(pdf.size()));
+            assert(pf.good());
+        }
+
+        const std::string v_dct = make_virtual_pdf_path(pdf_path, 1, 4, "jpg");
+        const std::string v_flate = make_virtual_pdf_path(pdf_path, 1, 5, "png");
+
+        const ImageProbe p_dct = probe_image(v_dct);
+        const ImageProbe p_flate = probe_image(v_flate);
+        assert(p_dct && p_dct.width == 1100 && p_dct.height == 600 && p_dct.supports_tiles);
+        assert(p_flate && p_flate.width == 600 && p_flate.height == 560 && p_flate.supports_tiles);
+
+        std::string h_dct, h_flate;
+        assert(compute_file_hash(v_dct, h_dct));
+        assert(compute_file_hash(v_flate, h_flate));
+
+        TileManager tiles(queue, 7);
+        tiles.init(root + "/pdf_tiles");
+
+        last_ready_hash.clear();
+        tiles.request_tiles(9, v_dct, "", 1, 1);
+        until([&] { return !last_ready_hash.empty() && tiles.are_tiles_ready(last_ready_hash); });
+        assert(last_ready_hash == h_dct);
+        assert(tiles.max_zoom_level(h_dct) == 2);
+        std::shared_ptr<const TileManager::Tile> pdf_dct_z2;
+        until([&] { pdf_dct_z2 = tiles.get_tile(h_dct, 0, 0, 2); return bool(pdf_dct_z2); });
+        assert(pdf_dct_z2->width == 275 && pdf_dct_z2->height == 150);
+        assert(std::abs(int(pdf_dct_z2->rgb[0]) - 50) <= 6);
+        assert(std::abs(int(pdf_dct_z2->rgb[1]) - 180) <= 6);
+        assert(std::abs(int(pdf_dct_z2->rgb[2]) - 90) <= 6);
+
+        tiles.request_tiles(10, v_flate, h_flate, 1, 2);
+        until([&] { return tiles.are_tiles_ready(h_flate); });
+        assert(tiles.max_zoom_level(h_flate) == 1);
+        std::shared_ptr<const TileManager::Tile> pdf_flate_z1;
+        until([&] { pdf_flate_z1 = tiles.get_tile(h_flate, 0, 0, 1); return bool(pdf_flate_z1); });
+        assert(pdf_flate_z1->width == 300 && pdf_flate_z1->height == 280);
+        assert(std::abs(int(pdf_flate_z1->rgb[0]) - 30) <= 6);
+        assert(std::abs(int(pdf_flate_z1->rgb[1]) - 110) <= 6);
+        assert(std::abs(int(pdf_flate_z1->rgb[2]) - 210) <= 6);
+    }
+
+    // 6. A failed destination must not leave a successful completion marker.
     {
         std::ofstream(root + "/blocked") << "not a directory";
         TileManager tiles(queue, 6);

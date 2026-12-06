@@ -1090,6 +1090,167 @@ void test_encrypted_pdfs(const std::string& base) {
     std::cout << "[PASS] empty-password encrypted PDFs (R2 RC4-40, R3 RC4-128, R4 AES-128, R5 AES-256, password rejection)\n";
 }
 
+void test_streaming_large_ccitt_and_jbig2(const std::string& base) {
+    const auto& provider = default_pdf_image_provider();
+
+    // 1. Synthetic >32 MP 1-bit CCITT Group 4 PDF image (4096 x 8192 = 33.55 MP).
+    // Top half black (0xFF in PHOTOMETRIC_MINISWHITE), bottom half white (0x00).
+    {
+        constexpr int W = 4096;
+        constexpr int H = 8192;
+        constexpr size_t ROW_BYTES = W / 8;
+        std::vector<uint8_t> packed(static_cast<size_t>(H) * ROW_BYTES, 0x00);
+        std::fill(packed.begin(), packed.begin() + static_cast<size_t>(H / 2) * ROW_BYTES, 0xFF);
+        const auto g4 = make_ccitt_g4_strip(W, H, packed);
+
+        const std::string pdf_path = normalize_path(base + "/large_ccitt_33mp.pdf");
+        SimplePdfBuilder b;
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 4 0 R >> >> >>");
+        b.add_stream_obj(4,
+            "/Type /XObject /Subtype /Image /Width 4096 /Height 8192 /ColorSpace /DeviceGray "
+            "/BitsPerComponent 1 /Filter /CCITTFaxDecode "
+            "/DecodeParms << /K -1 /Columns 4096 /Rows 8192 /BlackIs1 false >>",
+            g4);
+        write_bytes(pdf_path, b.build(1));
+
+        const std::string vpath = make_virtual_pdf_path(pdf_path, 1, 4, "png");
+        const ImageProbe probe = probe_image(vpath);
+        assert(probe && probe.width == W && probe.height == H && probe.supports_tiles);
+
+        // Downsampled thumbnail decode must succeed cleanly (no TOO_LARGE) with bounded memory!
+        const DecodeResult thumb = decode_image(vpath, 256, 256);
+        assert(thumb && thumb.status == DecodeStatus::READY);
+        assert(thumb.width == 128 && thumb.height == 256);
+        // Top rows dark, bottom rows bright
+        assert(thumb.rgb[0] < 16);
+        assert(thumb.rgb[static_cast<size_t>(thumb.height - 1) * thumb.width * 3] > 240);
+
+        // Fast stream hash must succeed without full-res decode
+        std::string h1, h2;
+        assert(compute_file_hash(vpath, h1) && !h1.empty());
+        assert(compute_file_hash(vpath, h2) && h1 == h2);
+
+        // Streaming scanlines must deliver all 8192 rows cleanly
+        int sw = 0, sh = 0, rows_seen = 0;
+        uint8_t top_px = 128, bot_px = 128;
+        assert(provider.stream_image_rows(pdf_path, 4, sw, sh, [&](int y, const uint8_t* rgb_row) {
+            ++rows_seen;
+            if (y == 0) top_px = rgb_row[0];
+            if (y == H - 1) bot_px = rgb_row[0];
+            return true;
+        }));
+        assert(sw == W && sh == H && rows_seen == H);
+        assert(top_px == 0 && bot_px == 255);
+    }
+
+#ifdef PICEXPLORE_HAVE_JBIG2
+    // 2. Synthetic embedded JBIG2Decode PDF image (PageInfo + Immediate Generic Region MMR)
+    {
+        auto push_be32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(static_cast<uint8_t>((x >> 24) & 0xFF));
+            v.push_back(static_cast<uint8_t>((x >> 16) & 0xFF));
+            v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+            v.push_back(static_cast<uint8_t>(x & 0xFF));
+        };
+        auto push_be16 = [](std::vector<uint8_t>& v, uint16_t x) {
+            v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+            v.push_back(static_cast<uint8_t>(x & 0xFF));
+        };
+
+        // 64x32 solid black MMR (CCITT G4) region
+        std::vector<uint8_t> black_rect(32 * 8, 0xFF);
+        const auto mmr = make_ccitt_g4_strip(64, 32, black_rect);
+
+        std::vector<uint8_t> jbig2;
+        // Segment 0: Page Information (type 48), 64x64 default white
+        push_be32(jbig2, 0);          // seg_num
+        jbig2.push_back(48);          // flags: type=48
+        jbig2.push_back(0);           // referred-to count = 0
+        jbig2.push_back(1);           // page association = 1
+        push_be32(jbig2, 19);         // data length = 19
+        push_be32(jbig2, 64);         // page width
+        push_be32(jbig2, 64);         // page height
+        push_be32(jbig2, 0);          // x res
+        push_be32(jbig2, 0);          // y res
+        jbig2.push_back(0x00);        // flags (default pixel = 0 = white)
+        push_be16(jbig2, 0);          // striping = 0
+
+        // Segment 1: Immediate Generic Region (type 38), 64x32 at (0,0), MMR=1
+        push_be32(jbig2, 1);
+        jbig2.push_back(38);
+        jbig2.push_back(0);
+        jbig2.push_back(1);
+        push_be32(jbig2, static_cast<uint32_t>(18 + mmr.size()));
+        push_be32(jbig2, 64);         // region width
+        push_be32(jbig2, 32);         // region height
+        push_be32(jbig2, 0);          // region x
+        push_be32(jbig2, 0);          // region y
+        jbig2.push_back(0x00);        // comb op = OR
+        jbig2.push_back(0x01);        // GBFLAG: MMR=1
+        jbig2.insert(jbig2.end(), mmr.begin(), mmr.end());
+
+        // Segment 2: End of Page (type 49)
+        push_be32(jbig2, 2);
+        jbig2.push_back(49);
+        jbig2.push_back(0);
+        jbig2.push_back(1);
+        push_be32(jbig2, 0);
+
+        const std::string pdf_path = normalize_path(base + "/jbig2_test.pdf");
+        SimplePdfBuilder b;
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 4 0 R /Im1 5 0 R >> >> >>");
+        b.add_stream_obj(4,
+            "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray "
+            "/BitsPerComponent 1 /Filter /JBIG2Decode",
+            jbig2);
+        b.add_stream_obj(5,
+            "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray "
+            "/BitsPerComponent 1 /Decode [1 0] /Filter /JBIG2Decode",
+            jbig2);
+        write_bytes(pdf_path, b.build(1));
+
+        std::vector<PdfImageDescriptor> list;
+        assert(provider.list_images(pdf_path, list, 64));
+        assert(list.size() == 2);
+        assert(list[0].filter == "JBIG2Decode" && PdfImageProvider::supports_streaming(list[0]));
+
+        // Normal polarity: top half black (0), bottom half white (255)
+        auto dec = provider.decode_image(pdf_path, 4, 0, 0);
+        assert(dec && dec.width == 64 && dec.height == 64);
+        assert(dec.rgb[0] == 0 && dec.rgb[1] == 0 && dec.rgb[2] == 0);
+        assert(dec.rgb[(63 * 64 + 32) * 3] == 255);
+
+        // Downscaled box-average thumbnail
+        auto thumb = provider.decode_image(pdf_path, 4, 32, 32);
+        assert(thumb && thumb.width == 32 && thumb.height == 32);
+        assert(thumb.rgb[0] == 0);
+        assert(thumb.rgb[(31 * 32 + 16) * 3] == 255);
+
+        // Streaming scanlines
+        int sw = 0, sh = 0, rows_seen = 0;
+        assert(provider.stream_image_rows(pdf_path, 4, sw, sh, [&](int y, const uint8_t* row) {
+            ++rows_seen;
+            if (y < 32) assert(row[0] == 0);
+            else assert(row[0] == 255);
+            return true;
+        }));
+        assert(sw == 64 && sh == 64 && rows_seen == 64);
+
+        // Inverted /Decode [1 0]: top half white (255), bottom half black (0)
+        auto inv = provider.decode_image(pdf_path, 5, 0, 0);
+        assert(inv && inv.width == 64 && inv.height == 64);
+        assert(inv.rgb[0] == 255);
+        assert(inv.rgb[(63 * 64 + 32) * 3] == 0);
+    }
+#endif
+
+    std::cout << "[PASS] streaming >32MP CCITT PDF thumbnail + streaming rows + JBIG2Decode\n";
+}
+
 } // namespace
 
 int main() {
@@ -1102,6 +1263,7 @@ int main() {
     test_pdfimg_roundtrip(base);
     test_synthetic_pdf_features(base);
     test_encrypted_pdfs(base);
+    test_streaming_large_ccitt_and_jbig2(base);
     test_end_to_end_scanner_db_dedup_gc(base);
 
     fs::remove_all(base);
