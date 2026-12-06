@@ -34,8 +34,11 @@ picexplore /path/to/photos
 # Browse current directory non-recursively
 picexplore -n /path/to/photos
 
-# Browse specific image files or glob patterns
-picexplore *.jpg "vacation/**/*.png"
+# Browse specific image files, PDF documents, or glob patterns
+picexplore *.jpg report.pdf "vacation/**/*.png"
+
+# Skip scanning images embedded inside PDF documents
+picexplore --no-pdfs /path/to/documents
 ```
 
 ### 2. Headless Batch Scanner
@@ -82,7 +85,12 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
   - Interactive minimap navigator with draggable viewport indicator box and bounded panning.
 - **Progressive Multi-Resolution Streaming**: Generates and loads thumbnails asynchronously across canonical resolution tiers (64px &rarr; 128px &rarr; 256px &rarr; 512px &rarr; 1024px &rarr; 2048px), prioritizing visible viewport regions.
 - **Content-Based Deduplication**: Employs xxHash (XXH3 128-bit) content hashing to detect identical images across different folders or filenames without duplicate thumbnail generation. Includes a toggleable filter to hide redundant copies in flat views (GUI and PDF export) while keeping full duplicate paths accessible in the Info Panel.
-- **High-Performance LMDB Database**: Fast embedded LMDB storage (schema v3 with dedicated named sub-databases) caches paths, hashes, versioned metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`sq128`, `sq64`), and resolution-tagged SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
+- **PDF-as-Directory Embedded Image Browsing**:
+  - Automatically treats `.pdf` documents as virtual folders containing their embedded raster images (`/Subtype /Image` XObjects) across Hierarchical Treemap, Flat Treemap, Justified Grid, SIFT similarity search, deduplication, and full-res inspection.
+  - Powered by a built-in MIT-licensed C++17 PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, `ASCIIHex`/`ASCII85`/`RunLength`, PNG/TIFF predictors, `/SMask` alpha compositing, PDF 1.5+ xref/object streams, and optional BSD-2-Clause `libopenjp2` for `JPXDecode`), keeping PicExplore strictly free of GPL/AGPL dependencies.
+  - Enabled by default; toggle interactively via `View` &rarr; `Include Images Inside PDFs` (persisted via `View` &rarr; `Save View Config`) or disable from the CLI with `--no-pdfs`.
+  - Context menu actions for embedded PDF images include **Extract Image As...**, **Open Source PDF**, and transparent temporary extraction for **Open in External Editor**; standalone JPEGs and PDF-embedded JPEGs deduplicate byte-for-byte via XXH3-128 hashing.
+- **High-Performance LMDB Database**: Fast embedded LMDB storage (schema v4 with dedicated named sub-databases including a PDF container index cache) caches paths, hashes, versioned metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`sq128`, `sq64`), and resolution-tagged SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
 - **Live Directory Watching**: Automatically detects added, deleted, or modified files in real time (via `inotify` on Linux).
 - **Metadata & EXIF Inspector**: Collapsible info panel displaying image dimensions, file size, timestamps, asynchronous background-loaded EXIF metadata, duplicate occurrences, customizable font sizes (11pt to 24pt, or custom), and clickable folder breadcrumbs for directory filtering.
 - **Comprehensive PDF Export**: Interactive dialog (<kbd>Ctrl+E</kbd>) and CLI exporter supporting Justified Grid, Flat Treemap, and Hierarchical Treemap layouts across diverse paper sizes (Letter, Legal, Tabloid, A4–A1), orientations, margins, print DPIs, and configurable compression (`DCTDecode`/JPEG by default for compact files, or lossless `FlateDecode`).
@@ -124,13 +132,14 @@ Usage:
   picexplore [directory|files|globs...] [OPTIONS]
 
 Positional Arguments:
-  inputs                       Directories, image files, or glob patterns to explore
+  inputs                       Directories, image files, PDF documents, or glob patterns to explore
 
 Options:
   -h, --help                   Print usage and options
   -d, --directory PATH         Directory of images to view or scan
   -g, --glob PATTERN           Glob pattern(s) of image files to view or scan
   -n, --no-recurse             Do not recurse into subdirectories
+  --no-pdfs                    Do not extract or display images embedded inside PDF documents
   -s, --scan                   Run batch scanner headlessly without launching GUI
   --pdf PATH                   Generate PDF gallery from database headlessly
   --db, --database PATH        Path to LMDB database file (default: ~/.cache/picexplore/cache.db)
@@ -167,6 +176,7 @@ Options:
 | **TIFF** | `.tif`, `.tiff` | `libtiff` with RGBA converter and floating-point fallback |
 | **BMP** | `.bmp` | High-performance `stb_image` decoding |
 | **TGA** | `.tga` | High-performance `stb_image` decoding |
+| **PDF (Embedded Images)** | `.pdf` | Built-in MIT PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, optional `JPXDecode` via `libopenjp2`) |
 
 ---
 
@@ -194,19 +204,20 @@ Ensure you have CMake 3.12+, a C++17 compiler, and the required development libr
 sudo apt-get update
 sudo apt-get install cmake build-essential pkg-config \
     libfltk1.3-dev libjpeg-turbo8-dev libpng-dev \
-    libwebp-dev libtiff-dev zlib1g-dev
+    libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev
 ```
+*(Note: `libopenjp2-7-dev` is optional and enables JPEG2000/`JPXDecode` images embedded in PDFs.)*
 
 **Fedora / RHEL:**
 ```bash
 sudo dnf install cmake gcc-c++ pkgconf-pkg-config \
     fltk-devel libjpeg-turbo-devel libpng-devel \
-    libwebp-devel libtiff-devel zlib-devel
+    libwebp-devel libtiff-devel zlib-devel openjpeg2-devel
 ```
 
 **Arch Linux:**
 ```bash
-sudo pacman -S cmake base-devel pkgconf fltk libjpeg-turbo libpng libwebp libtiff zlib
+sudo pacman -S cmake base-devel pkgconf fltk libjpeg-turbo libpng libwebp libtiff zlib openjpeg2
 ```
 
 ### Build Steps
