@@ -1594,7 +1594,19 @@ void MainWindow::poll_events() {
             if (hash_newly_known) {
                 store_.set_content_hash(ev.thumb_rgb.image_index, ev.thumb_rgb.content_hash);
             }
-            if (hash_newly_known && current_selected_filepath_ == entry.filepath && info_panel_visible_) {
+            const bool dims_newly_known =
+                (entry.original_width <= 0 || entry.original_height <= 0) &&
+                ev.thumb_rgb.orig_width > 0 && ev.thumb_rgb.orig_height > 0;
+            if (dims_newly_known) {
+                entry.original_width = ev.thumb_rgb.orig_width;
+                entry.original_height = ev.thumb_rgb.orig_height;
+                entry.aspect_ratio = static_cast<double>(entry.original_width) / entry.original_height;
+                if (active_layout_ == LayoutEngine::LayoutType::JUSTIFIED ||
+                    treemap_metric_ == LayoutEngine::TreemapMetric::PIXEL_AREA) {
+                    layout_dirty_ = true;
+                }
+            }
+            if ((hash_newly_known || dims_newly_known) && current_selected_filepath_ == entry.filepath && info_panel_visible_) {
                 info_panel_->display_info(entry, store_.get_filepaths_for_hash(entry.content_hash, entry.filepath));
             }
             store_.set_thumbnail_rgb(ev.thumb_rgb.image_index, ev.thumb_rgb.filepath,

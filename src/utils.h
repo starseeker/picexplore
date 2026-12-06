@@ -129,11 +129,17 @@ VirtualImagePath parse_virtual_image_path(const std::string& filepath);
 
 std::string get_picexplore_cache_dir(bool create_if_missing = false);
 bool is_cache_or_db_path(const std::string& path, const std::string& db_path = "");
+bool is_ignored_directory_name(std::string_view dir_name);
 bool get_image_info(const std::string& filepath, int* width, int* height);
 bool load_webp_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w = nullptr, int* orig_h = nullptr);
 bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w = nullptr, int* orig_h = nullptr);
 bool load_png_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w = nullptr, int* orig_h = nullptr, const std::atomic<bool>* cancelled = nullptr);
 bool compute_file_hash(const std::string& filepath, std::string& hash_out, const std::atomic<bool>* cancelled = nullptr);
+// Single-read helper for regular files <= 32 MB and virtual archive/office members:
+// reads/extracts raw bytes once and computes XXH3-128 hash in memory.
+// Returns false if the file is > 32 MB, is a PDF virtual path, or cannot be read.
+bool read_and_hash_image_bytes(const std::string& filepath, std::vector<uint8_t>& bytes_out,
+                               std::string& hash_out, const std::atomic<bool>* cancelled = nullptr);
 
 // Local Variables:
 // tab-width: 8

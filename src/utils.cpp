@@ -606,6 +606,13 @@ std::string get_picexplore_cache_dir(bool create_if_missing) {
     return env_cache.resolved;
 }
 
+bool is_ignored_directory_name(std::string_view dir_name) {
+    return dir_name == ".git" || dir_name == ".hg" || dir_name == ".svn" ||
+           dir_name == ".bzr" || dir_name == ".cache" || dir_name == ".thumbnails" ||
+           dir_name == ".Trash" || dir_name == ".Trash-1000" ||
+           dir_name == "node_modules" || dir_name == "__pycache__";
+}
+
 bool is_cache_or_db_path(const std::string& path, const std::string& db_path) {
     if (path.empty()) return false;
 
@@ -964,6 +971,58 @@ bool load_png_file(const std::string& filepath, int target_w, int target_h, std:
     return true;
 }
 
+bool read_and_hash_image_bytes(const std::string& filepath, std::vector<uint8_t>& bytes_out,
+                               std::string& hash_out, const std::atomic<bool>* cancelled) {
+    bytes_out.clear();
+    hash_out.clear();
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
+    const auto vp = parse_virtual_image_path(filepath);
+    if (vp.is_virtual) {
+        if (vp.kind == ContainerKind::Pdf) return false;
+        if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes_out, cancelled) ||
+            bytes_out.empty()) {
+            bytes_out.clear();
+            return false;
+        }
+    } else {
+        constexpr uint64_t MAX_SINGLE_READ_BYTES = 32ULL * 1024 * 1024;
+        FileStamp st;
+        if (!read_file_stamp(filepath, st) || st.size == 0 || st.size > MAX_SINGLE_READ_BYTES) {
+            return false;
+        }
+        FILE* fp = fopen(filepath.c_str(), "rb");
+        if (!fp) return false;
+        bytes_out.resize(static_cast<size_t>(st.size));
+        size_t total = 0;
+        while (total < bytes_out.size()) {
+            if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+                fclose(fp);
+                bytes_out.clear();
+                return false;
+            }
+            const size_t chunk = std::min<size_t>(65536, bytes_out.size() - total);
+            const size_t got = fread(bytes_out.data() + total, 1, chunk, fp);
+            if (got == 0) break;
+            total += got;
+        }
+        const bool ok = !ferror(fp) && total == bytes_out.size();
+        fclose(fp);
+        if (!ok) {
+            bytes_out.clear();
+            return false;
+        }
+    }
+
+    XXH128_hash_t hash = XXH3_128bits(bytes_out.data(), bytes_out.size());
+    char hash_str[33];
+    snprintf(hash_str, sizeof(hash_str), "%016llx%016llx",
+             static_cast<unsigned long long>(hash.high64),
+             static_cast<unsigned long long>(hash.low64));
+    hash_out = hash_str;
+    return true;
+}
+
 bool compute_file_hash(const std::string& filepath, std::string& hash_out, const std::atomic<bool>* cancelled) {
     hash_out.clear();
     const auto vp = parse_virtual_image_path(filepath);
@@ -1198,6 +1257,44 @@ bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, s
 
 
 namespace {
+
+void silence_libtiff_once() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        TIFFSetWarningHandler(nullptr);
+        TIFFSetErrorHandler(nullptr);
+    });
+}
+
+// Parse JPEG SOF0..SOF15 image dimensions directly from an in-memory buffer.
+bool parse_jpeg_sof_dimensions(const uint8_t* data, size_t size, int& w_out, int& h_out) {
+    if (!data || size < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    size_t pos = 2;
+    while (pos + 4 <= size) {
+        while (pos < size && data[pos] != 0xFF) ++pos;
+        while (pos < size && data[pos] == 0xFF) ++pos;
+        if (pos >= size) return false;
+        const uint8_t marker = data[pos++];
+        if (marker == 0xD9 || marker == 0xDA) return false; // EOI or SOS before SOF
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue; // Standalone markers
+        if (pos + 2 > size) return false;
+        const uint16_t seg_len = (static_cast<uint16_t>(data[pos]) << 8) | data[pos + 1];
+        if (seg_len < 2 || pos + seg_len > size) return false;
+        // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+        const bool is_sof =
+            (marker >= 0xC0 && marker <= 0xC3) ||
+            (marker >= 0xC5 && marker <= 0xC7) ||
+            (marker >= 0xC9 && marker <= 0xCB) ||
+            (marker >= 0xCD && marker <= 0xCF);
+        if (is_sof && seg_len >= 7) {
+            h_out = (static_cast<int>(data[pos + 3]) << 8) | data[pos + 4];
+            w_out = (static_cast<int>(data[pos + 5]) << 8) | data[pos + 6];
+            return w_out > 0 && h_out > 0;
+        }
+        pos += seg_len;
+    }
+    return false;
+}
 
 struct TiffMemReadBuf {
     const uint8_t* data = nullptr;
@@ -1662,26 +1759,45 @@ ImageProbe probe_image(const std::string& path) {
         return result;
     }
 
+    // Single-open 64 KB read: probes PNG, BMP, WebP, and >99% of JPEGs (including EXIF)
+    // without opening the file a second time in stbi_info().
     std::ifstream file(path, std::ios::binary);
-    unsigned char header[64]{};
-    file.read(reinterpret_cast<char*>(header), sizeof(header));
-    const auto size = file.gcount();
+    if (!file.is_open()) {
+        result.error = "Cannot open image: " + path;
+        return result;
+    }
+    std::vector<uint8_t> buf(65536);
+    file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    const size_t size = static_cast<size_t>(std::max<std::streamsize>(0, file.gcount()));
+    const uint8_t* header = buf.data();
     int channels = 0;
-    if (size >= 8 && !png_sig_cmp(header, 0, 8)) {
+
+    if (size >= 24 && !png_sig_cmp(header, 0, 8)) {
         result.format = ImageFormat::PNG;
         result.supports_tiles = size >= 29 && header[28] == PNG_INTERLACE_NONE;
+        if (memcmp(header + 12, "IHDR", 4) == 0) {
+            const uint32_t pw = (uint32_t(header[16]) << 24) | (uint32_t(header[17]) << 16) |
+                                (uint32_t(header[18]) << 8) | uint32_t(header[19]);
+            const uint32_t ph = (uint32_t(header[20]) << 24) | (uint32_t(header[21]) << 16) |
+                                (uint32_t(header[22]) << 8) | uint32_t(header[23]);
+            if (pw <= INT_MAX && ph <= INT_MAX) {
+                result.width = static_cast<int>(pw);
+                result.height = static_cast<int>(ph);
+            }
+        }
     } else if (size >= 2 && header[0] == 0xff && header[1] == 0xd8) {
         result.format = ImageFormat::JPEG;
         result.supports_tiles = true;
-        file.clear(); file.seekg(0);
-        TinyEXIF::EXIFInfo exif(file);
+        TinyEXIF::EXIFInfo exif(header, static_cast<unsigned>(size));
         if (exif.Orientation >= 1 && exif.Orientation <= 8) result.orientation = exif.Orientation;
+        parse_jpeg_sof_dimensions(header, size, result.width, result.height);
     } else if (size >= 12 && !memcmp(header, "RIFF", 4) && !memcmp(header + 8, "WEBP", 4)) {
         result.format = ImageFormat::WEBP;
         WebPGetInfo(header, size, &result.width, &result.height);
     } else if (size >= 4 && ((!memcmp(header, "II", 2) && (header[2] == 42 || header[2] == 43)) ||
-                            (!memcmp(header, "MM", 2) && (header[3] == 42 || header[3] == 43)))) {
+                             (!memcmp(header, "MM", 2) && (header[3] == 42 || header[3] == 43)))) {
         result.format = ImageFormat::TIFF;
+        silence_libtiff_once();
         TIFF* tif = TIFFOpen(path.c_str(), "r");
         if (tif) {
             uint32_t w = 0, h = 0;
@@ -1696,9 +1812,29 @@ ImageProbe probe_image(const std::string& path) {
                 result.supports_tiles = (planar == PLANARCONFIG_CONTIG);
             }
         }
-    } else result.format = ImageFormat::OTHER;
-    if (result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF)
+    } else if (size >= 26 && header[0] == 'B' && header[1] == 'M') {
+        result.format = ImageFormat::OTHER;
+        const uint32_t dib_sz = uint32_t(header[14]) | (uint32_t(header[15]) << 8) |
+                                (uint32_t(header[16]) << 16) | (uint32_t(header[17]) << 24);
+        if (dib_sz >= 40) {
+            const int32_t bw = static_cast<int32_t>(uint32_t(header[18]) | (uint32_t(header[19]) << 8) |
+                                                    (uint32_t(header[20]) << 16) | (uint32_t(header[21]) << 24));
+            const int32_t bh = static_cast<int32_t>(uint32_t(header[22]) | (uint32_t(header[23]) << 8) |
+                                                    (uint32_t(header[24]) << 16) | (uint32_t(header[25]) << 24));
+            if (bw > 0 && bh != 0 && bh != INT32_MIN) {
+                result.width = bw;
+                result.height = std::abs(bh);
+            }
+        }
+    } else {
+        result.format = ImageFormat::OTHER;
+    }
+
+    // Fallback to stbi_info only when dimensions weren't found in the initial 64 KB buffer
+    if ((result.width <= 0 || result.height <= 0) &&
+        result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF) {
         stbi_info(path.c_str(), &result.width, &result.height, &channels);
+    }
     if (result.orientation >= 5) std::swap(result.width, result.height);
     if (result.width <= 0 || result.height <= 0 || result.width > 1000000 || result.height > 1000000) {
         result.width = result.height = 0;
@@ -2124,7 +2260,8 @@ void collect_directory_images(const std::string& dir, bool recursive,
             std::string p = entry.path().lexically_normal().string();
             std::error_code type_ec;
             if (entry.is_directory(type_ec)) {
-                if (is_cache_or_db_path(p)) {
+                if (is_cache_or_db_path(p) ||
+                    is_ignored_directory_name(entry.path().filename().string())) {
                     it.disable_recursion_pending();
                 }
             } else if (entry.is_regular_file(type_ec)) {
@@ -2173,6 +2310,15 @@ void expand_glob_pattern(const std::string& pattern, std::vector<std::string>& m
                 if (it->is_directory(tec)) it.disable_recursion_pending();
                 it.increment(ec);
                 continue;
+            }
+            {
+                std::error_code tec;
+                if (it->is_directory(tec) &&
+                    is_ignored_directory_name(it->path().filename().string())) {
+                    it.disable_recursion_pending();
+                    it.increment(ec);
+                    continue;
+                }
             }
             std::string rel = fs::path(full).lexically_relative(base_dir).string();
             if (fnmatch(rel_pat.c_str(), rel.c_str(), 0) == 0 ||

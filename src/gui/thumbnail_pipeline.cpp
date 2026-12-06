@@ -236,9 +236,14 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
         FileStamp before, after;
         if (!read_file_stamp(req.filepath, before)) return false;
         std::string hash;
+        std::vector<uint8_t> prefetched_bytes;
         bool had_valid_record = db_.is_open() && db_.get_valid_hash_for_path(req.filepath, hash);
         if (!had_valid_record) {
-            if (!compute_file_hash(req.filepath, hash, &stop_requested_)) return false;
+            // Single-read fast path: for regular files <= 32 MB and archive/office members,
+            // read/extract once and hash in memory so slow HDDs don't read the file twice!
+            if (!read_and_hash_image_bytes(req.filepath, prefetched_bytes, hash, &stop_requested_)) {
+                if (!compute_file_hash(req.filepath, hash, &stop_requested_)) return false;
+            }
         }
         // A request names a source version. Never decode new bytes under an old hash.
         if ((!req.hash.empty() && req.hash != hash) ||
@@ -308,6 +313,16 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
                             enqueue_db_write(std::move(pw));
                         }
 
+                        int meta_orig_w = 0, meta_orig_h = 0;
+                        {
+                            ImageMetadata meta{};
+                            if (db_.get_image_metadata(hash, meta) &&
+                                meta.orig_width > 0 && meta.orig_height > 0) {
+                                meta_orig_w = meta.orig_width;
+                                meta_orig_h = meta.orig_height;
+                            }
+                        }
+
                         // Check if this cached thumbnail already satisfies the requested quality
                         // (including when the source image itself is smaller than req.target_quality).
                         bool sufficient = false;
@@ -316,13 +331,9 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
                         } else if (!is_square_quality(found_quality)) {
                             if (static_cast<int>(found_quality) >= tier_dim) {
                                 sufficient = true;
-                            } else {
-                                ImageMetadata meta{};
-                                if (db_.get_image_metadata(hash, meta) &&
-                                    meta.orig_width > 0 && meta.orig_height > 0 &&
-                                    std::max(dec_w, dec_h) >= std::max(meta.orig_width, meta.orig_height)) {
-                                    sufficient = true;
-                                }
+                            } else if (meta_orig_w > 0 && meta_orig_h > 0 &&
+                                       std::max(dec_w, dec_h) >= std::max(meta_orig_w, meta_orig_h)) {
+                                sufficient = true;
                             }
                         }
 
@@ -343,7 +354,8 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
 
                         update_queue_.enqueue(UpdateEvent::make_thumb_rgb_ready(
                             req.image_index, req.filepath, hash, found_quality,
-                            std::move(display_rgb), disp_w, disp_h, req.generation
+                            std::move(display_rgb), disp_w, disp_h, req.generation,
+                            meta_orig_w, meta_orig_h
                         ), req.token);
 
                         if (sufficient) return true;
@@ -357,8 +369,16 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
 
         // Decode from source file at the canonical tier dimension (never upscaling).
         const int decode_dim = std::max(tier_dim, want_square ? tier_dim : std::max(req.layout_w, req.layout_h));
-        auto decoded = decode_image(req.filepath, std::clamp(decode_dim, 32, 2048),
-                                    std::clamp(decode_dim, 32, 2048), &stop_requested_);
+        const int clamped_dim = std::clamp(decode_dim, 32, 2048);
+        DecodeResult decoded;
+        if (!prefetched_bytes.empty()) {
+            decoded = decode_image_memory(prefetched_bytes.data(), prefetched_bytes.size(), "",
+                                          clamped_dim, clamped_dim, &stop_requested_);
+            prefetched_bytes.clear();
+            prefetched_bytes.shrink_to_fit();
+        } else {
+            decoded = decode_image(req.filepath, clamped_dim, clamped_dim, &stop_requested_);
+        }
         if (!decoded) {
             if (decoded.status != DecodeStatus::CANCELLED) {
                 auto event = UpdateEvent::make_thumb_failed(req.image_index, req.filepath, req.target_quality);
@@ -439,7 +459,8 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
         if (display_rgb.empty()) display_rgb = std::move(cache_rgb);
         update_queue_.enqueue(UpdateEvent::make_thumb_rgb_ready(
             req.image_index, req.filepath, hash, req.target_quality,
-            std::move(display_rgb), disp_w, disp_h, req.generation
+            std::move(display_rgb), disp_w, disp_h, req.generation,
+            (orig_w > 0) ? orig_w : w, (orig_h > 0) ? orig_h : h
         ), req.token);
 
         if (db_.is_open() && !hash.empty() && !jpeg_data_out.empty()) {
