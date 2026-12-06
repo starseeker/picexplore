@@ -79,7 +79,7 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
   - **Cushion Treemap**: 3D shaded cushion treemap based on the classic van Wijk & van de Wetering algorithm, accumulating multi-level parabolic height profiles down the directory tree with real-time Lambertian diffuse lighting.
   - **File Type Colors**: Categorical color-coded cards with file extension badges (JPG, PNG, WebP, GIF, TIFF, BMP, TGA, PDF, SVG) and a live status-bar color key.
 - **Deep Zoom & LOD Tiling for Gigapixel Images**:
-  - Smooth single-image inspection mode with multi-resolution mipmap pyramid (`z0..z7`) JPEG tile streaming for PNG, JPEG, and TIFF inputs at extreme resolutions (tested on 60,000+ pixel blueprints, panoramas, and aerial scans).
+  - Smooth single-image inspection mode with multi-resolution mipmap pyramid (`z0..z7`) JPEG tile streaming for PNG, JPEG, TIFF, and large embedded PDF images (`DCTDecode`, `CCITTFaxDecode`, `FlateDecode`, `JBIG2Decode`) at extreme resolutions (tested on 60,000+ pixel blueprints, 70+ MP PDF engineering foldouts, panoramas, and aerial scans).
   - Viewport-clipped tile rendering with instant coarse-level fallback, smooth fixed-point bilinear interpolation for base overviews, and anti-aliased $2\times 2$ box downsampling for tiles to keep fine lines, text, and hatches razor sharp.
   - Bounded in-memory tile cache (384 MB / 512 tiles in RAM) with multi-threaded `libjpeg-turbo` tile decoding.
   - Interactive minimap navigator with draggable viewport indicator box and bounded panning.
@@ -87,7 +87,7 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
 - **Content-Based Deduplication**: Employs xxHash (XXH3 128-bit) content hashing to detect identical images across different folders or filenames without duplicate thumbnail generation. Includes a toggleable filter to hide redundant copies in flat views (GUI and PDF export) while keeping full duplicate paths accessible in the Info Panel.
 - **PDF-as-Directory Embedded Image Browsing**:
   - Automatically treats `.pdf` documents as virtual folders containing their embedded raster images (`/Subtype /Image` XObjects) across Hierarchical Treemap, Flat Treemap, Justified Grid, SIFT similarity search, deduplication, and full-res inspection.
-  - Powered by a built-in MIT-licensed C++17 PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, `ASCIIHex`/`ASCII85`/`RunLength`, PNG/TIFF predictors, `/SMask` alpha compositing, PDF 1.5+ xref/object streams, empty-password permissions-only RC4/AES-128/AES-256 decryption, and optional BSD-2-Clause `libopenjp2` for `JPXDecode`), keeping PicExplore strictly free of GPL/AGPL dependencies.
+  - Powered by a built-in MIT-licensed C++17 PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, vendored BSD-3-Clause `JBIG2Decode`, `ASCIIHex`/`ASCII85`/`RunLength`, PNG/TIFF predictors, `/SMask` alpha compositing, PDF 1.5+ xref/object streams, empty-password permissions-only RC4/AES-128/AES-256 decryption, and optional BSD-2-Clause `libopenjp2` for `JPXDecode`), keeping PicExplore strictly free of GPL/AGPL dependencies.
   - Enabled by default; toggle interactively via `View` &rarr; `Include Images Inside PDFs` (persisted via `View` &rarr; `Save View Config`) or disable from the CLI with `--no-pdfs`.
   - Context menu actions for embedded PDF images include **Extract Image As...**, **Open Source PDF**, and transparent temporary extraction for **Open in External Editor**; standalone JPEGs and PDF-embedded JPEGs deduplicate byte-for-byte via XXH3-128 hashing.
 - **High-Performance LMDB Database**: Fast embedded LMDB storage (schema v4 with dedicated named sub-databases including a PDF container index cache) caches paths, hashes, versioned metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`sq128`, `sq64`), and resolution-tagged SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
@@ -176,7 +176,7 @@ Options:
 | **TIFF** | `.tif`, `.tiff` | `libtiff` with RGBA converter and floating-point fallback |
 | **BMP** | `.bmp` | High-performance `stb_image` decoding |
 | **TGA** | `.tga` | High-performance `stb_image` decoding |
-| **PDF (Embedded Images)** | `.pdf` | Built-in MIT PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, optional `JPXDecode` via `libopenjp2`) |
+| **PDF (Embedded Images)** | `.pdf` | Built-in MIT PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, vendored BSD `JBIG2Decode`, optional `JPXDecode` via `libopenjp2`) with streaming row tiling |
 
 ---
 
@@ -185,7 +185,7 @@ Options:
 - **Unified User Content Cache (`~/.cache/picexplore/cache.db`)**: Global content-addressable LMDB database caches metadata, multi-scale thumbnails, and SIFT vectors across all viewed folders. Opening subdirectories and subsequently opening parent directories instantly reuses cached thumbnails with zero re-decoding.
 - **Embedded SIFT Visual Search Engine**: Self-contained C++ implementation (derived from VLFeat) extracting 64-D global embeddings and 128-D Root-SIFT keypoint descriptors directly from aspect-ratio thumbnails without requiring external computer vision frameworks.
 - **Squarified Treemap Layout Engine**: Zero-allocation C++17 algorithm utilizing sorted area index bounds and constant-time ratio evaluation to lay out 10,000+ images in under 1 millisecond.
-- **Lock-Free Multi-Core LMDB Reads**: Employs thread-local read-only transactions (`MDB_RDONLY`) without mutex locks, allowing worker threads across all CPU cores to decode thumbnails simultaneously.
+- **Lock-Free Multi-Core LMDB Reads & Batched Writes**: Employs thread-local read-only transactions (`MDB_RDONLY`) without mutex locks so all CPU cores decode in parallel, paired with a dedicated batched thumbnail writer thread and a bounded LRU parsed-PDF index cache to avoid repeated xref parsing and per-thumbnail fsync stalls.
 - **DCT-Domain JPEG Decoding**: Uses `libjpeg-turbo`'s IDCT scaling factors (1/1, 1/2, 1/4, 1/8) to decode JPEGs directly at requested thumbnail resolutions, saving significant CPU time and memory bandwidth.
 - **Dedicated Square Thumbnail Cache**: Automatically generates and stores center-cropped square thumbnails (`hash:sq128`, `hash:sq64`) in LMDB for instant treemap mosaic rendering.
 - **$O(1)$ LRU Memory Management**: Visibility and memory eviction use constant-time hash set checks and incremental size tracking, eliminating UI thread latency spikes.
