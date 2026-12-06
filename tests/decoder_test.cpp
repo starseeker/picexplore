@@ -56,6 +56,62 @@ int main() {
     std::atomic<bool> cancelled{true};
     assert(!compute_file_hash(root + "/pixels.jpg", partial_hash, &cancelled) && partial_hash.empty());
     assert(decode_image(root + "/pixels.jpg", 20, 20, &cancelled).status == DecodeStatus::CANCELLED);
+
+    // Single-read bytes+hash matches compute_file_hash() and decodes identically from memory.
+    {
+        std::string h_file, h_mem;
+        std::vector<uint8_t> bytes;
+        assert(compute_file_hash(root + "/rotated.png", h_file));
+        assert(read_and_hash_image_bytes(root + "/rotated.png", bytes, h_mem));
+        assert(h_file == h_mem && !bytes.empty());
+        auto d_mem = decode_image_memory(bytes.data(), bytes.size(), "", 10, 10);
+        assert(d_mem && d_mem.source.width == 20 && d_mem.source.height == 30 && d_mem.height > d_mem.width);
+
+        // Single-open BMP probe and JPEG with >64KB padding before SOF (fallback path).
+        std::vector<uint8_t> bmp_px(19 * 11 * 3, 42);
+        assert(stbi_write_bmp((root + "/sample.bmp").c_str(), 19, 11, 3, bmp_px.data()));
+        const auto bmp_probe = probe_image(root + "/sample.bmp");
+        assert(bmp_probe && bmp_probe.format == ImageFormat::OTHER &&
+               bmp_probe.width == 19 && bmp_probe.height == 11);
+
+        // Construct a JPEG with two 40KB APP15 padding segments before SOF (>64KB total).
+        auto big_hdr_jpg = jpeg;
+        std::vector<uint8_t> pad_seg(40000, 0);
+        pad_seg[0] = 0xFF; pad_seg[1] = 0xEF; // APP15
+        uint16_t seg_len = static_cast<uint16_t>(pad_seg.size() - 2);
+        pad_seg[2] = static_cast<uint8_t>(seg_len >> 8);
+        pad_seg[3] = static_cast<uint8_t>(seg_len & 0xFF);
+        big_hdr_jpg.insert(big_hdr_jpg.begin() + 2, pad_seg.begin(), pad_seg.end());
+        big_hdr_jpg.insert(big_hdr_jpg.begin() + 2, pad_seg.begin(), pad_seg.end());
+        write(root + "/deep_sof.jpg", big_hdr_jpg);
+        const auto deep_probe = probe_image(root + "/deep_sof.jpg");
+        assert(deep_probe && deep_probe.format == ImageFormat::JPEG &&
+               deep_probe.width == 30 && deep_probe.height == 20);
+    }
+
+    // ThumbnailPipeline populates orig_width/orig_height on THUMB_RGB_READY for lazy backfill.
+    {
+        moodycamel::ConcurrentQueue<UpdateEvent> tq;
+        ThumbnailPipeline tp(tq, root + "/thumb_cache.db");
+        tp.start(1);
+        tp.request_thumbnail(42, root + "/rotated.png", "", ThumbQuality::SMALL, true, 1, 64, 64, 1);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool got_thumb = false;
+        while (std::chrono::steady_clock::now() < deadline && !got_thumb) {
+            UpdateEvent ev;
+            if (tq.try_dequeue(ev)) {
+                if (ev.type == UpdateEvent::Type::THUMB_RGB_READY) {
+                    assert(ev.job.image_id == 42);
+                    assert(ev.thumb_rgb.orig_width == 20 && ev.thumb_rgb.orig_height == 30);
+                    got_thumb = true;
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        tp.stop();
+        assert(got_thumb);
+    }
     moodycamel::ConcurrentQueue<UpdateEvent> queue;
     {
         FullResLoader loader(queue, 4);

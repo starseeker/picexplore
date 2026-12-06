@@ -232,5 +232,68 @@ int main() {
         fs::permissions(blocked, fs::perms::owner_all);
     }
 
+    // 7. Ignored metadata/cache directories (.git, .cache, .thumbnails, node_modules) are skipped
+    {
+        const std::string ign_root = base + "/ignored_test";
+        fs::create_directories(ign_root + "/.git/objects");
+        fs::create_directories(ign_root + "/.cache/foo");
+        fs::create_directories(ign_root + "/.thumbnails/normal");
+        fs::create_directories(ign_root + "/node_modules/pkg");
+        fs::create_directories(ign_root + "/photos");
+        write_jpeg(ign_root + "/.git/objects/hidden.jpg", 16, 16, 10);
+        write_jpeg(ign_root + "/.cache/foo/cached.jpg", 16, 16, 20);
+        write_jpeg(ign_root + "/.thumbnails/normal/thumb.jpg", 16, 16, 30);
+        write_jpeg(ign_root + "/node_modules/pkg/icon.jpg", 16, 16, 40);
+        write_jpeg(ign_root + "/photos/real.jpg", 16, 16, 50);
+
+        InputSelection sel_glob = resolve_input_targets({ign_root + "/**/*.jpg"}, false);
+        assert(sel_glob.error.empty() && sel_glob.files.size() == 1);
+        assert(sel_glob.files[0] == normalize_path(ign_root + "/photos/real.jpg"));
+
+        InputSelection sel_dirs = resolve_input_targets({ign_root, ign_root + "/photos"}, false);
+        assert(sel_dirs.error.empty() && sel_dirs.files.size() == 1);
+        assert(sel_dirs.files[0] == normalize_path(ign_root + "/photos/real.jpg"));
+
+        catalog.clear();
+        {
+            ScanCoordinator ign_scan(ign_root, queue, base + "/ign_cache.db");
+            ign_scan.start();
+            scan(false);
+            ign_scan.stop();
+        }
+        assert(catalog.size() == 1);
+        assert(catalog.find_by_filepath(ign_root + "/photos/real.jpg") != static_cast<size_t>(-1));
+    }
+
+    // 8. Large cold directory (>512 uncached files) switches to stat-first discovery without dropping files
+    {
+        const std::string big_root = base + "/stat_first_test";
+        fs::create_directories(big_root);
+        // Write one tiny JPEG once and hard-link / copy it 530 times quickly.
+        const std::string proto = big_root + "/img_0000.jpg";
+        write_jpeg(proto, 24, 18, 120);
+        for (int i = 1; i < 530; ++i) {
+            char name[32];
+            snprintf(name, sizeof(name), "/img_%04d.jpg", i);
+            fs::copy_file(proto, big_root + name);
+        }
+        catalog.clear();
+        {
+            ScanCoordinator big_scan(big_root, queue, base + "/big_cache.db");
+            big_scan.start();
+            scan(false);
+            big_scan.stop();
+        }
+        assert(catalog.size() == 530);
+        size_t probed = 0, deferred = 0;
+        for (auto img_id : catalog.order()) {
+            const auto& e = catalog.get(img_id);
+            assert(e.file_size > 0);
+            if (e.original_width > 0) ++probed;
+            else ++deferred;
+        }
+        assert(probed == 512 && deferred == 18);
+    }
+
     fs::remove_all(base);
 }
