@@ -1,6 +1,7 @@
 #include "main_window.h"
 #include "pdf_export_dialog.h"
 #include "../database.h"
+#include "../pdf_image_provider.h"
 #include "../view_config.h"
 #include <FL/Fl.H>
 #include <FL/Fl_Output.H>
@@ -63,6 +64,7 @@ enum class MenuAction : uintptr_t {
     STYLE_CUSHION,
     EXIT_VIEWER,
     TOGGLE_DEDUP_FLAT,
+    TOGGLE_INCLUDE_PDFS,
     THRESH_1,
     THRESH_6,
     THRESH_8,
@@ -143,6 +145,7 @@ MainWindow::MainWindow(int w, int h, const char* title, const std::string& direc
     hierarchy_thumbnail_threshold_ = settings_.hierarchy_thumbnail_threshold;
     if (hierarchy_thumbnail_threshold_ <= 0.0) hierarchy_thumbnail_threshold_ = 8.0;
     deduplicate_flat_views_ = settings_.deduplicate_flat_views;
+    include_pdfs_ = settings_.include_pdfs;
     sift_thumbnail_size_ = settings_.sift_thumbnail_size;
     info_panel_visible_ = settings_.info_panel_visible;
     if (settings_.info_panel_width >= 160 && settings_.info_panel_width <= 4096) {
@@ -431,8 +434,22 @@ void MainWindow::stop_session() {
 void MainWindow::set_scan_scope(bool recursive, std::vector<std::string> explicit_files) {
     recursive_ = recursive;
     has_explicit_files_ = !explicit_files.empty();
-    open_single_image_on_start_ = (explicit_files.size() == 1);
+    open_single_image_on_start_ = (explicit_files.size() == 1 && !is_pdf_file(explicit_files[0]));
     explicit_files_ = std::move(explicit_files);
+}
+
+void MainWindow::set_include_pdfs(bool include_pdfs) {
+    if (include_pdfs_ == include_pdfs) return;
+    include_pdfs_ = include_pdfs;
+    if (!include_pdfs_ && !directory_filter_.empty() && is_pdf_file(directory_filter_)) {
+        directory_filter_.clear();
+    }
+    if (session_.active()) {
+        rebuild_menu();
+        rescan_and_retry();
+    } else if (menubar_) {
+        rebuild_menu();
+    }
 }
 
 void MainWindow::start() {
@@ -452,6 +469,7 @@ void MainWindow::start() {
     cfg.db_path = db_path_;
     cfg.cache_dir = cache_dir_;
     cfg.recursive = recursive_;
+    cfg.include_pdfs = include_pdfs_;
     cfg.has_explicit_files = has_explicit_files_;
     cfg.explicit_files = explicit_files_;
     std::string session_err;
@@ -799,14 +817,88 @@ void MainWindow::toggle_info_panel() {
 
 void MainWindow::open_in_external_editor(const std::string& command_str, const std::string& filepath) {
     if (filepath.empty()) return;
+    std::string target_path = filepath;
+    const auto vp = parse_virtual_image_path(filepath);
+    if (vp.is_virtual) {
+        auto extracted = default_pdf_image_provider().extract_image(vp.container_path, vp.obj_num);
+        if (!extracted) {
+            std::string msg = "Could not extract embedded PDF image: " + extracted.error;
+            fl_alert("%s", msg.c_str());
+            return;
+        }
+        namespace fs = std::filesystem;
+        fs::path out_dir = fs::path(cache_dir_) / "extracted";
+        std::error_code ec;
+        fs::create_directories(out_dir, ec);
+        std::string stem = fs::path(vp.container_path).stem().string();
+        std::string safe_stem;
+        for (char c : stem) {
+            safe_stem.push_back((std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') ? c : '_');
+        }
+        if (safe_stem.empty()) safe_stem = "pdf";
+        std::string out_name = safe_stem + "_p" + std::to_string(vp.page) + "_obj" + std::to_string(vp.obj_num) + "." + extracted.ext;
+        fs::path out_file = out_dir / out_name;
+        std::ofstream out(out_file, std::ios::binary | std::ios::trunc);
+        if (!out.is_open() || !out.write(reinterpret_cast<const char*>(extracted.bytes.data()),
+                                         static_cast<std::streamsize>(extracted.bytes.size()))) {
+            fl_alert("Could not write temporary extracted image to %s", out_file.string().c_str());
+            return;
+        }
+        target_path = out_file.string();
+    }
     std::string err;
-    if (!launch_external_editor(command_str, filepath, &err)) {
+    if (!launch_external_editor(command_str, target_path, &err)) {
         std::string msg = "Could not launch external editor \"" + command_str + "\": " + err;
         fl_alert("%s", msg.c_str());
         return;
     }
-    std::string filename = std::filesystem::path(filepath).filename().string();
-    std::string label = "  Opened in external editor (" + command_str + "): " + filename;
+    std::string filename = std::filesystem::path(target_path).filename().string();
+    std::string label = (vp.is_virtual ? "  Extracted & opened in external editor (" : "  Opened in external editor (")
+                        + command_str + "): " + filename;
+    statusbar_->copy_label(label.c_str());
+    statusbar_->redraw();
+}
+
+void MainWindow::extract_pdf_image_dialog(const std::string& virtual_path) {
+    const auto vp = parse_virtual_image_path(virtual_path);
+    if (!vp.is_virtual) return;
+
+    auto extracted = default_pdf_image_provider().extract_image(vp.container_path, vp.obj_num);
+    if (!extracted) {
+        std::string msg = "Could not extract embedded PDF image: " + extracted.error;
+        fl_alert("%s", msg.c_str());
+        return;
+    }
+
+    namespace fs = std::filesystem;
+    std::string stem = fs::path(vp.container_path).stem().string();
+    fs::path default_path = fs::path(vp.container_path).parent_path() /
+        (stem + "_p" + std::to_string(vp.page) + "_obj" + std::to_string(vp.obj_num) + "." + extracted.ext);
+    std::string pattern = "*." + extracted.ext;
+    const char* chosen = fl_file_chooser("Extract Embedded PDF Image As...", pattern.c_str(), default_path.string().c_str(), 0);
+    if (!chosen || !chosen[0]) return;
+
+    std::ofstream out(chosen, std::ios::binary | std::ios::trunc);
+    if (!out.is_open() || !out.write(reinterpret_cast<const char*>(extracted.bytes.data()),
+                                     static_cast<std::streamsize>(extracted.bytes.size()))) {
+        fl_alert("Could not write extracted image to %s", chosen);
+        return;
+    }
+    std::string label = "  Extracted image to: " + std::string(chosen);
+    statusbar_->copy_label(label.c_str());
+    statusbar_->redraw();
+}
+
+void MainWindow::open_source_pdf(const std::string& pdf_path) {
+    if (pdf_path.empty()) return;
+    std::string err;
+    if (!open_with_system_default(pdf_path, &err)) {
+        std::string msg = "Could not open source PDF \"" + pdf_path + "\": " + err;
+        fl_alert("%s", msg.c_str());
+        return;
+    }
+    std::string filename = std::filesystem::path(pdf_path).filename().string();
+    std::string label = "  Opened source PDF: " + filename;
     statusbar_->copy_label(label.c_str());
     statusbar_->redraw();
 }
@@ -863,6 +955,15 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
         // Single Image Mode context menu
         std::string single_path = !hit_image.empty() ? hit_image : viewport_->get_current_single_image_path();
         if (!single_path.empty()) {
+            const auto vp = parse_virtual_image_path(single_path);
+            if (vp.is_virtual) {
+                items.push_back({"Extract Image As...", 0, 0, [this, single_path]() {
+                    extract_pdf_image_dialog(single_path);
+                }});
+                items.push_back({"Open Source PDF", 0, 0, [this, pdf_path = vp.container_path]() {
+                    open_source_pdf(pdf_path);
+                }});
+            }
             append_external_editor_menu(single_path, true);
         }
 
@@ -915,6 +1016,15 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
                 items.push_back({"Open in Image Viewer", 0, 0, [this, idx, hit_image]() {
                     enter_single_image_mode(idx, hit_image);
                 }});
+                const auto hit_vp = parse_virtual_image_path(hit_image);
+                if (hit_vp.is_virtual) {
+                    items.push_back({"Extract Image As...", 0, 0, [this, hit_image]() {
+                        extract_pdf_image_dialog(hit_image);
+                    }});
+                    items.push_back({"Open Source PDF", 0, 0, [this, pdf_path = hit_vp.container_path]() {
+                        open_source_pdf(pdf_path);
+                    }});
+                }
                 append_external_editor_menu(hit_image, false);
                 if (!info_panel_visible_) {
                     items.push_back({"Show in Information Panel", 0, 0, [this]() {
@@ -950,8 +1060,19 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
                 path_is_within(canon_drill, canon_current_filter)) {
                 std::string folder_name = fs::path(target_drill_dir).filename().string();
                 if (folder_name.empty()) folder_name = target_drill_dir;
-                items.push_back({"Zoom into Folder: \"" + folder_name + "\"", 0, 0, [this, target_drill_dir]() {
+                const bool target_is_pdf = is_pdf_file(target_drill_dir);
+                std::string zoom_label = (target_is_pdf ? "Zoom into PDF: \"" : "Zoom into Folder: \"") + folder_name + "\"";
+                items.push_back({zoom_label, 0, 0, [this, target_drill_dir]() {
                     apply_directory_filter(target_drill_dir);
+                }});
+                if (target_is_pdf && hit_image.empty()) {
+                    items.push_back({"Open Source PDF", 0, 0, [this, target_drill_dir]() {
+                        open_source_pdf(target_drill_dir);
+                    }});
+                }
+            } else if (!hit_dir.empty() && is_pdf_file(hit_dir) && hit_image.empty()) {
+                items.push_back({"Open Source PDF", 0, 0, [this, hit_dir]() {
+                    open_source_pdf(hit_dir);
                 }});
             }
         }
@@ -1018,6 +1139,10 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
             layout_dirty_ = true;
             rebuild_menu();
             recompute_layout(true);
+        }});
+        int pdf_flag = FL_MENU_TOGGLE | (include_pdfs_ ? FL_MENU_VALUE : 0);
+        items.push_back({"Include Images Inside PDFs", 0, pdf_flag, [this]() {
+            set_include_pdfs(!include_pdfs_);
         }});
         items.push_back({"Open Directory... (Ctrl+O)", FL_CTRL | 'o', 0, [this]() {
             open_directory_dialog();
@@ -1216,6 +1341,7 @@ void MainWindow::rebuild_menu() {
         menubar_->add("View/Hierarchy Thumbnail Threshold/Custom...",         0, menu_cb, menu_action_data(MenuAction::THRESH_CUSTOM), 0);
 
         menubar_->add("View/Deduplicate Copies in Flat Views", 0, menu_cb, menu_action_data(MenuAction::TOGGLE_DEDUP_FLAT), FL_MENU_TOGGLE | (deduplicate_flat_views_ ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Include Images Inside PDFs", 0, menu_cb, menu_action_data(MenuAction::TOGGLE_INCLUDE_PDFS), FL_MENU_TOGGLE | (include_pdfs_ ? FL_MENU_VALUE : 0));
         menubar_->add("View/Information Panel", 0, menu_cb, menu_action_data(MenuAction::TOGGLE_INFO_PANEL), FL_MENU_TOGGLE | (info_panel_visible_ ? FL_MENU_VALUE : 0));
         menubar_->add("View/Info Panel Font Size/Small (11pt)",   0, menu_cb, menu_action_data(MenuAction::INFO_FONT_11), FL_MENU_RADIO | (font_sz == 11 ? FL_MENU_VALUE : 0));
         menubar_->add("View/Info Panel Font Size/Medium (14pt)",  0, menu_cb, menu_action_data(MenuAction::INFO_FONT_14), FL_MENU_RADIO | (font_sz == 14 ? FL_MENU_VALUE : 0));
@@ -1266,6 +1392,7 @@ void MainWindow::rebuild_menu() {
         menubar_->add("View/Reset Zoom",                 FL_CTRL | '0', menu_cb, menu_action_data(MenuAction::ZOOM_RESET));
         menubar_->add("View/Navigator (Minimap)",        0,             menu_cb, menu_action_data(MenuAction::TOGGLE_MINIMAP), FL_MENU_TOGGLE | (viewport_->show_minimap() ? FL_MENU_VALUE : 0));
         menubar_->add("View/Deduplicate Copies in Flat Views", 0,       menu_cb, menu_action_data(MenuAction::TOGGLE_DEDUP_FLAT), FL_MENU_TOGGLE | (deduplicate_flat_views_ ? FL_MENU_VALUE : 0));
+        menubar_->add("View/Include Images Inside PDFs", 0,             menu_cb, menu_action_data(MenuAction::TOGGLE_INCLUDE_PDFS), FL_MENU_TOGGLE | (include_pdfs_ ? FL_MENU_VALUE : 0));
         menubar_->add("View/Information Panel",          0,             menu_cb, menu_action_data(MenuAction::TOGGLE_INFO_PANEL), FL_MENU_TOGGLE | (info_panel_visible_ ? FL_MENU_VALUE : 0));
 
         menubar_->add("View/Info Panel Font Size/Small (11pt)",   0, menu_cb, menu_action_data(MenuAction::INFO_FONT_11), FL_MENU_RADIO | (font_sz == 11 ? FL_MENU_VALUE : 0));
@@ -1919,6 +2046,9 @@ void MainWindow::menu_cb(Fl_Widget* w, void* data) {
             win->recompute_layout(true);
             break;
         }
+        case MenuAction::TOGGLE_INCLUDE_PDFS:
+            win->set_include_pdfs(!win->include_pdfs_);
+            return;
         case MenuAction::FILE_OPEN_DIR:
             win->open_directory_dialog();
             return;
@@ -2256,6 +2386,7 @@ void MainWindow::save_view_config() {
     settings_.default_row_height = target_height_;
     settings_.hierarchy_thumbnail_threshold = hierarchy_thumbnail_threshold_;
     settings_.deduplicate_flat_views = deduplicate_flat_views_;
+    settings_.include_pdfs = include_pdfs_;
     settings_.sift_thumbnail_size = sift_thumbnail_size_;
     settings_.info_panel_visible = info_panel_visible_;
     settings_.info_panel_width = info_panel_width_;

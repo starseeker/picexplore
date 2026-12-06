@@ -35,6 +35,8 @@ public:
     ~MainWindow();
 
     void set_scan_scope(bool recursive, std::vector<std::string> explicit_files = {});
+    void set_include_pdfs(bool include_pdfs);
+    bool include_pdfs() const { return include_pdfs_; }
     void start();
 
     void enter_single_image_mode(size_t raw_idx, const std::string& filepath);
@@ -127,6 +129,8 @@ private:
     void show_context_menu(int screen_x, int screen_y, const std::string& hit_image, const std::string& hit_dir);
     void open_in_external_editor(const std::string& command_str, const std::string& filepath);
     void prompt_custom_external_editor(const std::string& filepath);
+    void extract_pdf_image_dialog(const std::string& virtual_path);
+    void open_source_pdf(const std::string& pdf_path);
     void handle_escape();
     void toggle_info_panel();
     void update_statusbar();
@@ -156,6 +160,7 @@ private:
     AppSettings settings_;
     double hierarchy_thumbnail_threshold_ = 8.0;
     bool deduplicate_flat_views_ = true;
+    bool include_pdfs_ = true;
     int sift_thumbnail_size_ = 512;
 
     moodycamel::ConcurrentQueue<UpdateEvent> update_queue_;

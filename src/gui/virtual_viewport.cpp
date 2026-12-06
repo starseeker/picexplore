@@ -480,9 +480,13 @@ void VirtualViewport::draw_treemap() {
                 continue;
             }
 
+            const bool is_pdf_container = is_pdf_file(cbox.dir_path) || is_pdf_file(cbox.dir_name);
             Fl_Color bg_tone;
             Fl_Color border_tone;
-            if (cbox.depth == 1) {
+            if (is_pdf_container) {
+                bg_tone = fl_rgb_color(34, 38, 48);
+                border_tone = fl_rgb_color(90, 118, 165);
+            } else if (cbox.depth == 1) {
                 bg_tone = fl_rgb_color(32, 34, 38);
                 border_tone = fl_rgb_color(65, 70, 80);
             } else if (cbox.depth == 2) {
@@ -499,10 +503,10 @@ void VirtualViewport::draw_treemap() {
             fl_color(border_tone);
             fl_rect(cx, cy, cw, ch);
 
-            // Draw folder header if large enough
+            // Draw folder or PDF container header if large enough
             if (ch >= 36 && cw >= 60) {
                 int hdr_h = 18;
-                fl_color(fl_rgb_color(45, 48, 55));
+                fl_color(is_pdf_container ? fl_rgb_color(44, 56, 78) : fl_rgb_color(45, 48, 55));
                 fl_rectf(cx + 1, cy + 1, cw - 2, hdr_h);
 
                 fl_color(border_tone);
@@ -510,8 +514,8 @@ void VirtualViewport::draw_treemap() {
 
                 fl_push_clip(cx + 4, cy + 1, cw - 8, hdr_h);
                 fl_font(FL_HELVETICA_BOLD, 10);
-                fl_color(fl_rgb_color(210, 215, 225));
-                std::string label = "📁 " + cbox.dir_name;
+                fl_color(is_pdf_container ? fl_rgb_color(210, 228, 255) : fl_rgb_color(210, 215, 225));
+                std::string label = (is_pdf_container ? "📄 " : "📁 ") + cbox.dir_name;
                 fl_draw(label.c_str(), cx + 4, cy + 13);
                 fl_pop_clip();
             }

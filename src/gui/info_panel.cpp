@@ -1,5 +1,6 @@
 #include "info_panel.h"
 #include "../database.h"
+#include "../pdf_image_provider.h"
 #include "../platform.h"
 #include <FL/Fl.H>
 #include <FL/fl_draw.H>
@@ -190,29 +191,66 @@ std::string InfoPanel::pop_utf8_codepoint(const std::string& s) {
 }
 
 std::string InfoPanel::format_exif_summary(const std::string& filepath) {
-    std::ifstream file(filepath, std::ios::binary);
-    if (!file.is_open()) return "";
-
     TinyEXIF::EXIFInfo exif;
     bool parsed = false;
+    std::ostringstream prefix;
+    prefix.imbue(std::locale::classic());
 
-    uint8_t sig[2];
-    if (file.read(reinterpret_cast<char*>(sig), 2)) {
-        file.seekg(0, std::ios::beg);
-        if (sig[0] == 0xFF && sig[1] == 0xD8) {
-            parsed = (exif.parseFrom(file) == TinyEXIF::PARSE_SUCCESS);
-        } else if (sig[0] == 0x89 && sig[1] == 0x50) {
-            std::vector<uint8_t> png_exif_data = extract_png_exif(file);
-            if (!png_exif_data.empty()) {
-                parsed = (exif.parseFromEXIFSegment(png_exif_data.data(), png_exif_data.size()) == TinyEXIF::PARSE_SUCCESS);
+    const auto vp = parse_virtual_image_path(filepath);
+    if (vp.is_virtual) {
+        prefix << "=== Embedded PDF Image ===\n";
+        prefix << "Source PDF: " << vp.container_path << "\n";
+        prefix << "Page: " << vp.page << "\n";
+        prefix << "Object ID: " << vp.obj_num << "\n";
+
+        PdfImageDescriptor desc;
+        if (default_pdf_image_provider().probe_image(vp.container_path, vp.obj_num, desc)) {
+            prefix << "Codec/Filter: " << (desc.filter.empty() ? "Uncompressed" : desc.filter) << "\n";
+            if (!desc.colorspace.empty()) {
+                prefix << "Color Space: " << desc.colorspace << "\n";
+            }
+            if (desc.bits_per_component > 0) {
+                prefix << "Bits/Component: " << desc.bits_per_component << "\n";
+            }
+            if (desc.has_smask) {
+                prefix << "Soft Mask (Alpha): Yes\n";
+            }
+            if (desc.encoded_size > 0) {
+                prefix << "Encoded Stream: " << format_size(desc.encoded_size) << "\n";
+            }
+            if (desc.ext == "jpg") {
+                auto extracted = default_pdf_image_provider().extract_image(vp.container_path, vp.obj_num);
+                if (extracted && extracted.bytes.size() >= 2 &&
+                    extracted.bytes[0] == 0xFF && extracted.bytes[1] == 0xD8) {
+                    parsed = (exif.parseFrom(extracted.bytes.data(),
+                                             static_cast<unsigned>(extracted.bytes.size())) == TinyEXIF::PARSE_SUCCESS);
+                }
+            }
+        }
+        prefix << "\n";
+    } else {
+        std::ifstream file(filepath, std::ios::binary);
+        if (!file.is_open()) return "";
+
+        uint8_t sig[2];
+        if (file.read(reinterpret_cast<char*>(sig), 2)) {
+            file.seekg(0, std::ios::beg);
+            if (sig[0] == 0xFF && sig[1] == 0xD8) {
+                parsed = (exif.parseFrom(file) == TinyEXIF::PARSE_SUCCESS);
+            } else if (sig[0] == 0x89 && sig[1] == 0x50) {
+                std::vector<uint8_t> png_exif_data = extract_png_exif(file);
+                if (!png_exif_data.empty()) {
+                    parsed = (exif.parseFromEXIFSegment(png_exif_data.data(), png_exif_data.size()) == TinyEXIF::PARSE_SUCCESS);
+                }
             }
         }
     }
 
-    if (!parsed) return "";
+    if (!parsed) return prefix.str();
 
     std::ostringstream ss;
     ss.imbue(std::locale::classic());
+    ss << prefix.str();
     bool has_exif = false;
 
     if (!exif.Make.empty() || !exif.Model.empty()) {
@@ -728,7 +766,8 @@ void InfoPanel::rebuild_breadcrumb() {
         int by = panel_y + ROW_GAP + static_cast<int>(i) * (ROW_H + ROW_GAP);
         int bw = std::max(panel_w - MARGIN * 2 - indent, 20);
 
-        std::string display_name = is_dir ? ("📁 " + label) : ("📄 " + label);
+        const bool is_pdf = is_dir && is_pdf_file(abs_path);
+        std::string display_name = is_dir ? ((is_pdf ? "📄 " : "📁 ") + label) : ("📄 " + label);
         std::string dlabel = truncate(display_name, bw);
 
         if (is_dir) {
@@ -737,7 +776,7 @@ void InfoPanel::rebuild_breadcrumb() {
             btn->copy_label(dlabel.c_str());
             btn->box(FL_FLAT_BOX);
             btn->color(fl_darker(FL_DARK2));
-            btn->labelcolor(fl_rgb_color(100, 180, 255));
+            btn->labelcolor(is_pdf ? fl_rgb_color(155, 205, 255) : fl_rgb_color(100, 180, 255));
             btn->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
             btn->labelsize(font_size_);
             btn->labelfont(FL_HELVETICA);
