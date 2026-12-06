@@ -1,5 +1,4 @@
 #include "main_window.h"
-#include "inotify_watcher.h"
 #include "pdf_export_dialog.h"
 #include "../database.h"
 #include "../view_config.h"
@@ -17,16 +16,6 @@
 #include <unordered_set>
 #include <set>
 #include <xxhash.h>
-
-// All directory producers are stopped before their database and queue disappear.
-struct DirectorySession {
-    std::unique_ptr<DatabaseManager> db;
-    std::unique_ptr<ScanCoordinator> scanner;
-    std::unique_ptr<ThumbnailPipeline> pipeline;
-    std::unique_ptr<FullResLoader> full_res;
-    std::unique_ptr<TileManager> tiles;
-    std::unique_ptr<FileWatcher> watcher;
-};
 
 static constexpr int MENU_H = 25;
 static constexpr int TOP_H = 61;
@@ -325,8 +314,8 @@ MainWindow::MainWindow(int w, int h, const char* title, const std::string& direc
                 viewport_->set_scroll_offset(target_y);
                 viewport_->set_selected_image(idx);
                 current_selected_filepath_ = path;
-                auto dups = reconcile_and_get_duplicates(store_.get(idx).content_hash, path);
-                info_panel_->display_info(store_.get(idx), dups);
+                const auto& entry = store_.get(idx);
+                info_panel_->display_info(entry, store_.get_filepaths_for_hash(entry.content_hash, path));
                 reprioritize_thumbnails();
             }
         }
@@ -365,8 +354,7 @@ MainWindow::MainWindow(int w, int h, const char* title, const std::string& direc
                 current_selected_filepath_ = path;
                 auto& entry = store_.get(idx);
                 if (info_panel_visible_) {
-                    auto dups = reconcile_and_get_duplicates(entry.content_hash, path);
-                    info_panel_->display_info(entry, dups);
+                    info_panel_->display_info(entry, store_.get_filepaths_for_hash(entry.content_hash, path));
                 }
                 viewport_->set_selected_image(idx);
             }
@@ -427,7 +415,7 @@ void MainWindow::stop_session() {
     cancel_similarity();
     ++viewer_request_;
     viewport_->set_tile_manager(nullptr, "", 0, 0);
-    session_.reset();
+    session_.stop();
     scanner_ = nullptr;
     pipeline_ = nullptr;
     full_res_loader_ = nullptr;
@@ -448,51 +436,35 @@ void MainWindow::set_scan_scope(bool recursive, std::vector<std::string> explici
 }
 
 void MainWindow::start() {
-    if (session_) return;
-    namespace fs = std::filesystem;
+    if (session_.active()) return;
     
     // Resolve database path
     if (db_path_.empty()) {
         db_path_ = AppSettings::resolve_db_path(explicit_db_path_, directory_);
     }
+    if (info_panel_) info_panel_->set_database_path(db_path_);
 
     std::cout << "Using database: " << db_path_ << std::endl;
     
     ++session_id_;
-    session_ = std::make_unique<DirectorySession>();
-    session_->db = std::make_unique<DatabaseManager>();
-    db_ = session_->db.get();
-    if (!db_->open(db_path_)) {
-        background_error_ = "Could not open the image cache. Check its location and permissions, then rescan.";
+    CatalogSession::Config cfg;
+    cfg.directory = directory_;
+    cfg.db_path = db_path_;
+    cfg.cache_dir = cache_dir_;
+    cfg.recursive = recursive_;
+    cfg.has_explicit_files = has_explicit_files_;
+    cfg.explicit_files = explicit_files_;
+    std::string session_err;
+    session_.start(cfg, session_id_, store_, update_queue_, &session_err);
+    if (!session_err.empty()) {
+        background_error_ = session_err;
     }
-    session_->full_res = std::make_unique<FullResLoader>(update_queue_, session_id_);
-    full_res_loader_ = session_->full_res.get();
-    session_->tiles = std::make_unique<TileManager>(update_queue_, session_id_);
-    tile_manager_ = session_->tiles.get();
-    tile_manager_->init(cache_dir_);
-    session_->pipeline = std::make_unique<ThumbnailPipeline>(update_queue_, db_path_, session_id_);
-    pipeline_ = session_->pipeline.get();
-    pipeline_->start(WorkPermit::limit());
-    auto inotify = std::make_unique<InotifyWatcher>();
-    inotify->set_recursive(recursive_ && !has_explicit_files_);
-    if (has_explicit_files_) {
-        std::set<std::string> parent_dirs;
-        for (const auto& f : explicit_files_) {
-            parent_dirs.insert(fs::path(f).parent_path().lexically_normal().string());
-        }
-        inotify->set_watch_directories(std::vector<std::string>(parent_dirs.begin(), parent_dirs.end()));
-    }
-    session_->watcher = std::move(inotify);
-    watcher_ = session_->watcher.get();
-    watcher_->start(directory_, update_queue_, session_id_);
-    session_->scanner = std::make_unique<ScanCoordinator>(directory_, update_queue_, db_path_, session_id_);
-    scanner_ = session_->scanner.get();
-    scanner_->set_recursive(recursive_);
-    if (has_explicit_files_) {
-        scanner_->set_explicit_files(explicit_files_);
-    }
-    for (auto id : store_.order()) scanner_->track_existing(store_.get(id).filepath);
-    scanner_->start();
+    db_ = session_.db();
+    full_res_loader_ = session_.full_res();
+    tile_manager_ = session_.tiles();
+    pipeline_ = session_.pipeline();
+    watcher_ = session_.watcher();
+    scanner_ = session_.scanner();
 
     resize(x(), y(), w(), h());
     update_statusbar();
@@ -545,8 +517,7 @@ void MainWindow::enter_single_image_mode(size_t raw_idx, const std::string& file
 
     current_selected_filepath_ = filepath;
     if (info_panel_visible_) {
-        auto dups = reconcile_and_get_duplicates(entry.content_hash, filepath);
-        info_panel_->display_info(entry, dups);
+        info_panel_->display_info(entry, store_.get_filepaths_for_hash(entry.content_hash, filepath));
     }
 
     if (static_cast<int>(entry.scaled.quality) < static_cast<int>(target_quality) || entry.scaled.rgb_data.empty()) {
@@ -689,8 +660,7 @@ void MainWindow::apply_directory_filter(const std::string& dir) {
     }
 
     scheduler_.invalidate_view(pipeline_);
-    zoom_anchor_valid_ = false;
-    zoom_anchor_pending_ = false;
+    zoom_anchor_.invalidate();
     layout_dirty_ = true;
     viewport_->set_scroll_offset(0);
     scrollbar_->value(0);
@@ -701,8 +671,7 @@ void MainWindow::apply_directory_filter(const std::string& dir) {
 void MainWindow::reset_directory_filter() {
     directory_filter_.clear();
     scheduler_.invalidate_view(pipeline_);
-    zoom_anchor_valid_ = false;
-    zoom_anchor_pending_ = false;
+    zoom_anchor_.invalidate();
     layout_dirty_ = true;
     viewport_->set_scroll_offset(0);
     scrollbar_->value(0);
@@ -770,8 +739,7 @@ void MainWindow::switch_directory(const std::string& new_dir) {
     scheduler_.reset();
     db_build_total_ = 0;
     scan_complete_ = false;
-    zoom_anchor_valid_ = false;
-    zoom_anchor_pending_ = false;
+    zoom_anchor_.invalidate();
     layout_dirty_ = true;
 
     viewport_->set_selected_image((size_t)-1);
@@ -822,10 +790,9 @@ void MainWindow::toggle_info_panel() {
     resize(x(), y(), w(), h());
     if (info_panel_visible_) {
         size_t sel = viewport_->get_selected_image();
-        if (sel != (size_t)-1) {
+        if (sel != (size_t)-1 && store_.contains(sel)) {
             const auto& entry = store_.get(sel);
-            auto dups = reconcile_and_get_duplicates(entry.content_hash, entry.filepath);
-            info_panel_->display_info(entry, dups);
+            info_panel_->display_info(entry, store_.get_filepaths_for_hash(entry.content_hash, entry.filepath));
         }
     }
 }
@@ -940,10 +907,9 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
                     auto& entry = store_.get(idx);
                     if (entry.content_hash.empty() && db_ && db_->is_open()) {
                         std::string h;
-                        if (db_->get_hash_for_path(hit_image, h)) entry.content_hash = h;
+                        if (db_->get_hash_for_path(hit_image, h)) store_.set_content_hash(idx, h);
                     }
-                    auto dups = reconcile_and_get_duplicates(entry.content_hash, hit_image);
-                    info_panel_->display_info(entry, dups);
+                    info_panel_->display_info(entry, store_.get_filepaths_for_hash(entry.content_hash, hit_image));
                 }
 
                 items.push_back({"Open in Image Viewer", 0, 0, [this, idx, hit_image]() {
@@ -1083,50 +1049,6 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
         auto* fn = static_cast<std::function<void()>*>(picked->user_data());
         if (fn && *fn) (*fn)();
     }
-}
-
-std::vector<std::string> MainWindow::reconcile_and_get_duplicates(const std::string& hash, const std::string& current_filepath) {
-    if (hash.empty() || current_filepath.empty()) return {};
-
-    namespace fs = std::filesystem;
-    std::set<std::string> candidate_paths;
-
-    // 1. Query database for paths stored under this hash (concurrent read transaction)
-    if (db_ && db_->is_open()) {
-        std::vector<std::string> db_paths = db_->get_paths_for_hash(hash);
-        for (const auto& p : db_paths) {
-            candidate_paths.insert(p);
-        }
-    }
-
-    // 2. Query in-memory store for any other image entries with the same hash
-    for (size_t i = 0; i < store_.count(); ++i) {
-        const auto& e = store_.at_position(i);
-        if (!e.content_hash.empty() && e.content_hash == hash) {
-            candidate_paths.insert(e.filepath);
-        }
-    }
-
-    // 3. Always ensure current filepath is present
-    candidate_paths.insert(current_filepath);
-
-    // Duplicate display is read-only. The reconciler alone owns path records.
-    std::vector<std::string> valid_paths;
-    for (const auto& path : candidate_paths) {
-        std::string current_hash;
-        if (db_ && db_->get_valid_hash_for_path(path, current_hash) && current_hash == hash)
-            valid_paths.push_back(path);
-    }
-
-    // 6. Return list of duplicate copies (excluding current_filepath)
-    std::vector<std::string> duplicates;
-    for (const auto& p : valid_paths) {
-        if (p != current_filepath) {
-            duplicates.push_back(p);
-        }
-    }
-    std::sort(duplicates.begin(), duplicates.end());
-    return duplicates;
 }
 
 void MainWindow::update_statusbar() {
@@ -1447,11 +1369,10 @@ void MainWindow::poll_events() {
             auto& entry = store_.get(ev.thumb_rgb.image_index);
             const bool hash_newly_known = entry.content_hash.empty() && !ev.thumb_rgb.content_hash.empty();
             if (hash_newly_known) {
-                entry.content_hash = ev.thumb_rgb.content_hash;
+                store_.set_content_hash(ev.thumb_rgb.image_index, ev.thumb_rgb.content_hash);
             }
             if (hash_newly_known && current_selected_filepath_ == entry.filepath && info_panel_visible_) {
-                auto dups = reconcile_and_get_duplicates(entry.content_hash, entry.filepath);
-                info_panel_->display_info(entry, dups);
+                info_panel_->display_info(entry, store_.get_filepaths_for_hash(entry.content_hash, entry.filepath));
             }
             store_.set_thumbnail_rgb(ev.thumb_rgb.image_index, ev.thumb_rgb.filepath,
                                      ev.thumb_rgb.quality, std::move(ev.thumb_rgb.rgb_data),
@@ -1496,7 +1417,7 @@ void MainWindow::poll_events() {
             if (store_.contains(ev.job.image_id)) {
                 auto& entry = store_.get(ev.job.image_id);
                 if (!ev.message.empty() && entry.content_hash.empty()) {
-                    entry.content_hash = ev.message;
+                    store_.set_content_hash(ev.job.image_id, ev.message);
                 }
                 if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE &&
                     viewport_->current_single_image() == ev.job.image_id) {
@@ -1647,8 +1568,7 @@ void MainWindow::set_layout_mode(LayoutEngine::LayoutType type) {
     if (active_layout_ == type) return;
     active_layout_ = type;
     scheduler_.invalidate_view(pipeline_);
-    zoom_anchor_valid_ = false;
-    zoom_anchor_pending_ = false;
+    zoom_anchor_.invalidate();
     layout_dirty_ = true;
     viewport_->set_scroll_offset(0);
     scrollbar_->value(0);
@@ -1726,21 +1646,7 @@ void MainWindow::recompute_layout(bool reprioritize) {
         viewport_->set_layout(&layout_result_);
         
         int max_scroll = std::max(0, static_cast<int>(layout_result_.total_height) - viewport_->h());
-        int target_scroll = viewport_->scroll_offset();
-        if (zoom_anchor_pending_ && zoom_anchor_valid_) {
-            for (const auto& box : layout_result_.boxes) {
-                if (box.image_index == zoom_anchor_image_) {
-                    double new_doc_y = box.y + zoom_anchor_box_frac_y_ * box.h;
-                    target_scroll = static_cast<int>(std::llround(new_doc_y - zoom_anchor_viewport_y_));
-                    break;
-                }
-            }
-            zoom_anchor_pending_ = false;
-        }
-        int current_scroll = std::clamp(target_scroll, 0, max_scroll);
-        if (zoom_anchor_valid_) {
-            last_zoom_scroll_offset_ = current_scroll;
-        }
+        int current_scroll = zoom_anchor_.resolve_scroll(layout_result_, viewport_->scroll_offset(), max_scroll);
         
         viewport_->set_scroll_offset(current_scroll);
         scrollbar_->value(current_scroll, viewport_->h(), 0, layout_result_.total_height);
@@ -1756,97 +1662,13 @@ void MainWindow::recompute_layout(bool reprioritize) {
 }
 
 void MainWindow::capture_zoom_anchor(int vx, int vy, bool from_cursor) {
-    if (active_layout_ != LayoutEngine::LayoutType::JUSTIFIED ||
-        layout_result_.layout_type != LayoutEngine::LayoutType::JUSTIFIED ||
-        layout_result_.boxes.empty()) {
-        zoom_anchor_valid_ = false;
-        zoom_anchor_pending_ = false;
+    if (active_layout_ != LayoutEngine::LayoutType::JUSTIFIED) {
+        zoom_anchor_.invalidate();
         return;
     }
-
-    auto now = std::chrono::steady_clock::now();
-    bool cursor_in_viewport = (vx >= 0 && vx < viewport_->w() && vy >= 0 && vy < viewport_->h());
-    if (!from_cursor || !cursor_in_viewport) {
-        vx = viewport_->w() / 2;
-        vy = viewport_->h() / 2;
-    }
-
-    if (zoom_anchor_valid_ &&
-        from_cursor == last_zoom_from_cursor_ &&
-        viewport_->scroll_offset() == last_zoom_scroll_offset_ &&
-        (!from_cursor || (std::abs(vx - last_zoom_vx_) <= 4 && std::abs(vy - last_zoom_vy_) <= 4))) {
-        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_zoom_time_).count();
-        if (zoom_anchor_pending_ || elapsed_ms < 1500) {
-            for (const auto& box : layout_result_.boxes) {
-                if (box.image_index == zoom_anchor_image_) {
-                    zoom_anchor_pending_ = true;
-                    last_zoom_time_ = now;
-                    return;
-                }
-            }
-        }
-    }
-
-    if (!from_cursor) {
-        size_t sel = viewport_->get_selected_image();
-        if (sel != static_cast<size_t>(-1)) {
-            int view_top = viewport_->scroll_offset();
-            int view_bot = view_top + viewport_->h();
-            for (const auto& box : layout_result_.boxes) {
-                if (box.image_index == sel && box.y + box.h > view_top && box.y < view_bot) {
-                    zoom_anchor_valid_ = true;
-                    zoom_anchor_pending_ = true;
-                    zoom_anchor_image_ = sel;
-                    zoom_anchor_box_frac_y_ = 0.5;
-                    zoom_anchor_viewport_y_ = std::clamp((box.y + 0.5 * box.h) - view_top,
-                                                         0.0, static_cast<double>(viewport_->h()));
-                    last_zoom_vx_ = vx;
-                    last_zoom_vy_ = vy;
-                    last_zoom_scroll_offset_ = viewport_->scroll_offset();
-                    last_zoom_from_cursor_ = false;
-                    last_zoom_time_ = now;
-                    return;
-                }
-            }
-        }
-    }
-
-    double doc_x = static_cast<double>(vx);
-    double doc_y = static_cast<double>(viewport_->scroll_offset() + vy);
-
-    const LayoutEngine::LayoutResult::Box* best_box = nullptr;
-    double best_dy = 1e300;
-    double best_dx = 1e300;
-    for (const auto& box : layout_result_.boxes) {
-        double dy = 0.0;
-        if (doc_y < box.y) dy = box.y - doc_y;
-        else if (doc_y > box.y + box.h) dy = doc_y - (box.y + box.h);
-
-        double dx = 0.0;
-        if (doc_x < box.x) dx = box.x - doc_x;
-        else if (doc_x > box.x + box.w) dx = doc_x - (box.x + box.w);
-
-        if (dy + 0.5 < best_dy || (std::abs(dy - best_dy) <= 0.5 && dx < best_dx)) {
-            best_dy = dy;
-            best_dx = dx;
-            best_box = &box;
-        }
-    }
-
-    if (best_box) {
-        zoom_anchor_valid_ = true;
-        zoom_anchor_pending_ = true;
-        zoom_anchor_image_ = best_box->image_index;
-        zoom_anchor_viewport_y_ = static_cast<double>(vy);
-        zoom_anchor_box_frac_y_ = (best_box->h > 0.0)
-            ? std::clamp((doc_y - best_box->y) / best_box->h, 0.0, 1.0)
-            : 0.5;
-        last_zoom_vx_ = vx;
-        last_zoom_vy_ = vy;
-        last_zoom_scroll_offset_ = viewport_->scroll_offset();
-        last_zoom_from_cursor_ = from_cursor;
-        last_zoom_time_ = now;
-    }
+    zoom_anchor_.capture(layout_result_, viewport_->w(), viewport_->h(),
+                         viewport_->scroll_offset(), viewport_->get_selected_image(),
+                         vx, vy, from_cursor);
 }
 
 void MainWindow::reprioritize_thumbnails() {
@@ -2178,8 +2000,7 @@ void MainWindow::menu_cb(Fl_Widget* w, void* data) {
         win->sort_ascending_ = ascending;
         win->cancel_similarity();
         win->store_.sort_entries(criteria, ascending);
-        win->zoom_anchor_valid_ = false;
-        win->zoom_anchor_pending_ = false;
+        win->zoom_anchor_.invalidate();
         win->layout_dirty_ = true;
         win->viewport_->set_scroll_offset(0);
         win->recompute_layout(true);
@@ -2243,8 +2064,7 @@ void MainWindow::poll_similarity() {
         current_selected_filepath_ = store_.get(sift_query_id_).filepath;
         viewport_->set_selected_image(sift_query_id_);
         scheduler_.invalidate_view(pipeline_);
-        zoom_anchor_valid_ = false;
-        zoom_anchor_pending_ = false;
+        zoom_anchor_.invalidate();
         layout_dirty_ = true;
         viewport_->set_scroll_offset(0);
         recompute_layout(true);

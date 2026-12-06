@@ -35,6 +35,7 @@ public:
 
     // Set the root directory (launch-time path). Segments above this are never shown.
     void set_root_dir(const std::string& root);
+    void set_database_path(const std::string& db_path);
 
     // Called when a breadcrumb directory segment is clicked.
     // Receives the absolute path of the selected directory.
@@ -80,13 +81,14 @@ private:
 
     int              font_size_ = 12;
     std::string      root_dir_;
+    std::string      db_path_;
     std::string      current_filepath_; // path of last selected image
-    std::string      base_info_text_;
+    std::string      base_info_prefix_; // text before Duplicates line
     std::string      last_exif_filepath_;
     std::string      last_exif_text_;
     bool             is_single_image_mode_ = false;
 
-    // Background EXIF reader (keeps disk I/O off the FLTK UI thread)
+    // Background EXIF + DB duplicate validation worker (keeps disk I/O off the FLTK UI thread)
     std::thread             exif_worker_;
     std::mutex              exif_mutex_;
     std::condition_variable exif_cv_;
@@ -94,12 +96,19 @@ private:
     uint64_t                exif_seq_ = 0;
     uint64_t                exif_req_seq_ = 0;
     std::string             exif_req_path_;
+    std::string             exif_req_hash_;
+    std::string             exif_req_db_path_;
+    std::vector<std::string> exif_req_candidates_;
     bool                    exif_has_req_ = false;
     uint64_t                exif_ready_seq_ = 0;
     std::string             exif_ready_path_;
     std::string             exif_ready_text_;
+    std::vector<std::string> exif_ready_duplicates_;
+    bool                    exif_ready_has_duplicates_ = false;
     bool                    exif_has_ready_ = false;
     void                    exif_worker_loop();
+    void                    apply_duplicates_ui(const std::vector<std::string>& duplicates);
+    std::string             build_full_text(const std::vector<std::string>& duplicates, const std::string& exif_text) const;
 
     Fl_Button*       action_btn_;
     static const int ACTION_BTN_H = 30;

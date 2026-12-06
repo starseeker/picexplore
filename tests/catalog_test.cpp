@@ -82,6 +82,25 @@ int main() {
     store.clear();
     assert(store.add_image("b.jpg", 1) != b);
 
+    // O(1) hash reverse index stays consistent across add, set_content_hash, rename, remove, and snapshot.
+    {
+        ImageStore hstore;
+        const auto h1 = hstore.add_image("/d/1.jpg", 1.0, 10, 10, 100, 1, "hA");
+        const auto h2 = hstore.add_image("/d/2.jpg", 1.0, 10, 10, 100, 1);
+        const auto h3 = hstore.add_image("/d/3.jpg", 1.0, 10, 10, 100, 1, "hB");
+        hstore.set_content_hash(h2, "hA");
+        auto dups = hstore.get_filepaths_for_hash("hA", "/d/1.jpg");
+        assert(dups.size() == 1 && dups[0] == "/d/2.jpg");
+        hstore.rename_image("/d/2.jpg", "/d/2_renamed.jpg");
+        dups = hstore.get_filepaths_for_hash("hA", "/d/1.jpg");
+        assert(dups.size() == 1 && dups[0] == "/d/2_renamed.jpg");
+        auto snap = hstore.snapshot();
+        assert(snap.get_filepaths_for_hash("hA", "/d/1.jpg").size() == 1);
+        hstore.remove_image("/d/2_renamed.jpg");
+        assert(hstore.get_filepaths_for_hash("hA", "/d/1.jpg").empty());
+        (void)h1; (void)h3;
+    }
+
     LayoutEngine engine;
     auto jres = engine.compute_justified({{0, 1.5}}, 800.0, 150.0);
     assert(jres.boxes.size() == 1);

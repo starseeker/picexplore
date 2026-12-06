@@ -9,6 +9,8 @@
 #include "scan_coordinator.h"
 #include "thumbnail_pipeline.h"
 #include "thumbnail_scheduler.h"
+#include "catalog_session.h"
+#include "zoom_anchor.h"
 #include "info_panel.h"
 #include "full_res_loader.h"
 #include "tile_manager.h"
@@ -26,8 +28,6 @@ public:
 
     void draw() override;
 };
-
-struct DirectorySession;
 
 class MainWindow : public Fl_Double_Window {
 public:
@@ -65,7 +65,7 @@ private:
     std::vector<std::string> explicit_files_;
     std::string db_path_;
     std::string explicit_db_path_;
-    std::unique_ptr<DirectorySession> session_;
+    CatalogSession session_;
     uint64_t session_id_ = 0;
     uint64_t viewer_request_ = 0;
     bool timer_started_ = false;
@@ -158,8 +158,6 @@ private:
     bool deduplicate_flat_views_ = true;
     int sift_thumbnail_size_ = 512;
 
-    std::vector<std::string> reconcile_and_get_duplicates(const std::string& hash, const std::string& current_filepath);
-
     moodycamel::ConcurrentQueue<UpdateEvent> update_queue_;
     ScanCoordinator* scanner_ = nullptr;
     ThumbnailPipeline* pipeline_ = nullptr;
@@ -177,16 +175,7 @@ private:
 
     bool layout_dirty_ = true;
     double target_height_ = 150.0;
-    bool zoom_anchor_valid_ = false;
-    bool zoom_anchor_pending_ = false;
-    size_t zoom_anchor_image_ = static_cast<size_t>(-1);
-    double zoom_anchor_box_frac_y_ = 0.5;
-    double zoom_anchor_viewport_y_ = 0.0;
-    int last_zoom_vx_ = -1;
-    int last_zoom_vy_ = -1;
-    int last_zoom_scroll_offset_ = -1;
-    bool last_zoom_from_cursor_ = false;
-    std::chrono::steady_clock::time_point last_zoom_time_{};
+    ZoomAnchor zoom_anchor_;
     bool reprioritize_pending_ = false;
     std::chrono::steady_clock::time_point last_resize_time_;
     std::chrono::steady_clock::time_point last_layout_recompute_time_;

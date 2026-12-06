@@ -103,6 +103,13 @@ public:
     void set_thumbnail_rgb(size_t index, const std::string& filepath, ThumbQuality quality,
                            std::vector<uint8_t>&& rgb_data, int width, int height, uint64_t generation);
 
+    // Update an entry's content hash and maintain the O(1) hash index.
+    void set_content_hash(size_t index, const std::string& hash);
+
+    // O(1) lookup of all in-memory filepaths sharing a non-empty content hash.
+    std::vector<std::string> get_filepaths_for_hash(const std::string& hash,
+                                                    const std::string& exclude_filepath = "") const;
+
     // Access
     ImageEntry& get(size_t index);
     const ImageEntry& get(size_t index) const;
@@ -150,6 +157,7 @@ private:
     std::vector<size_t> order_;
     size_t next_id_ = 0;
     std::unordered_map<std::string, size_t> path_to_index_;
+    std::unordered_map<std::string, std::unordered_set<size_t>> hash_to_ids_;
 
     // To manage memory budget, we track LRU of DecodedThumb and ScaledImage
     std::unordered_set<size_t> currently_visible_set_;

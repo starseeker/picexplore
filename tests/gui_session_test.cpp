@@ -32,13 +32,13 @@ struct MainWindowTestAccess {
         const int cursor_vx = 250;
         const int cursor_vy = 200;
         window.capture_zoom_anchor(cursor_vx, cursor_vy, true);
-        assert(window.zoom_anchor_valid_);
-        const size_t anchor_id = window.zoom_anchor_image_;
+        assert(window.zoom_anchor_.is_valid());
+        const size_t anchor_id = window.zoom_anchor_.image_id();
 
         // Zoom in 3 notches without moving the cursor
         for (int step = 0; step < 3; ++step) {
             window.capture_zoom_anchor(cursor_vx, cursor_vy, true);
-            assert(window.zoom_anchor_image_ == anchor_id);
+            assert(window.zoom_anchor_.image_id() == anchor_id);
             window.target_height_ = std::min(window.target_height_ * 1.2, 800.0);
             window.recompute_layout(false);
 
@@ -46,7 +46,7 @@ struct MainWindowTestAccess {
             for (const auto& box : window.layout_result_.boxes) {
                 if (box.image_index == anchor_id) {
                     found = true;
-                    double screen_y = (box.y + window.zoom_anchor_box_frac_y_ * box.h) - window.viewport_->scroll_offset();
+                    double screen_y = (box.y + window.zoom_anchor_.box_frac_y() * box.h) - window.viewport_->scroll_offset();
                     assert(std::abs(screen_y - cursor_vy) <= 1.5);
                     break;
                 }
@@ -57,7 +57,7 @@ struct MainWindowTestAccess {
         // Zoom back out 3 notches without moving the cursor -> should return to initial_scroll
         for (int step = 0; step < 3; ++step) {
             window.capture_zoom_anchor(cursor_vx, cursor_vy, true);
-            assert(window.zoom_anchor_image_ == anchor_id);
+            assert(window.zoom_anchor_.image_id() == anchor_id);
             window.target_height_ = std::max(window.target_height_ / 1.2, 50.0);
             window.recompute_layout(false);
         }

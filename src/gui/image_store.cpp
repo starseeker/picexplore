@@ -23,11 +23,47 @@ void ImageStore::clear() {
     entries_.clear();
     order_.clear();
     path_to_index_.clear();
+    hash_to_ids_.clear();
     currently_visible_set_.clear();
     lru_list_.clear();
     lru_map_.clear();
     decoded_rgb_memory_used_ = 0;
     scaled_rgb_memory_used_ = 0;
+}
+
+void ImageStore::set_content_hash(size_t index, const std::string& hash) {
+    auto it = entries_.find(index);
+    if (it == entries_.end()) return;
+    auto& entry = it->second;
+    if (entry.content_hash == hash) return;
+    if (!entry.content_hash.empty()) {
+        auto hit = hash_to_ids_.find(entry.content_hash);
+        if (hit != hash_to_ids_.end()) {
+            hit->second.erase(index);
+            if (hit->second.empty()) hash_to_ids_.erase(hit);
+        }
+    }
+    entry.content_hash = hash;
+    if (!hash.empty()) {
+        hash_to_ids_[hash].insert(index);
+    }
+}
+
+std::vector<std::string> ImageStore::get_filepaths_for_hash(const std::string& hash,
+                                                            const std::string& exclude_filepath) const {
+    std::vector<std::string> out;
+    if (hash.empty()) return out;
+    auto hit = hash_to_ids_.find(hash);
+    if (hit == hash_to_ids_.end()) return out;
+    out.reserve(hit->second.size());
+    for (size_t id : hit->second) {
+        auto eit = entries_.find(id);
+        if (eit != entries_.end() && eit->second.filepath != exclude_filepath) {
+            out.push_back(eit->second.filepath);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 size_t ImageStore::add_image(std::string filepath, double aspect_ratio,
@@ -44,6 +80,13 @@ size_t ImageStore::add_image(std::string filepath, double aspect_ratio,
         auto& old = entries_.at(idx);
         if ((stamp.valid && old.file_stamp != stamp) ||
             (!hash.empty() && !old.content_hash.empty() && old.content_hash != hash)) {
+            if (!old.content_hash.empty()) {
+                auto hit = hash_to_ids_.find(old.content_hash);
+                if (hit != hash_to_ids_.end()) {
+                    hit->second.erase(idx);
+                    if (hit->second.empty()) hash_to_ids_.erase(hit);
+                }
+            }
             const auto revision = old.revision + 1;
             decoded_rgb_memory_used_ -= old.decoded.rgb_data.size() + old.square_thumb.rgb_data.size();
             scaled_rgb_memory_used_ -= old.scaled.rgb_data.size();
@@ -61,7 +104,7 @@ size_t ImageStore::add_image(std::string filepath, double aspect_ratio,
     entry.file_size = file_size;
     entry.file_timestamp = file_timestamp;
     if (stamp.valid) entry.file_stamp = stamp;
-    if (!hash.empty()) entry.content_hash = hash;
+    if (!hash.empty()) set_content_hash(idx, hash);
     return idx;
 }
 
@@ -84,6 +127,13 @@ void ImageStore::remove_image(std::string filepath) {
     }
     
     decoded_rgb_memory_used_ -= entry.square_thumb.rgb_data.size();
+    if (!entry.content_hash.empty()) {
+        auto hit = hash_to_ids_.find(entry.content_hash);
+        if (hit != hash_to_ids_.end()) {
+            hit->second.erase(index);
+            if (hit->second.empty()) hash_to_ids_.erase(hit);
+        }
+    }
     entries_.erase(index);
     path_to_index_.erase(filepath);
     order_.erase(std::remove(order_.begin(), order_.end(), index), order_.end());
@@ -583,6 +633,7 @@ ImageStore ImageStore::snapshot() const {
     copy.next_id_ = next_id_;
     copy.order_ = order_;
     copy.path_to_index_ = path_to_index_;
+    copy.hash_to_ids_ = hash_to_ids_;
     for (auto id : order_) {
         const auto& source = get(id);
         ImageEntry entry;

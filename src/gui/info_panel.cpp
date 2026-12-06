@@ -1,10 +1,13 @@
 #include "info_panel.h"
+#include "../database.h"
+#include "../platform.h"
 #include <FL/Fl.H>
 #include <FL/fl_draw.H>
 #include <FL/Fl_Button.H>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <set>
 #include <sstream>
 #include <iomanip>
 #include <ctime>
@@ -34,7 +37,7 @@ static std::string format_size(uintmax_t bytes) {
 static std::string format_time(uintmax_t t) {
     std::time_t time = static_cast<std::time_t>(t);
     std::tm tm_buf{};
-    if (!localtime_r(&time, &tm_buf)) return "Unknown";
+    if (!platform::local_time(time, tm_buf)) return "Unknown";
     char buf[100];
     if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf))
         return buf;
@@ -413,28 +416,78 @@ InfoPanel::~InfoPanel() {
 }
 
 void InfoPanel::exif_worker_loop() {
+    DatabaseManager worker_db;
+    std::string opened_db_path;
+    std::string cached_exif_path;
+    std::string cached_exif_summary;
+
     while (true) {
         uint64_t seq = 0;
-        std::string path;
+        std::string path, hash, db_path;
+        std::vector<std::string> candidates;
         {
             std::unique_lock<std::mutex> lock(exif_mutex_);
             exif_cv_.wait(lock, [this] { return exif_stop_ || exif_has_req_; });
             if (exif_stop_) return;
             seq = exif_req_seq_;
             path = exif_req_path_;
+            hash = exif_req_hash_;
+            db_path = exif_req_db_path_;
+            candidates = exif_req_candidates_;
             exif_has_req_ = false;
         }
 
-        std::string summary = format_exif_summary(path);
+        std::string summary;
+        if (path == cached_exif_path) {
+            summary = cached_exif_summary;
+        } else {
+            summary = format_exif_summary(path);
+            cached_exif_path = path;
+            cached_exif_summary = summary;
+        }
+
+        // Reconcile and validate duplicate copies against LMDB off the UI thread.
+        std::vector<std::string> verified_dups;
+        bool has_verified_dups = false;
+        if (!db_path.empty()) {
+            if (opened_db_path != db_path) {
+                worker_db.close();
+                opened_db_path.clear();
+                if (worker_db.open(db_path)) {
+                    opened_db_path = db_path;
+                }
+            }
+            if (worker_db.is_open()) {
+                if (hash.empty()) {
+                    worker_db.get_valid_hash_for_path(path, hash);
+                }
+                if (!hash.empty()) {
+                    std::set<std::string> all_candidates(candidates.begin(), candidates.end());
+                    auto db_paths = worker_db.get_paths_for_hash(hash);
+                    for (const auto& p : db_paths) all_candidates.insert(p);
+                    all_candidates.erase(path);
+
+                    for (const auto& candidate : all_candidates) {
+                        std::string current_hash;
+                        if (worker_db.get_valid_hash_for_path(candidate, current_hash) && current_hash == hash) {
+                            verified_dups.push_back(candidate);
+                        }
+                    }
+                    std::sort(verified_dups.begin(), verified_dups.end());
+                    has_verified_dups = true;
+                }
+            }
+        }
 
         {
             std::lock_guard<std::mutex> lock(exif_mutex_);
             if (exif_stop_) return;
-            // Only publish if no newer request superseded this one.
             if (!exif_has_req_ && seq == exif_req_seq_) {
                 exif_ready_seq_ = seq;
                 exif_ready_path_ = std::move(path);
                 exif_ready_text_ = std::move(summary);
+                exif_ready_duplicates_ = std::move(verified_dups);
+                exif_ready_has_duplicates_ = has_verified_dups;
                 exif_has_ready_ = true;
             }
         }
@@ -487,9 +540,12 @@ void InfoPanel::set_font_size(int size) {
 
 void InfoPanel::set_root_dir(const std::string& root) {
     root_dir_ = root;
-    // Normalise: remove trailing slash
     while (root_dir_.size() > 1 && root_dir_.back() == '/')
         root_dir_.pop_back();
+}
+
+void InfoPanel::set_database_path(const std::string& db_path) {
+    db_path_ = db_path;
 }
 
 void InfoPanel::set_single_image_mode(bool single_image) {
@@ -554,7 +610,7 @@ void InfoPanel::update_action_button() {
 
 void InfoPanel::clear_info() {
     current_filepath_.clear();
-    base_info_text_.clear();
+    base_info_prefix_.clear();
     current_duplicates_.clear();
     {
         std::lock_guard<std::mutex> lock(exif_mutex_);
@@ -717,31 +773,8 @@ void InfoPanel::rebuild_breadcrumb() {
 
 // ── display_info ───────────────────────────────────────────────────────────
 
-void InfoPanel::poll_exif_result() {
-    std::string ready_text;
-    std::string ready_path;
-    bool apply = false;
-    {
-        std::lock_guard<std::mutex> lock(exif_mutex_);
-        if (exif_has_ready_ && exif_ready_seq_ == exif_seq_) {
-            ready_text = std::move(exif_ready_text_);
-            ready_path = std::move(exif_ready_path_);
-            exif_has_ready_ = false;
-            apply = true;
-        }
-    }
-    if (apply && ready_path == current_filepath_) {
-        last_exif_filepath_ = ready_path;
-        last_exif_text_ = ready_text;
-        const std::string full = base_info_text_ + ready_text;
-        text_buffer_->text(full.c_str());
-    }
-}
-
-void InfoPanel::display_info(const ImageEntry& entry, const std::vector<std::string>& duplicates) {
-    current_filepath_ = entry.filepath;
+void InfoPanel::apply_duplicates_ui(const std::vector<std::string>& duplicates) {
     current_duplicates_ = duplicates;
-
     if (dup_browser_ && dup_header_) {
         dup_browser_->clear();
         if (!duplicates.empty()) {
@@ -752,7 +785,52 @@ void InfoPanel::display_info(const ImageEntry& entry, const std::vector<std::str
             }
         }
     }
+}
 
+std::string InfoPanel::build_full_text(const std::vector<std::string>& duplicates,
+                                       const std::string& exif_text) const {
+    std::string out = base_info_prefix_;
+    if (duplicates.empty()) {
+        out += "Duplicates: None\n\n";
+    } else {
+        out += "Duplicates: " + std::to_string(duplicates.size()) + " other copy/copies (listed below)\n\n";
+    }
+    out += exif_text;
+    return out;
+}
+
+void InfoPanel::poll_exif_result() {
+    std::string ready_text;
+    std::string ready_path;
+    std::vector<std::string> ready_dups;
+    bool has_dups = false;
+    bool apply = false;
+    {
+        std::lock_guard<std::mutex> lock(exif_mutex_);
+        if (exif_has_ready_ && exif_ready_seq_ == exif_seq_) {
+            ready_text = std::move(exif_ready_text_);
+            ready_path = std::move(exif_ready_path_);
+            ready_dups = std::move(exif_ready_duplicates_);
+            has_dups = exif_ready_has_duplicates_;
+            exif_has_ready_ = false;
+            apply = true;
+        }
+    }
+    if (apply && ready_path == current_filepath_) {
+        last_exif_filepath_ = ready_path;
+        last_exif_text_ = ready_text;
+        if (has_dups && ready_dups != current_duplicates_) {
+            apply_duplicates_ui(ready_dups);
+            if (visible()) update_action_button();
+        }
+        const std::string full = build_full_text(current_duplicates_, ready_text);
+        text_buffer_->text(full.c_str());
+    }
+}
+
+void InfoPanel::display_info(const ImageEntry& entry, const std::vector<std::string>& duplicates) {
+    current_filepath_ = entry.filepath;
+    apply_duplicates_ui(duplicates);
     rebuild_breadcrumb();
 
     std::ostringstream ss;
@@ -782,30 +860,22 @@ void InfoPanel::display_info(const ImageEntry& entry, const std::vector<std::str
         ss << "Similarity: " << sim_ss.str() << "\n";
     }
 
-    if (duplicates.empty()) {
-        ss << "Duplicates: None\n";
-    } else {
-        ss << "Duplicates: " << duplicates.size() << " other copy/copies (listed below)\n";
-    }
-    ss << "\n";
+    base_info_prefix_ = ss.str();
 
-    base_info_text_ = ss.str();
+    const std::string immediate_exif = (!last_exif_filepath_.empty() && last_exif_filepath_ == entry.filepath)
+        ? last_exif_text_
+        : "";
+    text_buffer_->text(build_full_text(current_duplicates_, immediate_exif).c_str());
 
-    // Reuse cached EXIF if re-displaying the same file (e.g., duplicates/metadata refreshed).
-    if (!last_exif_filepath_.empty() && last_exif_filepath_ == entry.filepath) {
-        const std::string full = base_info_text_ + last_exif_text_;
-        text_buffer_->text(full.c_str());
-        return;
-    }
-
-    text_buffer_->text(base_info_text_.c_str());
-
-    // Queue asynchronous EXIF read off the UI thread.
+    // Queue asynchronous EXIF + DB duplicate validation off the UI thread.
     {
         std::lock_guard<std::mutex> lock(exif_mutex_);
         ++exif_seq_;
         exif_req_seq_ = exif_seq_;
         exif_req_path_ = entry.filepath;
+        exif_req_hash_ = entry.content_hash;
+        exif_req_db_path_ = db_path_;
+        exif_req_candidates_ = duplicates;
         exif_has_req_ = true;
         exif_has_ready_ = false;
     }
