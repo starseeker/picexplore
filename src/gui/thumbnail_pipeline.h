@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <string>
 #include <map>
+#include <deque>
 #include <unordered_set>
 #include "../third_party/concurrentqueue/concurrentqueue.h"
 #include "update_events.h"
@@ -56,6 +57,27 @@ private:
     std::condition_variable wake_cv_;
     std::atomic<uint64_t> current_generation_{0};
 
+    // Batched LMDB writer thread: coalesces thumbnail writes so workers never block
+    // on per-thumbnail fsyncs while keeping LMDB commits ACID-durable.
+    struct PendingDbWrite {
+        std::string filepath;
+        std::string hash;
+        FileStamp stamp;
+        std::string tier;
+        std::vector<uint8_t> jpeg;
+        std::vector<uint8_t> sq128_jpeg;
+        ImageMetadata meta{};
+        bool has_meta = false;
+    };
+    std::thread db_writer_;
+    std::mutex db_write_mutex_;
+    std::condition_variable db_write_cv_;
+    std::deque<PendingDbWrite> pending_writes_;
+    bool db_writer_stop_ = false;
+    static constexpr size_t MAX_PENDING_WRITES = 256;
+
+    void enqueue_db_write(PendingDbWrite&& item);
+    void db_writer_thread();
     void worker_thread();
     bool process_request(const ThumbRequest& req, bool is_upgrade = false);
 };

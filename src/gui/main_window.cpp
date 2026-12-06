@@ -524,7 +524,6 @@ void MainWindow::enter_single_image_mode(size_t raw_idx, const std::string& file
     viewport_->enter_single_image(raw_idx);
 
     auto& entry = store_.get(raw_idx);
-    const int64_t pixels = static_cast<int64_t>(entry.original_width) * entry.original_height;
 
     const int screen_dim = std::max(w(), h());
     const int orig_max = std::max(entry.original_width, entry.original_height);
@@ -544,8 +543,14 @@ void MainWindow::enter_single_image_mode(size_t raw_idx, const std::string& file
                         scheduler_.generation(), 0, 0, entry.revision);
     }
 
-    const bool wants_tiles = (pixels > 64000000LL || entry.original_width > 8192 || entry.original_height > 8192);
-    const bool use_tiles = wants_tiles && probe_image(filepath).supports_tiles;
+    const ImageProbe probe = probe_image(filepath);
+    const int eff_w = entry.original_width > 0 ? entry.original_width : probe.width;
+    const int eff_h = entry.original_height > 0 ? entry.original_height : probe.height;
+    const int64_t eff_pixels = static_cast<int64_t>(eff_w) * eff_h;
+    const bool wants_tiles = (eff_pixels > 64000000LL || eff_w > 8192 || eff_h > 8192 ||
+                              (parse_virtual_image_path(filepath).is_virtual &&
+                               probe.format != ImageFormat::JPEG && eff_pixels > 32000000LL));
+    const bool use_tiles = wants_tiles && probe.supports_tiles;
 
     if (use_tiles && tile_manager_) {
         // Look up cached hash from LMDB only; if absent, TileManager hashes off the UI thread.
@@ -554,10 +559,10 @@ void MainWindow::enter_single_image_mode(size_t raw_idx, const std::string& file
         }
         std::string label = "  Viewing: " + std::filesystem::path(filepath).filename().string() + "  [Generating Map...]";
         statusbar_->copy_label(label.c_str());
-        viewport_->set_tile_manager(tile_manager_, entry.content_hash, entry.original_width, entry.original_height);
+        viewport_->set_tile_manager(tile_manager_, entry.content_hash, eff_w, eff_h);
         tile_manager_->request_tiles(raw_idx, filepath, entry.content_hash, entry.revision, viewer_request_);
     } else if (full_res_loader_) {
-        viewport_->set_tile_manager(nullptr, "", entry.original_width, entry.original_height);
+        viewport_->set_tile_manager(nullptr, "", eff_w, eff_h);
         full_res_loader_->request(raw_idx, filepath, entry.revision, viewer_request_);
         std::string filename = std::filesystem::path(filepath).filename().string();
         std::string label = "  Viewing: " + filename + "  [Loading full resolution...]";
@@ -1810,6 +1815,7 @@ void MainWindow::reprioritize_thumbnails() {
     state.hierarchy_thumbnail_threshold = hierarchy_thumbnail_threshold_;
     state.viewport_w = viewport_->w();
     state.viewport_h = viewport_->h();
+    state.scan_complete = scan_complete_;
 
     auto visible_indices = viewport_->get_visible_indices();
     std::vector<LayoutEngine::LayoutResult::Box> visible_boxes;

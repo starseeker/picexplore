@@ -25,6 +25,10 @@ ThumbnailPipeline::~ThumbnailPipeline() {
 void ThumbnailPipeline::start(int num_workers) {
     stop_requested_ = false;
     if (!workers_.empty()) return;
+    if (db_.is_open() && !db_writer_.joinable()) {
+        db_writer_stop_ = false;
+        db_writer_ = std::thread(&ThumbnailPipeline::db_writer_thread, this);
+    }
     for (int i = 0; i < num_workers; ++i) {
         workers_.emplace_back(&ThumbnailPipeline::worker_thread, this);
     }
@@ -33,12 +37,118 @@ void ThumbnailPipeline::start(int num_workers) {
 void ThumbnailPipeline::stop() {
     stop_requested_ = true;
     wake_cv_.notify_all();
+    db_write_cv_.notify_all();
     for (auto& w : workers_) {
         if (w.joinable()) {
             w.join();
         }
     }
     workers_.clear();
+    if (db_writer_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(db_write_mutex_);
+            db_writer_stop_ = true;
+        }
+        db_write_cv_.notify_all();
+        db_writer_.join();
+    }
+}
+
+void ThumbnailPipeline::enqueue_db_write(PendingDbWrite&& item) {
+    if (!db_.is_open()) return;
+    if (!db_writer_.joinable()) {
+        // Fallback synchronous commit if process_request is called without start().
+        DatabaseManager::WriteTransaction transaction(db_);
+        if (transaction) {
+            FileStamp tx_stamp;
+            if (read_file_stamp(item.filepath, tx_stamp) && tx_stamp == item.stamp) {
+                bool ok = true;
+                if (!item.jpeg.empty() && !item.tier.empty()) {
+                    ok = transaction.store_thumbnail(item.hash, item.tier, item.jpeg);
+                }
+                if (ok) ok = transaction.store_file_record(item.filepath, item.hash, item.stamp);
+                if (ok && !item.sq128_jpeg.empty() && !transaction.has_thumbnail(item.hash, "sq128")) {
+                    ok = transaction.store_thumbnail(item.hash, "sq128", item.sq128_jpeg);
+                }
+                if (ok && item.has_meta) {
+                    ImageMetadata existing{};
+                    bool exists = transaction.get_image_metadata(item.hash, existing);
+                    if (!exists || item.meta.orig_width > existing.orig_width || item.meta.orig_height > existing.orig_height) {
+                        ok = transaction.store_image_metadata(item.hash, item.meta);
+                    }
+                }
+                if (ok) transaction.commit();
+            }
+        }
+        return;
+    }
+
+    std::unique_lock<std::mutex> lock(db_write_mutex_);
+    db_write_cv_.wait(lock, [&] { return pending_writes_.size() < MAX_PENDING_WRITES || stop_requested_.load(); });
+    if (stop_requested_.load()) return;
+    pending_writes_.push_back(std::move(item));
+    lock.unlock();
+    db_write_cv_.notify_one();
+}
+
+void ThumbnailPipeline::db_writer_thread() {
+    constexpr size_t BATCH_MAX = 64;
+    std::vector<PendingDbWrite> batch;
+    batch.reserve(BATCH_MAX);
+
+    while (true) {
+        batch.clear();
+        {
+            std::unique_lock<std::mutex> lock(db_write_mutex_);
+            db_write_cv_.wait(lock, [&] { return !pending_writes_.empty() || db_writer_stop_; });
+            if (pending_writes_.empty() && db_writer_stop_) break;
+
+            // Coalesce bursty completions briefly (up to 20ms) when fewer than BATCH_MAX items are waiting.
+            if (!db_writer_stop_ && pending_writes_.size() < BATCH_MAX) {
+                db_write_cv_.wait_for(lock, std::chrono::milliseconds(20), [&] {
+                    return pending_writes_.size() >= BATCH_MAX || db_writer_stop_;
+                });
+            }
+            while (!pending_writes_.empty() && batch.size() < BATCH_MAX) {
+                batch.push_back(std::move(pending_writes_.front()));
+                pending_writes_.pop_front();
+            }
+        }
+        db_write_cv_.notify_all();
+        if (batch.empty()) continue;
+
+        DatabaseManager::WriteTransaction transaction(db_);
+        bool committed = false;
+        if (transaction) {
+            bool ok = true;
+            for (const auto& item : batch) {
+                FileStamp tx_stamp;
+                if (!read_file_stamp(item.filepath, tx_stamp) || tx_stamp != item.stamp) {
+                    continue;
+                }
+                if (!item.jpeg.empty() && !item.tier.empty()) {
+                    if (!transaction.store_thumbnail(item.hash, item.tier, item.jpeg)) { ok = false; break; }
+                }
+                if (!transaction.store_file_record(item.filepath, item.hash, item.stamp)) { ok = false; break; }
+                if (!item.sq128_jpeg.empty() && !transaction.has_thumbnail(item.hash, "sq128")) {
+                    if (!transaction.store_thumbnail(item.hash, "sq128", item.sq128_jpeg)) { ok = false; break; }
+                }
+                if (item.has_meta) {
+                    ImageMetadata existing{};
+                    bool exists = transaction.get_image_metadata(item.hash, existing);
+                    if (!exists || item.meta.orig_width > existing.orig_width || item.meta.orig_height > existing.orig_height) {
+                        if (!transaction.store_image_metadata(item.hash, item.meta)) { ok = false; break; }
+                    }
+                }
+            }
+            if (ok) committed = transaction.commit();
+            else transaction.abort();
+        }
+        if (!committed) {
+            update_queue_.enqueue(UpdateEvent::make_message(UpdateEvent::Type::DATABASE_ERROR,
+                "Could not save thumbnails. Check free disk space and cache permissions, then rescan."));
+        }
+    }
 }
 
 void ThumbnailPipeline::set_generation(uint64_t gen) {
@@ -191,12 +301,11 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
                     if (decode_jpeg(jpeg_data.data(), jpeg_data.size(), rgb_decoded, dec_w, dec_h)) {
                         if (!read_file_stamp(req.filepath, after) || before != after) return false;
                         if (!had_valid_record && db_.is_open() && !hash.empty()) {
-                            DatabaseManager::WriteTransaction transaction(db_);
-                            FileStamp tx_stamp;
-                            if (transaction && read_file_stamp(req.filepath, tx_stamp) && tx_stamp == before) {
-                                transaction.store_file_record(req.filepath, hash, before);
-                                transaction.commit();
-                            }
+                            PendingDbWrite pw;
+                            pw.filepath = req.filepath;
+                            pw.hash = hash;
+                            pw.stamp = before;
+                            enqueue_db_write(std::move(pw));
                         }
 
                         // Check if this cached thumbnail already satisfies the requested quality
@@ -327,53 +436,29 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
         if (!read_file_stamp(req.filepath, after) || before != after || stop_requested_) return false;
         std::vector<uint8_t> jpeg_data_out = encode_jpeg(cache_rgb.data(), cache_w, cache_h, 85);
 
-        if (db_.is_open() && !hash.empty() && !jpeg_data_out.empty()) {
-            DatabaseManager::WriteTransaction transaction(db_);
-            bool cached = false;
-            if (transaction) {
-                FileStamp tx_stamp;
-                if (!read_file_stamp(req.filepath, tx_stamp) || tx_stamp != before) {
-                    return false;
-                }
-                std::string tier = want_square
-                    ? (req.target_quality == ThumbQuality::SQUARE_64 ? "sq64" : "sq128")
-                    : std::to_string(tier_dim);
-
-                if (transaction.store_thumbnail(hash, tier, jpeg_data_out) &&
-                    transaction.store_file_record(req.filepath, hash, before)) {
-
-                    if (!sq128_jpeg.empty() && !transaction.has_thumbnail(hash, "sq128")) {
-                        transaction.store_thumbnail(hash, "sq128", sq128_jpeg);
-                    }
-
-                    ImageMetadata meta{};
-                    bool meta_exists = transaction.get_image_metadata(hash, meta);
-                    int true_w = (orig_w > 0) ? orig_w : w;
-                    int true_h = (orig_h > 0) ? orig_h : h;
-                    if (!meta_exists || (true_w > meta.orig_width || true_h > meta.orig_height)) {
-                        meta.file_size = before.size;
-                        meta.file_timestamp = static_cast<uint64_t>(before.modified_ns / 1000000000);
-                        meta.orig_width = true_w;
-                        meta.orig_height = true_h;
-                        transaction.store_image_metadata(hash, meta);
-                    }
-
-                    cached = transaction.commit();
-                } else {
-                    transaction.abort();
-                }
-            }
-            if (!cached) {
-                update_queue_.enqueue(UpdateEvent::make_message(UpdateEvent::Type::DATABASE_ERROR,
-                    "Could not save thumbnails. Check free disk space and cache permissions, then rescan."));
-            }
-        }
-
         if (display_rgb.empty()) display_rgb = std::move(cache_rgb);
         update_queue_.enqueue(UpdateEvent::make_thumb_rgb_ready(
             req.image_index, req.filepath, hash, req.target_quality,
             std::move(display_rgb), disp_w, disp_h, req.generation
         ), req.token);
+
+        if (db_.is_open() && !hash.empty() && !jpeg_data_out.empty()) {
+            PendingDbWrite pw;
+            pw.filepath = req.filepath;
+            pw.hash = hash;
+            pw.stamp = before;
+            pw.tier = want_square
+                ? (req.target_quality == ThumbQuality::SQUARE_64 ? "sq64" : "sq128")
+                : std::to_string(tier_dim);
+            pw.jpeg = std::move(jpeg_data_out);
+            pw.sq128_jpeg = std::move(sq128_jpeg);
+            pw.meta.file_size = decoded.source.encoded_size > 0 ? decoded.source.encoded_size : before.size;
+            pw.meta.file_timestamp = static_cast<uint64_t>(before.modified_ns / 1000000000);
+            pw.meta.orig_width = (orig_w > 0) ? orig_w : w;
+            pw.meta.orig_height = (orig_h > 0) ? orig_h : h;
+            pw.has_meta = true;
+            enqueue_db_write(std::move(pw));
+        }
         return true;
     } catch (const std::exception& e) {
         auto event = UpdateEvent::make_thumb_failed(req.image_index, req.filepath, req.target_quality);

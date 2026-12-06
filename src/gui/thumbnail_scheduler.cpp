@@ -122,7 +122,7 @@ bool ThumbnailScheduler::schedule_treemap(ImageStore& store, ThumbnailPipeline* 
     // Only bump generation when the view geometry, layout, filter, metric, style, or visible set actually changes.
     // Never bump generation solely because a prior refill hit the pipeline queue cap — doing so would cancel
     // all in-flight jobs and livelock treemaps with >512 visible items!
-    const bool view_changed =
+    const bool geometry_changed =
         !has_last_state_ ||
         state.viewport_w != last_state_.viewport_w ||
         state.viewport_h != last_state_.viewport_h ||
@@ -131,12 +131,21 @@ bool ThumbnailScheduler::schedule_treemap(ImageStore& store, ThumbnailPipeline* 
         state.treemap_metric != last_state_.treemap_metric ||
         state.treemap_style != last_state_.treemap_style ||
         state.hierarchy_thumbnail_threshold != last_state_.hierarchy_thumbnail_threshold ||
+        (state.scan_complete && !last_state_.scan_complete);
+
+    const bool visible_changed =
         visible_indices.size() != last_visible_.size() ||
         visible_indices != last_visible_;
 
-    if (view_changed) {
+    // While scanning is still discovering new files every 200ms, avoid bumping generation
+    // on pure visible-set growth so in-flight thumbnails complete cleanly instead of thrashing.
+    if (geometry_changed || (state.scan_complete && visible_changed)) {
         ++generation_;
         pipeline->set_generation(generation_);
+        last_state_ = state;
+        last_visible_ = visible_indices;
+        has_last_state_ = true;
+    } else if (visible_changed) {
         last_state_ = state;
         last_visible_ = visible_indices;
         has_last_state_ = true;

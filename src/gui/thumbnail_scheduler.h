@@ -24,6 +24,7 @@ public:
         double hierarchy_thumbnail_threshold = 8.0;
         int viewport_w = 0;
         int viewport_h = 0;
+        bool scan_complete = true;
     };
 
     uint64_t generation() const { return generation_; }
