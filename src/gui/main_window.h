@@ -158,7 +158,7 @@ private:
     void poll_similarity();
 
     AppSettings settings_;
-    double hierarchy_thumbnail_threshold_ = 8.0;
+    double hierarchy_thumbnail_threshold_ = 1.0;
     bool deduplicate_flat_views_ = true;
     bool include_pdfs_ = true;
     int sift_thumbnail_size_ = 512;

@@ -373,7 +373,7 @@ struct MainWindowTestAccess {
 
             AppSettings after_hide;
             after_hide.load();
-            assert(after_hide.hierarchy_thumbnail_threshold == 8.0);
+            assert(after_hide.hierarchy_thumbnail_threshold == 1.0);
             assert(after_hide.deduplicate_flat_views == true);
             assert(after_hide.sift_thumbnail_size == 512);
             assert(after_hide.info_panel_visible == false);

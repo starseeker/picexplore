@@ -102,7 +102,7 @@ private:
 
     ViewMode view_mode_ = ViewMode::GRID;
     TreemapRenderStyle treemap_render_style_ = TreemapRenderStyle::ALL_THUMBNAILS;
-    double hierarchy_thumbnail_threshold_ = 8.0;
+    double hierarchy_thumbnail_threshold_ = 1.0;
 
     size_t   single_idx_ = 0;
     float    zoom_ = 0.0f;   // 0 = fit-to-window

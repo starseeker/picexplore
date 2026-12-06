@@ -143,7 +143,7 @@ MainWindow::MainWindow(int w, int h, const char* title, const std::string& direc
 
     settings_.load();
     hierarchy_thumbnail_threshold_ = settings_.hierarchy_thumbnail_threshold;
-    if (hierarchy_thumbnail_threshold_ <= 0.0) hierarchy_thumbnail_threshold_ = 8.0;
+    if (hierarchy_thumbnail_threshold_ <= 0.0) hierarchy_thumbnail_threshold_ = 1.0;
     deduplicate_flat_views_ = settings_.deduplicate_flat_views;
     include_pdfs_ = settings_.include_pdfs;
     sift_thumbnail_size_ = settings_.sift_thumbnail_size;
@@ -1336,9 +1336,9 @@ void MainWindow::rebuild_menu() {
         int val_th24 = (th == 24) ? FL_MENU_VALUE : 0;
         int val_th32 = (th == 32) ? FL_MENU_VALUE : 0;
 
-        menubar_->add("View/Hierarchy Thumbnail Threshold/All (Visible Pixels)", 0, menu_cb, menu_action_data(MenuAction::THRESH_1), FL_MENU_RADIO | val_th1);
-        menubar_->add("View/Hierarchy Thumbnail Threshold/Dense (6px)",       0, menu_cb, menu_action_data(MenuAction::THRESH_6), FL_MENU_RADIO | val_th6);
-        menubar_->add("View/Hierarchy Thumbnail Threshold/Default (8px)",     0, menu_cb, menu_action_data(MenuAction::THRESH_8), FL_MENU_RADIO | val_th8);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/All Visible (Default)", 0, menu_cb, menu_action_data(MenuAction::THRESH_1), FL_MENU_RADIO | val_th1);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/Dense (6px)",           0, menu_cb, menu_action_data(MenuAction::THRESH_6), FL_MENU_RADIO | val_th6);
+        menubar_->add("View/Hierarchy Thumbnail Threshold/Compact (8px)",         0, menu_cb, menu_action_data(MenuAction::THRESH_8), FL_MENU_RADIO | val_th8);
         menubar_->add("View/Hierarchy Thumbnail Threshold/Balanced (12px)",   0, menu_cb, menu_action_data(MenuAction::THRESH_12), FL_MENU_RADIO | val_th12);
         menubar_->add("View/Hierarchy Thumbnail Threshold/Coarse (16px)",     0, menu_cb, menu_action_data(MenuAction::THRESH_16), FL_MENU_RADIO | val_th16);
         menubar_->add("View/Hierarchy Thumbnail Threshold/Large (24px)",      0, menu_cb, menu_action_data(MenuAction::THRESH_24), FL_MENU_RADIO | val_th24);

@@ -10,7 +10,7 @@ struct AppSettings {
     int window_height = 768;
     int window_x = -1;
     int window_y = -1;
-    double hierarchy_thumbnail_threshold = 8.0;
+    double hierarchy_thumbnail_threshold = 1.0;
     bool deduplicate_flat_views = true;
     bool include_pdfs = true;
     int sift_thumbnail_size = 512;

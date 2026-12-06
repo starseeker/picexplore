@@ -21,7 +21,7 @@ public:
         VirtualViewport::TreemapRenderStyle treemap_style = VirtualViewport::TreemapRenderStyle::ALL_THUMBNAILS;
         std::string directory_filter;
         double target_height = 0.0;
-        double hierarchy_thumbnail_threshold = 8.0;
+        double hierarchy_thumbnail_threshold = 1.0;
         int viewport_w = 0;
         int viewport_h = 0;
         bool scan_complete = true;
