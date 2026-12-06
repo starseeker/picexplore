@@ -1390,7 +1390,7 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
         const ContainerKind ck = classify_container_file(path);
         if (ck == ContainerKind::Pdf && include_pdfs) {
             doc_containers.push_back(std::move(path));
-        } else if (ck == ContainerKind::OfficeZip && include_office) {
+        } else if ((ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) && include_office) {
             doc_containers.push_back(std::move(path));
         } else if (ck == ContainerKind::Archive && include_archives) {
             if (is_sequential_archive_file(path)) seq_archives.push_back(std::move(path));
@@ -1486,7 +1486,7 @@ int DatabaseManager::scan_files_parallel(const std::vector<std::string>& input_f
             for (const auto& d : descs) {
                 image_files.push_back(make_virtual_pdf_path(norm, d.page, d.obj_num, d.ext));
             }
-        } else if (ck == ContainerKind::OfficeZip) {
+        } else if (ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) {
             if (!include_office) continue;
             expand_archive(norm);
         } else if (ck == ContainerKind::Archive) {

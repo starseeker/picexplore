@@ -281,7 +281,7 @@ LayoutEngine::LayoutResult PDFGenerator::calculate_treemap_layout(
             const double weight = view_config::compute_treemap_weight(entry, options.treemap_metric);
             std::string layout_path = entry.filepath;
             const auto vp = parse_virtual_image_path(entry.filepath);
-            if (vp.is_virtual && vp.kind == ContainerKind::OfficeZip) {
+            if (vp.is_virtual && (vp.kind == ContainerKind::OfficeZip || vp.kind == ContainerKind::LegacyDoc)) {
                 layout_path = vp.container_path + "/" + fs::path(vp.member_path).filename().string();
             }
             hitems.push_back({entry.index, std::move(layout_path), weight});
@@ -984,7 +984,7 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
     auto container_allowed = [&](const VirtualImagePath& vp) {
         if (!vp.is_virtual) return true;
         if (vp.kind == ContainerKind::Pdf) return selection.include_pdfs;
-        if (vp.kind == ContainerKind::OfficeZip) return selection.include_office;
+        if (vp.kind == ContainerKind::OfficeZip || vp.kind == ContainerKind::LegacyDoc) return selection.include_office;
         if (vp.kind == ContainerKind::Archive) return selection.include_archives;
         return false;
     };

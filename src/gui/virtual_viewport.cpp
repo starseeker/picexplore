@@ -498,7 +498,7 @@ void VirtualViewport::draw_treemap() {
                 badge_bg = fl_rgb_color(66, 108, 182);
                 title_fg = fl_rgb_color(215, 232, 255);
                 badge_text = "PDF";
-            } else if (ckind == ContainerKind::OfficeZip) {
+            } else if (ckind == ContainerKind::OfficeZip || ckind == ContainerKind::LegacyDoc) {
                 bg_tone = fl_rgb_color(26, 44, 46);
                 border_tone = fl_rgb_color(68, 152, 148);
                 hdr_tone = fl_rgb_color(28, 66, 68);

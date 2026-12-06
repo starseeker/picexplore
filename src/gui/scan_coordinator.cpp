@@ -323,7 +323,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
 
     auto container_enabled = [&](ContainerKind ck) -> bool {
         if (ck == ContainerKind::Pdf) return include_pdfs_;
-        if (ck == ContainerKind::OfficeZip) return include_office_;
+        if (ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) return include_office_;
         if (ck == ContainerKind::Archive) return include_archives_;
         return false;
     };

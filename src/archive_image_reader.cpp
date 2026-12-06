@@ -1,4 +1,5 @@
 #include "archive_image_provider.h"
+#include "lok_bridge.h"
 #include "platform.h"
 #include "utils.h"
 
@@ -867,6 +868,20 @@ public:
         out_images.clear();
         if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
 
+        if (classify_container_file(container_path) == ContainerKind::LegacyDoc) {
+            std::string odf_path;
+            if (!LokDocumentBridge::instance().ensure_converted_odf(container_path, odf_path, cancelled, error_out)) {
+                return false;
+            }
+            auto idx = load_zip_index(odf_path, error_out);
+            if (!idx) return false;
+            out_images.reserve(idx->entries.size());
+            for (const auto& e : idx->entries) {
+                out_images.push_back(e.desc);
+            }
+            return true;
+        }
+
         if (is_zip_container_file(container_path)) {
             auto idx = load_zip_index(container_path, error_out);
             if (!idx) return false;
@@ -900,18 +915,27 @@ public:
         out_bytes.clear();
         if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
 
-        if (is_zip_container_file(container_path)) {
-            auto idx = load_zip_index(container_path);
+        std::string effective_path = container_path;
+        bool use_zip = is_zip_container_file(container_path);
+        if (classify_container_file(container_path) == ContainerKind::LegacyDoc) {
+            if (!LokDocumentBridge::instance().ensure_converted_odf(container_path, effective_path, cancelled)) {
+                return false;
+            }
+            use_zip = true;
+        }
+
+        if (use_zip) {
+            auto idx = load_zip_index(effective_path);
             if (!idx) return false;
             auto it = idx->by_path.find(member_path);
             if (it == idx->by_path.end()) return false;
             const auto& entry = idx->entries[it->second];
-            if (extract_zip_member_native(container_path, entry, out_bytes, cancelled)) {
+            if (extract_zip_member_native(effective_path, entry, out_bytes, cancelled)) {
                 return true;
             }
 #ifdef PICEXPLORE_HAVE_LIBARCHIVE
             // Fallback for non-Store/Deflate ZIP compression methods (LZMA, BZip2, Zstd, etc.)
-            return extract_member_via_libarchive_direct(container_path, member_path, out_bytes, cancelled);
+            return extract_member_via_libarchive_direct(effective_path, member_path, out_bytes, cancelled);
 #else
             return false;
 #endif
@@ -944,7 +968,8 @@ public:
         if (!read_file_stamp(container_path, stamp)) return false;
 
 #ifdef PICEXPLORE_HAVE_LIBARCHIVE
-        if (!is_zip_container_file(container_path)) {
+        if (!is_zip_container_file(container_path) &&
+            classify_container_file(container_path) != ContainerKind::LegacyDoc) {
             auto rec = scan_and_cache_libarchive(container_path, stamp, cancelled, nullptr);
             if (rec) {
                 auto it = rec->member_to_disk.find(member_path);

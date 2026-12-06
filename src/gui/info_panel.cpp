@@ -232,7 +232,8 @@ std::string InfoPanel::format_exif_summary(const std::string& filepath) {
             prefix << "\n";
         } else {
             const std::string badge = container_badge_label(vp.container_path);
-            const char* kind_str = (vp.kind == ContainerKind::OfficeZip) ? "Office Document" : "Archive";
+            const char* kind_str = (vp.kind == ContainerKind::OfficeZip || vp.kind == ContainerKind::LegacyDoc)
+                ? "Office Document" : "Archive";
             prefix << "=== Embedded " << kind_str << " Image (" << badge << ") ===\n";
             prefix << "Container: " << vp.container_path << "\n";
             prefix << "Member Path: " << vp.member_path << "\n";
@@ -792,7 +793,7 @@ void InfoPanel::rebuild_breadcrumb() {
         } else if (ck == ContainerKind::Pdf) {
             display_name = "[PDF] " + label;
             crumb_color = fl_rgb_color(155, 205, 255);
-        } else if (ck == ContainerKind::OfficeZip) {
+        } else if (ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) {
             display_name = "[" + container_badge_label(abs_path) + "] " + label;
             crumb_color = fl_rgb_color(115, 220, 215);
         } else if (ck == ContainerKind::Archive) {

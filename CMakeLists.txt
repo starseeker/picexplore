@@ -120,10 +120,20 @@ elseif(WIN32)
     # Future: src/platform_win32.cpp
 endif()
 
+option(PICEXPLORE_ENABLE_LIBREOFFICE "Build optional isolated LibreOfficeKit helper for legacy Office documents" ON)
+if(PICEXPLORE_ENABLE_LIBREOFFICE AND NOT WIN32)
+    find_path(LIBREOFFICEKIT_INCLUDE_DIR LibreOfficeKit/LibreOfficeKit.hxx
+        PATHS /usr/include /usr/local/include /opt/homebrew/include)
+    if(LIBREOFFICEKIT_INCLUDE_DIR)
+        message(STATUS "Found LibreOfficeKit headers: ${LIBREOFFICEKIT_INCLUDE_DIR}")
+    endif()
+endif()
+
 # Core non-GUI library (shared by CLI, GUI, and unit tests)
 add_library(picexplore_core STATIC
     src/archive_image_reader.cpp
     src/database.cpp
+    src/lok_bridge.cpp
     src/pdf_image_reader.cpp
     src/sift_feature.cpp
     src/utils.cpp
@@ -175,6 +185,9 @@ if(LIBARCHIVE_FOUND)
     target_include_directories(picexplore_core SYSTEM PUBLIC ${LIBARCHIVE_INCLUDE_DIRS})
     target_link_libraries(picexplore_core PUBLIC ${LIBARCHIVE_LIBRARIES})
     target_compile_definitions(picexplore_core PUBLIC PICEXPLORE_HAVE_LIBARCHIVE=1)
+endif()
+if(LIBREOFFICEKIT_INCLUDE_DIR)
+    target_compile_definitions(picexplore_core PUBLIC PICEXPLORE_HAVE_LIBREOFFICEKIT=1)
 endif()
 target_compile_options(picexplore_core PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)
 
@@ -230,3 +243,13 @@ target_link_libraries(picexplore PRIVATE
     picexplore_ui
 )
 target_compile_options(picexplore PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)
+
+# Optional isolated persistent LibreOfficeKit helper (no hard link to LibreOffice .so; uses runtime dlopen)
+if(LIBREOFFICEKIT_INCLUDE_DIR)
+    add_executable(picexplore-lok-helper
+        src/lok_helper.cpp
+    )
+    target_include_directories(picexplore-lok-helper SYSTEM PRIVATE ${LIBREOFFICEKIT_INCLUDE_DIR})
+    target_link_libraries(picexplore-lok-helper PRIVATE ${CMAKE_DL_LIBS})
+    target_compile_options(picexplore-lok-helper PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)
+endif()

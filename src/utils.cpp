@@ -312,6 +312,22 @@ ContainerKind classify_container_file(const std::string& filepath) {
         return ContainerKind::OfficeZip;
     }
 
+#ifdef PICEXPLORE_HAVE_LIBREOFFICEKIT
+    // Legacy & non-ZIP Office/LibreOffice documents handled via isolated picexplore-lok-helper
+    if (ends_with_ci(name, ".doc") || ends_with_ci(name, ".dot") ||
+        ends_with_ci(name, ".ppt") || ends_with_ci(name, ".pps") ||
+        ends_with_ci(name, ".xls") || ends_with_ci(name, ".xlt") ||
+        ends_with_ci(name, ".rtf") || ends_with_ci(name, ".wpd") ||
+        ends_with_ci(name, ".pub") || ends_with_ci(name, ".vsd") ||
+        ends_with_ci(name, ".vsdx") || ends_with_ci(name, ".pages") ||
+        ends_with_ci(name, ".key") || ends_with_ci(name, ".numbers") ||
+        ends_with_ci(name, ".cdr") || ends_with_ci(name, ".sxw") ||
+        ends_with_ci(name, ".sxi") || ends_with_ci(name, ".sxc") ||
+        ends_with_ci(name, ".sxd") || ends_with_ci(name, ".abw")) {
+        return ContainerKind::LegacyDoc;
+    }
+#endif
+
     // Random-access ZIP archives
     if (ends_with_ci(name, ".zip") || ends_with_ci(name, ".cbz")) {
         return ContainerKind::Archive;
@@ -337,7 +353,8 @@ bool is_pdf_file(const std::string& filepath) {
 }
 
 bool is_office_container_file(const std::string& filepath) {
-    return classify_container_file(filepath) == ContainerKind::OfficeZip;
+    const ContainerKind ck = classify_container_file(filepath);
+    return ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc;
 }
 
 bool is_archive_file(const std::string& filepath) {
@@ -479,7 +496,8 @@ VirtualImagePath parse_virtual_image_path(const std::string& filepath) {
         if (sep >= 4) {
             std::string prefix(sv.data(), sep);
             const ContainerKind kind = classify_container_file(prefix);
-            if (kind == ContainerKind::OfficeZip || kind == ContainerKind::Archive) {
+            if (kind == ContainerKind::OfficeZip || kind == ContainerKind::LegacyDoc ||
+                kind == ContainerKind::Archive) {
                 std::string_view member = sv.substr(sep + 1);
                 if (!member.empty() && member.find("..") == std::string_view::npos) {
                     out.is_virtual = true;
@@ -2095,7 +2113,7 @@ void collect_directory_images(const std::string& dir, bool recursive,
         if (is_image_file(p)) return true;
         const ContainerKind ck = classify_container_file(p);
         if (ck == ContainerKind::Pdf) return include_pdfs;
-        if (ck == ContainerKind::OfficeZip) return include_office;
+        if (ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) return include_office;
         if (ck == ContainerKind::Archive) return include_archives;
         return false;
     };
@@ -2235,7 +2253,7 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
         if (is_image_file(p)) return true;
         const ContainerKind ck = classify_container_file(p);
         if (ck == ContainerKind::Pdf) return include_pdfs;
-        if (ck == ContainerKind::OfficeZip) return include_office;
+        if (ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) return include_office;
         if (ck == ContainerKind::Archive) return include_archives;
         return false;
     };
