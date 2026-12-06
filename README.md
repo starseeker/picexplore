@@ -88,10 +88,10 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
 - **Progressive Multi-Resolution Streaming**: Generates and loads thumbnails asynchronously across canonical resolution tiers (64px &rarr; 128px &rarr; 256px &rarr; 512px &rarr; 1024px &rarr; 2048px), prioritizing visible viewport regions.
 - **Content-Based Deduplication**: Employs xxHash (XXH3 128-bit) content hashing to detect identical images across different folders or filenames without duplicate thumbnail generation. Includes a toggleable filter to hide redundant copies in flat views (GUI and PDF export) while keeping full duplicate paths accessible in the Info Panel.
 - **Container-as-Directory Browsing (PDFs, Office Docs & Archives)**:
-  - Automatically treats `.pdf`, Office/EPUB documents (`.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.odg`, `.epub`), and archives (`.zip`, `.cbz`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.7z`, `.cbt`) as virtual folders across Hierarchical Treemap, Flat Treemap, Justified Grid, SIFT similarity search, deduplication, and deep-zoom inspection.
-  - Color-coded hierarchy headers with crisp pill badges (`DIR`, `PDF`, `DOCX`/`ODT`/`ODP`, `ZIP`/`TAR.GZ`/`7Z`) distinguish container types at a glance, while preserving nested subfolder trees inside archives.
-  - Built-in MIT C++17 PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, vendored BSD-3-Clause `JBIG2Decode`, `ASCIIHex`/`ASCII85`/`RunLength`, PNG/TIFF predictors, `/SMask` alpha compositing, PDF 1.5+ xref/object streams, empty-password permissions-only RC4/AES-128/AES-256 decryption, and optional BSD-2-Clause `libopenjp2` for `JPXDecode`), built-in MIT random-access ZIP/ZIP64 reader over `zlib`, and optional BSD-2-Clause `libarchive` with single-pass bounded extraction caching for sequential compressed archives — keeping PicExplore strictly free of GPL/AGPL dependencies.
-  - Prioritizes uncompressed images first, documents (PDFs and Office/EPUB files) second, and generic archives (`.zip`/`.cbz`, then sequential `.tar.*`/`.7z`) last in the background. Enabled by default with independent toggles in `View` (`Include Images Inside PDFs` / `Office Docs` / `Archives`) and CLI flags (`--no-pdfs`, `--no-office`, `--no-archives`, `--no-containers`).
+  - Automatically treats `.pdf`, modern Office/EPUB documents (`.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.odg`, `.epub`), optional LibreOffice-supported legacy documents (`.doc`, `.ppt`, `.xls`, `.rtf`, `.wpd`, `.pub`, `.vsd`, `.vsdx`, `.pages`, `.key`, `.numbers`, `.cdr`, `.sxw`, `.sxi`, `.sxc`, `.sxd`, `.abw`), and archives (`.zip`, `.cbz`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.7z`, `.cbt`) as virtual folders across Hierarchical Treemap, Flat Treemap, Justified Grid, SIFT similarity search, deduplication, and deep-zoom inspection.
+  - Color-coded hierarchy headers with crisp pill badges (`DIR`, `PDF`, `DOCX`/`ODT`/`DOC`/`PPT`/`XLS`/`RTF`, `ZIP`/`TAR.GZ`/`7Z`) distinguish container types at a glance, while preserving nested subfolder trees inside archives.
+  - Built-in MIT C++17 PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, vendored BSD-3-Clause `JBIG2Decode`, `ASCIIHex`/`ASCII85`/`RunLength`, PNG/TIFF predictors, `/SMask` alpha compositing, PDF 1.5+ xref/object streams, empty-password permissions-only RC4/AES-128/AES-256 decryption, and optional BSD-2-Clause `libopenjp2` for `JPXDecode`), built-in MIT random-access ZIP/ZIP64 reader over `zlib`, optional BSD-2-Clause `libarchive` with single-pass bounded extraction caching for sequential compressed archives, and an optional isolated persistent LibreOfficeKit helper (`picexplore-lok-helper`, dynamically loading system LibreOffice via MPL-2.0 headers with automatic idle shutdown and crash isolation) — keeping PicExplore strictly free of GPL/AGPL dependencies.
+  - Prioritizes uncompressed images first, documents (PDFs, Office/EPUB ZIPs, then legacy LibreOffice docs) second, and generic archives (`.zip`/`.cbz`, then sequential `.tar.*`/`.7z`) last in the background. Enabled by default with independent toggles in `View` (`Include Images Inside PDFs` / `Office Docs` / `Archives`) and CLI flags (`--no-pdfs`, `--no-office`, `--no-archives`, `--no-containers`).
   - Context menu actions for embedded container images include **Extract Image As...**, **Open Source PDF / Document / Archive**, and transparent temporary extraction for **Open in External Editor**; standalone files and embedded copies deduplicate byte-for-byte via XXH3-128 hashing.
 - **High-Performance LMDB Database**: Fast embedded LMDB storage (schema v4 with dedicated named sub-databases including a PDF container index cache) caches paths, hashes, versioned metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`sq128`, `sq64`), and resolution-tagged SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
 - **Live Directory Watching**: Automatically detects added, deleted, or modified files in real time (via `inotify` on Linux).
@@ -184,6 +184,7 @@ Options:
 | **TGA** | `.tga` | High-performance `stb_image` decoding |
 | **PDF (Embedded Images)** | `.pdf` | Built-in MIT PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, vendored BSD `JBIG2Decode`, optional `JPXDecode` via `libopenjp2`) with streaming row tiling |
 | **Office / EPUB** | `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.odg`, `.epub` | Built-in MIT random-access ZIP/ZIP64 reader over `zlib` with native format decoders and tiling |
+| **Legacy Office (Optional)** | `.doc`, `.ppt`, `.xls`, `.rtf`, `.wpd`, `.pub`, `.vsd`, `.pages`, `.key`, `.cdr`, `.sxw`, ... | Optional isolated persistent `picexplore-lok-helper` (runtime `dlopen` of system LibreOfficeKit) converting to cached ODF ZIP |
 | **Archives** | `.zip`, `.cbz`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.7z`, `.cbt` | Built-in MIT ZIP reader + optional BSD `libarchive` with single-pass bounded extraction cache |
 
 ---
@@ -212,9 +213,9 @@ Ensure you have CMake 3.12+, a C++17 compiler, and the required development libr
 sudo apt-get update
 sudo apt-get install cmake build-essential pkg-config \
     libfltk1.3-dev libjpeg-turbo8-dev libpng-dev \
-    libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev libarchive-dev
+    libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev libarchive-dev libreofficekit-dev
 ```
-*(Note: `libopenjp2-7-dev` and `libarchive-dev` are optional — they enable PDF JPEG2000/`JPXDecode` and `.tar.*`/`.7z` archive scanning respectively.)*
+*(Note: `libopenjp2-7-dev`, `libarchive-dev`, and `libreofficekit-dev` are all optional — they enable PDF `JPXDecode`, `.tar.*`/`.7z` archives, and the isolated `picexplore-lok-helper` for legacy `.doc`/`.ppt`/`.xls`/`.rtf`/`.vsd`/`.pub` documents respectively.)*
 
 **Fedora / RHEL:**
 ```bash
