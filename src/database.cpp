@@ -50,6 +50,7 @@ struct DatabaseEnvironment {
     MDB_dbi dbi_hashes = 0;
     MDB_dbi dbi_thumbs = 0;
     MDB_dbi dbi_sift = 0;
+    MDB_dbi dbi_containers = 0;
     std::mutex write_mutex;
 
     ~DatabaseEnvironment() {
@@ -62,6 +63,8 @@ namespace {
 constexpr uint32_t META_MAGIC = 0x4154454D; // 'META'
 constexpr uint32_t META_VERSION = 1;
 constexpr size_t META_WIRE_SIZE = 32;
+constexpr uint32_t PDFC_MAGIC = 0x43464450; // 'PDFC'
+constexpr uint32_t PDFC_VERSION = 1;
 
 std::mutex environment_mutex;
 std::unordered_map<std::string, std::weak_ptr<DatabaseEnvironment>> environments;
@@ -127,6 +130,101 @@ bool deserialize_metadata(const void* data, size_t size, ImageMetadata& out) {
     out.file_timestamp = read_le64(p + 16);
     out.orig_width = static_cast<int32_t>(read_le32(p + 24));
     out.orig_height = static_cast<int32_t>(read_le32(p + 28));
+    return true;
+}
+
+void append_le16(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+}
+
+void append_le32(std::vector<uint8_t>& buf, uint32_t v) {
+    uint8_t tmp[4];
+    write_le32(tmp, v);
+    buf.insert(buf.end(), tmp, tmp + 4);
+}
+
+void append_le64(std::vector<uint8_t>& buf, uint64_t v) {
+    uint8_t tmp[8];
+    write_le64(tmp, v);
+    buf.insert(buf.end(), tmp, tmp + 8);
+}
+
+void append_short_str(std::vector<uint8_t>& buf, const std::string& s) {
+    const uint16_t n = static_cast<uint16_t>(std::min<size_t>(s.size(), 65535));
+    append_le16(buf, n);
+    buf.insert(buf.end(), s.begin(), s.begin() + n);
+}
+
+bool read_short_str(const uint8_t* p, size_t size, size_t& off, std::string& out) {
+    if (off + 2 > size) return false;
+    const uint16_t n = static_cast<uint16_t>(p[off]) | (static_cast<uint16_t>(p[off + 1]) << 8);
+    off += 2;
+    if (off + n > size) return false;
+    out.assign(reinterpret_cast<const char*>(p + off), n);
+    off += n;
+    return true;
+}
+
+std::vector<uint8_t> serialize_pdf_container(const FileStamp& stamp,
+                                             const std::vector<PdfImageDescriptor>& images) {
+    std::vector<uint8_t> buf;
+    buf.reserve(56 + images.size() * 48);
+    append_le32(buf, PDFC_MAGIC);
+    append_le32(buf, PDFC_VERSION);
+    append_le64(buf, stamp.device);
+    append_le64(buf, stamp.inode);
+    append_le64(buf, stamp.size);
+    append_le64(buf, static_cast<uint64_t>(stamp.modified_ns));
+    append_le64(buf, static_cast<uint64_t>(stamp.changed_ns));
+    append_le32(buf, static_cast<uint32_t>(images.size()));
+    for (const auto& img : images) {
+        append_le32(buf, static_cast<uint32_t>(img.obj_num));
+        append_le32(buf, static_cast<uint32_t>(img.page));
+        append_le32(buf, static_cast<uint32_t>(img.width));
+        append_le32(buf, static_cast<uint32_t>(img.height));
+        append_le32(buf, static_cast<uint32_t>(img.bits_per_component));
+        append_le64(buf, img.encoded_size);
+        buf.push_back(img.has_smask ? 1 : 0);
+        append_short_str(buf, img.ext);
+        append_short_str(buf, img.filter);
+        append_short_str(buf, img.colorspace);
+    }
+    return buf;
+}
+
+bool deserialize_pdf_container(const void* data, size_t size, CachedPdfContainer& out) {
+    out = {};
+    if (!data || size < 52) return false;
+    const auto* p = static_cast<const uint8_t*>(data);
+    if (read_le32(p + 0) != PDFC_MAGIC || read_le32(p + 4) != PDFC_VERSION) return false;
+    size_t off = 8;
+    out.stamp.device = read_le64(p + off); off += 8;
+    out.stamp.inode = read_le64(p + off); off += 8;
+    out.stamp.size = read_le64(p + off); off += 8;
+    out.stamp.modified_ns = static_cast<int64_t>(read_le64(p + off)); off += 8;
+    out.stamp.changed_ns = static_cast<int64_t>(read_le64(p + off)); off += 8;
+    out.stamp.valid = true;
+    const uint32_t count = read_le32(p + off); off += 4;
+    if (count > 200000) return false;
+    out.images.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (off + 29 > size) return false;
+        PdfImageDescriptor d;
+        d.obj_num = static_cast<int>(read_le32(p + off)); off += 4;
+        d.page = static_cast<int>(read_le32(p + off)); off += 4;
+        d.width = static_cast<int>(read_le32(p + off)); off += 4;
+        d.height = static_cast<int>(read_le32(p + off)); off += 4;
+        d.bits_per_component = static_cast<int>(read_le32(p + off)); off += 4;
+        d.encoded_size = read_le64(p + off); off += 8;
+        d.has_smask = (p[off++] & 1) != 0;
+        if (!read_short_str(p, size, off, d.ext) ||
+            !read_short_str(p, size, off, d.filter) ||
+            !read_short_str(p, size, off, d.colorspace)) {
+            return false;
+        }
+        out.images.push_back(std::move(d));
+    }
     return true;
 }
 
@@ -256,12 +354,13 @@ bool initialize_schema(DatabaseEnvironment& env) {
     {
         MDB_txn* read_txn = nullptr;
         if (mdb_txn_begin(env.env, nullptr, MDB_RDONLY, &read_txn) == 0) {
-            MDB_dbi meta = 0, files = 0, hashes = 0, thumbs = 0, sift = 0;
+            MDB_dbi meta = 0, files = 0, hashes = 0, thumbs = 0, sift = 0, containers = 0;
             bool ok = (mdb_dbi_open(read_txn, "meta", 0, &meta) == 0 &&
                        mdb_dbi_open(read_txn, "files", 0, &files) == 0 &&
                        mdb_dbi_open(read_txn, "hashes", 0, &hashes) == 0 &&
                        mdb_dbi_open(read_txn, "thumbs", 0, &thumbs) == 0 &&
-                       mdb_dbi_open(read_txn, "sift", 0, &sift) == 0);
+                       mdb_dbi_open(read_txn, "sift", 0, &sift) == 0 &&
+                       mdb_dbi_open(read_txn, "containers", 0, &containers) == 0);
             if (ok) {
                 MDB_val v{};
                 if (mdb_get_val(read_txn, meta, "schema_version", v) &&
@@ -272,6 +371,7 @@ bool initialize_schema(DatabaseEnvironment& env) {
                     env.dbi_hashes = hashes;
                     env.dbi_thumbs = thumbs;
                     env.dbi_sift = sift;
+                    env.dbi_containers = containers;
                     return true;
                 }
             }
@@ -312,7 +412,8 @@ bool initialize_schema(DatabaseEnvironment& env) {
         mdb_dbi_open(txn, "files", MDB_CREATE, &env.dbi_files) != 0 ||
         mdb_dbi_open(txn, "hashes", MDB_CREATE, &env.dbi_hashes) != 0 ||
         mdb_dbi_open(txn, "thumbs", MDB_CREATE, &env.dbi_thumbs) != 0 ||
-        mdb_dbi_open(txn, "sift", MDB_CREATE, &env.dbi_sift) != 0) {
+        mdb_dbi_open(txn, "sift", MDB_CREATE, &env.dbi_sift) != 0 ||
+        mdb_dbi_open(txn, "containers", MDB_CREATE, &env.dbi_containers) != 0) {
         return abort_and_fail();
     }
 
@@ -567,6 +668,27 @@ bool DatabaseManager::WriteTransaction::delete_hash_data(const std::string& hash
            delete_prefix(env_->dbi_sift, prefix);
 }
 
+bool DatabaseManager::WriteTransaction::store_pdf_container(const std::string& pdf_path,
+                                                            const FileStamp& stamp,
+                                                            const std::vector<PdfImageDescriptor>& images) {
+    if (!txn_ || !env_ || pdf_path.empty() || !stamp.valid) return false;
+    auto bytes = serialize_pdf_container(stamp, images);
+    return put_bytes(env_->dbi_containers, pdf_path, bytes.data(), bytes.size());
+}
+
+bool DatabaseManager::WriteTransaction::delete_pdf_container(const std::string& pdf_path) {
+    if (!txn_ || !env_ || pdf_path.empty()) return false;
+    return del_key(env_->dbi_containers, pdf_path);
+}
+
+bool DatabaseManager::WriteTransaction::get_pdf_container(const std::string& pdf_path,
+                                                          CachedPdfContainer& out) const {
+    if (!txn_ || !env_ || pdf_path.empty()) return false;
+    MDB_val v{};
+    if (!mdb_get_val(txn_, env_->dbi_containers, pdf_path, v)) return false;
+    return deserialize_pdf_container(v.mv_data, v.mv_size, out);
+}
+
 // -----------------------------------------------------------------------------
 // DatabaseManager Implementation
 // -----------------------------------------------------------------------------
@@ -813,6 +935,21 @@ bool DatabaseManager::remove_path_for_hash(const std::string& hash, const std::s
     return tx && tx.remove_path_for_hash(hash, filepath) && tx.commit();
 }
 
+bool DatabaseManager::get_pdf_container(const std::string& pdf_path, CachedPdfContainer& out) const {
+    if (!is_open_ || !environment_ || pdf_path.empty()) return false;
+    ReadTransaction read(environment_->env);
+    if (!read.txn) return false;
+    MDB_val v{};
+    if (!mdb_get_val(read.txn, environment_->dbi_containers, pdf_path, v)) return false;
+    return deserialize_pdf_container(v.mv_data, v.mv_size, out);
+}
+
+bool DatabaseManager::store_pdf_container(const std::string& pdf_path, const FileStamp& stamp,
+                                          const std::vector<PdfImageDescriptor>& images) {
+    WriteTransaction tx(*this);
+    return tx && tx.store_pdf_container(pdf_path, stamp, images) && tx.commit();
+}
+
 bool DatabaseManager::store_sift_features(const std::string& hash, int resolution, const SiftFeatureData& data) {
     if (!is_open_ || hash.empty() || resolution <= 0) return false;
     WriteTransaction tx(*this);
@@ -920,7 +1057,7 @@ bool DatabaseManager::process_image_file(const std::string& filepath,
         meta_task.type = WriteTask::STORE_METADATA;
         meta_task.hash = hash_str;
         meta_task.meta = ImageMetadata{
-            before.size,
+            decoded.source.encoded_size > 0 ? decoded.source.encoded_size : before.size,
             static_cast<uint64_t>(before.modified_ns / 1000000000),
             decoded.source.width,
             decoded.source.height
@@ -1119,13 +1256,17 @@ void DatabaseManager::writer_thread(moodycamel::ConcurrentQueue<WriteTask>& writ
 }
 
 int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer& timer,
-                                             StatusReporter& reporter, int num_threads, bool recursive) {
+                                             StatusReporter& reporter, int num_threads, bool recursive,
+                                             bool include_pdfs) {
     if (!is_open_) return -1;
 
     timer.start("Directory Scanning");
     reporter.update_status("Scanning directory for images...");
 
     std::vector<std::string> image_files;
+    auto accepts = [&](const std::string& path) {
+        return !is_cache_or_db_path(path) && (is_image_file(path) || (include_pdfs && is_pdf_file(path)));
+    };
     try {
         if (recursive) {
             fs::recursive_directory_iterator it(directory, fs::directory_options::skip_permission_denied), end;
@@ -1136,7 +1277,7 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
                 if (entry.is_directory(ec)) {
                     if (is_cache_or_db_path(path)) it.disable_recursion_pending();
                 } else if (entry.is_regular_file(ec)) {
-                    if (!is_cache_or_db_path(path) && is_image_file(path)) {
+                    if (accepts(path)) {
                         image_files.push_back(std::move(path));
                     }
                 }
@@ -1148,7 +1289,7 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
                 const auto& entry = *it;
                 std::string path = normalize_path(entry.path().string());
                 std::error_code ec;
-                if (entry.is_regular_file(ec) && !is_cache_or_db_path(path) && is_image_file(path)) {
+                if (entry.is_regular_file(ec) && accepts(path)) {
                     image_files.push_back(std::move(path));
                 }
                 it.increment(ec);
@@ -1159,12 +1300,38 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
     }
 
     timer.stop("Directory Scanning");
-    return scan_files_parallel(image_files, timer, reporter, num_threads);
+    return scan_files_parallel(image_files, timer, reporter, num_threads, include_pdfs);
 }
 
-int DatabaseManager::scan_files_parallel(const std::vector<std::string>& image_files, Timer& timer,
-                                         StatusReporter& reporter, int num_threads) {
+int DatabaseManager::scan_files_parallel(const std::vector<std::string>& input_files, Timer& timer,
+                                         StatusReporter& reporter, int num_threads, bool include_pdfs) {
     if (!is_open_) return -1;
+
+    // Expand any PDF container paths into their embedded virtual image paths (using dbi_containers cache).
+    std::vector<std::string> image_files;
+    image_files.reserve(input_files.size());
+    for (const auto& raw_path : input_files) {
+        std::string norm = normalize_path(raw_path);
+        if (is_pdf_file(norm)) {
+            if (!include_pdfs) continue;
+            FileStamp st;
+            if (!read_file_stamp(norm, st)) continue;
+            CachedPdfContainer cached;
+            std::vector<PdfImageDescriptor> descs;
+            if (get_pdf_container(norm, cached) && cached.stamp == st) {
+                descs = std::move(cached.images);
+            } else {
+                if (default_pdf_image_provider().list_images(norm, descs, 64)) {
+                    store_pdf_container(norm, st, descs);
+                }
+            }
+            for (const auto& d : descs) {
+                image_files.push_back(make_virtual_pdf_path(norm, d.page, d.obj_num, d.ext));
+            }
+        } else {
+            image_files.push_back(std::move(norm));
+        }
+    }
 
     if (num_threads <= 0) {
         num_threads = static_cast<int>(WorkPermit::limit());
@@ -1302,11 +1469,32 @@ int DatabaseManager::garbage_collect(const std::string& tile_cache_dir,
                     const bool mapped_here = tx.get_hash_for_path(path, mapped) && mapped == hash;
                     if (!mapped.empty() && mapped != hash) continue;
 
-                    std::error_code ec;
-                    const auto status = fs::status(path, ec);
-                    const bool missing = ec == std::errc::no_such_file_or_directory ||
-                                         ec == std::errc::not_a_directory ||
-                                         (!ec && !fs::exists(status));
+                    const auto vp = parse_virtual_image_path(path);
+                    bool missing = false;
+                    if (vp.is_virtual) {
+                        FileStamp pdf_stamp;
+                        if (!read_file_stamp(vp.container_path, pdf_stamp)) {
+                            missing = true;
+                        } else {
+                            CachedPdfContainer cached;
+                            if (tx.get_pdf_container(vp.container_path, cached) && cached.stamp == pdf_stamp) {
+                                bool found_obj = false;
+                                for (const auto& d : cached.images) {
+                                    if (d.obj_num == vp.obj_num) { found_obj = true; break; }
+                                }
+                                missing = !found_obj;
+                            } else {
+                                PdfImageDescriptor desc;
+                                missing = !default_pdf_image_provider().probe_image(vp.container_path, vp.obj_num, desc);
+                            }
+                        }
+                    } else {
+                        std::error_code ec;
+                        const auto status = fs::status(path, ec);
+                        missing = ec == std::errc::no_such_file_or_directory ||
+                                  ec == std::errc::not_a_directory ||
+                                  (!ec && !fs::exists(status));
+                    }
                     if (missing) {
                         if (mapped_here && !tx.remove_file_record(path)) return -1;
                     } else {
@@ -1337,6 +1525,40 @@ int DatabaseManager::garbage_collect(const std::string& tile_cache_dir,
         }
 
         idx = batch_end;
+    }
+
+    // Also prune stale PDF container index records whose backing .pdf file no longer exists.
+    if (!(stop_flag && stop_flag->load())) {
+        std::vector<std::string> stale_containers;
+        {
+            ReadTransaction read(environment_->env);
+            if (read.txn) {
+                MDB_cursor* cursor = nullptr;
+                if (mdb_cursor_open(read.txn, environment_->dbi_containers, &cursor) == 0) {
+                    MDB_val k{}, v{};
+                    int rc = mdb_cursor_get(cursor, &k, &v, MDB_FIRST);
+                    while (rc == 0) {
+                        if (stop_flag && stop_flag->load()) break;
+                        std::string pdf_path(static_cast<const char*>(k.mv_data), k.mv_size);
+                        FileStamp st;
+                        if (!read_file_stamp(pdf_path, st)) {
+                            stale_containers.push_back(std::move(pdf_path));
+                        }
+                        rc = mdb_cursor_get(cursor, &k, &v, MDB_NEXT);
+                    }
+                    mdb_cursor_close(cursor);
+                }
+            }
+        }
+        if (!stale_containers.empty()) {
+            WriteTransaction tx(*this);
+            if (tx) {
+                for (const auto& pdf_path : stale_containers) {
+                    tx.delete_pdf_container(pdf_path);
+                }
+                tx.commit();
+            }
+        }
     }
 
     if (progress_cb) progress_cb(checked, total, pruned);

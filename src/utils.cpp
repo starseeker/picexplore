@@ -24,6 +24,7 @@
 
 #include "utils.h"
 #include "platform.h"
+#include "pdf_image_provider.h"
 #include "work_budget.h"
 #include <thread>
 #include <mutex>
@@ -263,7 +264,96 @@ bool decode_jpeg_memory(const uint8_t* jpeg_data, size_t jpeg_size, std::vector<
     return true;
 }
 
+bool is_pdf_file(const std::string& filepath) {
+    std::string_view p(filepath);
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.remove_suffix(1);
+    if (p.size() < 4) return false;
+    size_t dot = p.find_last_of('.');
+    if (dot == std::string_view::npos || p.size() - dot != 4) return false;
+    size_t slash = p.find_last_of("/\\");
+    if (slash != std::string_view::npos && dot < slash) return false;
+    return std::tolower(static_cast<unsigned char>(p[dot + 1])) == 'p' &&
+           std::tolower(static_cast<unsigned char>(p[dot + 2])) == 'd' &&
+           std::tolower(static_cast<unsigned char>(p[dot + 3])) == 'f';
+}
+
+std::string make_virtual_pdf_path(const std::string& pdf_path, int page, int obj_num, const std::string& ext) {
+    std::string base = pdf_path;
+    while (base.size() > 1 && (base.back() == '/' || base.back() == '\\')) {
+        base.pop_back();
+    }
+    std::string clean_ext;
+    for (char c : ext) {
+        if (std::isalnum(static_cast<unsigned char>(c))) {
+            clean_ext.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+    }
+    if (clean_ext.empty()) clean_ext = "png";
+    char leaf[96];
+    snprintf(leaf, sizeof(leaf), "/p%04d_obj%04d.%s",
+             std::max(0, page), std::max(0, obj_num), clean_ext.c_str());
+    return base + leaf;
+}
+
+VirtualImagePath parse_virtual_image_path(const std::string& filepath) {
+    VirtualImagePath out;
+    std::string_view sv(filepath);
+    size_t slash = sv.find_last_of("/\\");
+    if (slash == std::string_view::npos || slash < 4 || slash + 1 >= sv.size()) return out;
+
+    std::string_view parent = sv.substr(0, slash);
+    if (parent.size() < 4 ||
+        parent[parent.size() - 4] != '.' ||
+        std::tolower(static_cast<unsigned char>(parent[parent.size() - 3])) != 'p' ||
+        std::tolower(static_cast<unsigned char>(parent[parent.size() - 2])) != 'd' ||
+        std::tolower(static_cast<unsigned char>(parent[parent.size() - 1])) != 'f') {
+        return out;
+    }
+
+    std::string_view leaf = sv.substr(slash + 1);
+    if (leaf.size() < 9 || leaf[0] != 'p') return out;
+    size_t pos = 1;
+    int page = 0;
+    size_t page_digits = 0;
+    while (pos < leaf.size() && std::isdigit(static_cast<unsigned char>(leaf[pos]))) {
+        if (page_digits > 8) return out;
+        page = page * 10 + (leaf[pos] - '0');
+        ++pos;
+        ++page_digits;
+    }
+    if (page_digits == 0 || pos + 4 >= leaf.size() || leaf.compare(pos, 4, "_obj") != 0) return out;
+    pos += 4;
+
+    int obj_num = 0;
+    size_t obj_digits = 0;
+    while (pos < leaf.size() && std::isdigit(static_cast<unsigned char>(leaf[pos]))) {
+        if (obj_digits > 9) return out;
+        obj_num = obj_num * 10 + (leaf[pos] - '0');
+        ++pos;
+        ++obj_digits;
+    }
+    if (obj_digits == 0 || obj_num <= 0 || pos >= leaf.size() || leaf[pos] != '.') return out;
+    ++pos;
+
+    std::string_view ext = leaf.substr(pos);
+    if (ext.empty() || ext.size() > 8) return out;
+    std::string lower_ext;
+    lower_ext.reserve(ext.size());
+    for (char c : ext) {
+        if (!std::isalnum(static_cast<unsigned char>(c))) return out;
+        lower_ext.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+
+    out.is_virtual = true;
+    out.container_path.assign(parent.data(), parent.size());
+    out.page = page;
+    out.obj_num = obj_num;
+    out.ext = std::move(lower_ext);
+    return out;
+}
+
 bool is_image_file(const std::string& filepath) {
+    if (parse_virtual_image_path(filepath).is_virtual) return true;
     std::string_view p(filepath);
     size_t dot = p.find_last_of('.');
     if (dot == std::string_view::npos) return false;
@@ -712,6 +802,11 @@ bool load_png_file(const std::string& filepath, int target_w, int target_h, std:
 
 bool compute_file_hash(const std::string& filepath, std::string& hash_out, const std::atomic<bool>* cancelled) {
     hash_out.clear();
+    const auto vp = parse_virtual_image_path(filepath);
+    if (vp.is_virtual) {
+        return default_pdf_image_provider().compute_image_hash(vp.container_path, vp.obj_num, hash_out, cancelled);
+    }
+
     FILE* fp = fopen(filepath.c_str(), "rb");
     if (!fp) return false;
 
@@ -755,8 +850,10 @@ bool compute_file_hash(const std::string& filepath, std::string& hash_out, const
 
 bool read_file_stamp(const std::string& path, FileStamp& stamp) {
     stamp = {};
+    const auto vp = parse_virtual_image_path(path);
+    const std::string& target = vp.is_virtual ? vp.container_path : path;
     struct stat info{};
-    if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return false;
+    if (stat(target.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return false;
     stamp.device = info.st_dev;
     stamp.inode = info.st_ino;
     stamp.size = info.st_size;
@@ -925,6 +1022,23 @@ bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, s
 
 ImageProbe probe_image(const std::string& path) {
     ImageProbe result;
+    const auto vp = parse_virtual_image_path(path);
+    if (vp.is_virtual) {
+        PdfImageDescriptor desc;
+        if (default_pdf_image_provider().probe_image(vp.container_path, vp.obj_num, desc) &&
+            desc.width > 0 && desc.height > 0 && desc.width <= 1000000 && desc.height <= 1000000) {
+            result.format = (desc.ext == "jpg") ? ImageFormat::JPEG : ImageFormat::OTHER;
+            result.width = desc.width;
+            result.height = desc.height;
+            result.orientation = 1;
+            result.encoded_size = desc.encoded_size;
+            result.supports_tiles = false;
+        } else {
+            result.error = "Cannot identify embedded PDF image: " + path;
+        }
+        return result;
+    }
+
     std::ifstream file(path, std::ios::binary);
     unsigned char header[64]{};
     file.read(reinterpret_cast<char*>(header), sizeof(header));
@@ -1001,6 +1115,65 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     result.source = probe_image(path);
     if (!result.source) { result.error = result.source.error; return result; }
     const auto& source = result.source;
+    const auto vp = parse_virtual_image_path(path);
+    if (vp.is_virtual) {
+        const uint64_t pixels = uint64_t(source.width) * source.height;
+        const bool scaled = max_w > 0 && max_h > 0;
+        if ((!scaled && pixels > 64000000) || (source.format != ImageFormat::JPEG && pixels > 32000000)) {
+            result.status = DecodeStatus::TOO_LARGE;
+            result.error = "This embedded PDF image exceeds the decoder memory limit; a smaller copy is required.";
+            return result;
+        }
+        uint64_t estimate = pixels * 6 + 1024 * 1024;
+        if (source.format == ImageFormat::JPEG && scaled) {
+            unsigned scale = 1;
+            while (scale < 8 && source.width / (scale * 2) >= unsigned(max_w) &&
+                   source.height / (scale * 2) >= unsigned(max_h)) scale *= 2;
+            estimate = pixels / (scale * scale) * 6 + 1024 * 1024;
+        }
+        WorkPermit work(cancelled);
+        if (!work) { result.status = DecodeStatus::CANCELLED; return result; }
+        auto memory = ByteBudget::decode().acquire(estimate, cancelled);
+        if (!memory) {
+            result.status = stopped() ? DecodeStatus::CANCELLED : DecodeStatus::TOO_LARGE;
+            result.error = "Image decoding exceeds the shared memory budget.";
+            return result;
+        }
+        try {
+            PdfDecodedImage pdf_dec = default_pdf_image_provider().decode_image(
+                vp.container_path, vp.obj_num, max_w, max_h, cancelled);
+            bool ok = static_cast<bool>(pdf_dec);
+            if (ok) {
+                result.rgb = std::move(pdf_dec.rgb);
+                result.width = pdf_dec.width;
+                result.height = pdf_dec.height;
+                if (scaled && (result.width > max_w || result.height > max_h)) {
+                    const double scale = std::min(double(max_w) / result.width, double(max_h) / result.height);
+                    const int w = std::max(1, int(result.width * scale));
+                    const int h = std::max(1, int(result.height * scale));
+                    std::vector<uint8_t> resized(size_t(w) * h * 3);
+                    ok = stbir_resize_uint8_linear(result.rgb.data(), result.width, result.height, 0,
+                                                   resized.data(), w, h, 0, STBIR_RGB) != nullptr;
+                    result.rgb = std::move(resized);
+                    result.width = w;
+                    result.height = h;
+                }
+            }
+            if (stopped()) result.status = DecodeStatus::CANCELLED;
+            else if (!read_file_stamp(path, after) || before != after) result.status = DecodeStatus::SOURCE_CHANGED;
+            else if (ok && result.width > 0 && result.height > 0 &&
+                     result.rgb.size() == size_t(result.width) * result.height * 3)
+                result.status = DecodeStatus::READY;
+            if (!result) {
+                result.rgb.clear();
+                result.error = result.status == DecodeStatus::SOURCE_CHANGED
+                    ? "PDF changed while image was being decoded; retry."
+                    : "Cannot decode embedded PDF image " + path;
+            }
+        } catch (const std::exception& e) { result.rgb.clear(); result.error = e.what(); }
+        return result;
+    }
+
     const uint64_t pixels = uint64_t(source.width) * source.height;
     const bool scaled = max_w > 0 && max_h > 0;
     // PNG can stream rows and JPEG/WebP support native reduction. Other decoders
@@ -1260,6 +1433,20 @@ bool launch_external_editor(const std::string& command_str, const std::string& f
     return true;
 }
 
+bool open_with_system_default(const std::string& filepath, std::string* error_out) {
+    if (filepath.empty()) {
+        if (error_out) *error_out = "No file path specified.";
+        return false;
+    }
+#if defined(__APPLE__)
+    return launch_external_editor("open", filepath, error_out);
+#elif defined(_WIN32)
+    return launch_external_editor("cmd /c start \"\"", filepath, error_out);
+#else
+    return launch_external_editor("xdg-open", filepath, error_out);
+#endif
+}
+
 #include <glob.h>
 #include <fnmatch.h>
 #include <unordered_set>
@@ -1269,11 +1456,14 @@ bool has_glob_chars(const std::string& s) {
     return s.find_first_of("*?[{") != std::string::npos;
 }
 
-void collect_directory_images(const std::string& dir, bool recursive,
+void collect_directory_images(const std::string& dir, bool recursive, bool include_pdfs,
                               std::vector<std::string>& out,
                               std::unordered_set<std::string>& seen) {
     namespace fs = std::filesystem;
     std::error_code ec;
+    auto accepts = [&](const std::string& p) {
+        return !is_cache_or_db_path(p) && (is_image_file(p) || (include_pdfs && is_pdf_file(p)));
+    };
     if (recursive) {
         fs::recursive_directory_iterator it(dir, fs::directory_options::none, ec), end;
         while (it != end && !ec) {
@@ -1285,7 +1475,7 @@ void collect_directory_images(const std::string& dir, bool recursive,
                     it.disable_recursion_pending();
                 }
             } else if (entry.is_regular_file(type_ec)) {
-                if (!is_cache_or_db_path(p) && is_image_file(p)) {
+                if (accepts(p)) {
                     std::string norm = normalize_path(p);
                     if (seen.insert(norm).second) out.push_back(norm);
                 }
@@ -1298,7 +1488,7 @@ void collect_directory_images(const std::string& dir, bool recursive,
             const auto& entry = *it;
             std::string p = entry.path().lexically_normal().string();
             std::error_code type_ec;
-            if (entry.is_regular_file(type_ec) && !is_cache_or_db_path(p) && is_image_file(p)) {
+            if (entry.is_regular_file(type_ec) && accepts(p)) {
                 std::string norm = normalize_path(p);
                 if (seen.insert(norm).second) out.push_back(norm);
             }
@@ -1371,10 +1561,12 @@ std::string common_parent_directory(const std::vector<std::string>& files) {
 
 InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
                                      bool no_recurse,
-                                     const std::string& fallback_directory) {
+                                     const std::string& fallback_directory,
+                                     bool include_pdfs) {
     namespace fs = std::filesystem;
     InputSelection sel;
     sel.recursive = !no_recurse;
+    sel.include_pdfs = include_pdfs;
 
     if (raw_inputs.empty()) {
         sel.explicit_selection = false;
@@ -1399,18 +1591,21 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
 
     sel.explicit_selection = true;
     std::unordered_set<std::string> seen;
+    auto accepts_file = [&](const std::string& p) {
+        return !is_cache_or_db_path(p) && (is_image_file(p) || (include_pdfs && is_pdf_file(p)));
+    };
 
     for (const auto& arg : raw_inputs) {
         std::error_code ec;
         // Always check literal path existence first so paths with '[' or '{' open directly.
         if (fs::exists(arg, ec)) {
             if (fs::is_regular_file(arg, ec)) {
-                if (is_image_file(arg) && !is_cache_or_db_path(arg)) {
+                if (accepts_file(arg)) {
                     std::string norm = normalize_path(arg);
                     if (seen.insert(norm).second) sel.files.push_back(norm);
                 }
             } else if (fs::is_directory(arg, ec)) {
-                collect_directory_images(normalize_path(arg), !no_recurse, sel.files, seen);
+                collect_directory_images(normalize_path(arg), !no_recurse, include_pdfs, sel.files, seen);
             }
         } else {
             std::vector<std::string> matches;
@@ -1422,12 +1617,12 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
             for (const auto& m : matches) {
                 std::error_code mec;
                 if (fs::is_regular_file(m, mec)) {
-                    if (is_image_file(m) && !is_cache_or_db_path(m)) {
+                    if (accepts_file(m)) {
                         std::string norm = normalize_path(m);
                         if (seen.insert(norm).second) sel.files.push_back(norm);
                     }
                 } else if (fs::is_directory(m, mec)) {
-                    collect_directory_images(normalize_path(m), !no_recurse, sel.files, seen);
+                    collect_directory_images(normalize_path(m), !no_recurse, include_pdfs, sel.files, seen);
                 }
             }
         }

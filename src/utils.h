@@ -95,6 +95,20 @@ std::vector<uint8_t> encode_jpeg(const unsigned char* rgb_data, int width, int h
 bool decode_jpeg_memory(const uint8_t* jpeg_data, size_t jpeg_size, std::vector<uint8_t>& rgb_data,
                         int& width, int& height, bool fast = false);
 bool is_image_file(const std::string& filepath);
+bool is_pdf_file(const std::string& filepath);
+
+// Virtual path addressing an embedded image inside a PDF container:
+//   <normalized_pdf_path>/p0001_obj0042.jpg
+struct VirtualImagePath {
+    bool is_virtual = false;
+    std::string container_path;
+    int page = 0;
+    int obj_num = 0;
+    std::string ext;
+};
+std::string make_virtual_pdf_path(const std::string& pdf_path, int page, int obj_num, const std::string& ext);
+VirtualImagePath parse_virtual_image_path(const std::string& filepath);
+
 std::string get_picexplore_cache_dir(bool create_if_missing = false);
 bool is_cache_or_db_path(const std::string& path, const std::string& db_path = "");
 bool get_image_info(const std::string& filepath, int* width, int* height);
@@ -117,6 +131,7 @@ enum class ImageFormat { UNKNOWN, JPEG, PNG, WEBP, TIFF, OTHER };
 struct ImageProbe {
     ImageFormat format = ImageFormat::UNKNOWN;
     int width = 0, height = 0, orientation = 1;
+    uint64_t encoded_size = 0; // Optional stream size for embedded container images (0 = use file size)
     bool supports_tiles = false;
     std::string error;
     explicit operator bool() const { return width > 0 && height > 0 && error.empty(); }
@@ -145,14 +160,17 @@ bool find_executable_in_path(const std::string& exe_name);
 std::vector<ExternalEditorInfo> detect_external_editors(const std::string& custom_editor = "");
 std::vector<std::string> split_command_args(const std::string& command_str, const std::string& filepath);
 bool launch_external_editor(const std::string& command_str, const std::string& filepath, std::string* error_out = nullptr);
+bool open_with_system_default(const std::string& filepath, std::string* error_out = nullptr);
 
 struct InputSelection {
     std::string root_directory;
     bool recursive = true;
+    bool include_pdfs = true;
     bool explicit_selection = false;
     std::vector<std::string> files;
     std::string error;
 };
 InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
                                      bool no_recurse,
-                                     const std::string& fallback_directory = "");
+                                     const std::string& fallback_directory = "",
+                                     bool include_pdfs = true);
