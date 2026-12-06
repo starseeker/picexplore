@@ -72,6 +72,7 @@ set(LMDB_DIR ${CMAKE_SOURCE_DIR}/third_party/lmdb/libraries/liblmdb)
 set(CXXOPTS_DIR ${CMAKE_SOURCE_DIR}/third_party/cxxopts)
 set(CONCURRENTQUEUE_DIR ${CMAKE_SOURCE_DIR}/third_party/concurrentqueue)
 set(VLSIFT_DIR ${CMAKE_SOURCE_DIR}/third_party/vlsift)
+set(JBIG2_DIR ${CMAKE_SOURCE_DIR}/third_party/jbig2)
 
 # xxHash - compile the source
 add_library(xxhash STATIC ${XXHASH_DIR}/xxhash.c)
@@ -86,12 +87,28 @@ target_compile_definitions(lmdb PRIVATE MDB_MAXKEYSIZE=511)
 add_library(picexplore_third_party STATIC
     third_party/TinyEXIF.cpp
     third_party/vlsift/vl_sift.cpp
+    third_party/jbig2/jbig2/JBig2_ArithIntDecoder.cpp
+    third_party/jbig2/jbig2/JBig2_Context.cpp
+    third_party/jbig2/jbig2/JBig2_GeneralDecoder.cpp
+    third_party/jbig2/jbig2/JBig2_HuffmanDecoder.cpp
+    third_party/jbig2/jbig2/JBig2_HuffmanTable.cpp
+    third_party/jbig2/jbig2/JBig2_Image.cpp
+    third_party/jbig2/jbig2/JBig2_Object.cpp
+    third_party/jbig2/jbig2/JBig2_PatternDict.cpp
+    third_party/jbig2/jbig2/JBig2_Segment.cpp
+    third_party/jbig2/jbig2/JBig2_SymbolDict.cpp
+    third_party/jbig2/support/fx_codec_fax.cpp
+    third_party/jbig2/support/module.cpp
 )
 target_include_directories(picexplore_third_party PUBLIC
     ${CMAKE_SOURCE_DIR}/third_party
     ${VLSIFT_DIR}
+    ${JBIG2_DIR}
 )
-target_compile_definitions(picexplore_third_party PUBLIC TINYEXIF_NO_XMP_SUPPORT)
+target_compile_definitions(picexplore_third_party PUBLIC
+    TINYEXIF_NO_XMP_SUPPORT
+    PICEXPLORE_HAVE_JBIG2=1
+)
 target_compile_options(picexplore_third_party PRIVATE -g -O2)
 
 # Platform-specific core sources (macOS/Linux share POSIX; Windows drops in platform_win32.cpp)
@@ -124,6 +141,7 @@ target_include_directories(picexplore_core SYSTEM PUBLIC
     ${CXXOPTS_DIR}/include
     ${CONCURRENTQUEUE_DIR}
     ${VLSIFT_DIR}
+    ${JBIG2_DIR}
     ${CMAKE_SOURCE_DIR}/third_party
     ${JPEG_INCLUDE_DIRS}
     ${PNG_INCLUDE_DIRS}
