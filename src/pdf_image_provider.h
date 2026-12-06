@@ -1,0 +1,88 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct PdfImageDescriptor {
+    int page = 0;            // 1-based page number of first occurrence
+    int obj_num = 0;         // PDF indirect object number
+    int width = 0;
+    int height = 0;
+    int bits_per_component = 8;
+    uint64_t encoded_size = 0; // Compressed stream byte length inside PDF
+    std::string filter;      // Primary codec filter (e.g. "DCTDecode", "FlateDecode", "CCITTFaxDecode", "JPXDecode")
+    std::string colorspace;  // e.g. "DeviceRGB", "DeviceGray", "DeviceCMYK", "Indexed", "ICCBased"
+    std::string ext;         // Preferred virtual extension ("jpg", "jp2", "png")
+    bool has_smask = false;
+};
+
+struct PdfDecodedImage {
+    std::vector<uint8_t> rgb;
+    int width = 0;
+    int height = 0;
+    int orig_width = 0;
+    int orig_height = 0;
+    std::string error;
+    explicit operator bool() const { return !rgb.empty() && width > 0 && height > 0 && error.empty(); }
+};
+
+struct PdfExtractedImage {
+    std::vector<uint8_t> bytes; // Native compressed bytes (JPEG/JP2) or PNG-encoded bytes
+    std::string ext;            // "jpg", "jp2", or "png"
+    bool is_native = false;     // true if lossless raw stream (DCTDecode/JPXDecode)
+    int width = 0;
+    int height = 0;
+    std::string error;
+    explicit operator bool() const { return !bytes.empty() && error.empty(); }
+};
+
+// Abstract provider for enumerating and decoding raster images embedded in PDFs.
+// The default implementation is PicExplore's built-in MIT C++17 PDF XObject reader
+// (using zlib, libjpeg-turbo, libtiff for CCITT G3/G4, and optional BSD libopenjp2).
+// Alternative permissive backends (e.g. Apache-2.0 PDFium or libqpdf) can plug in here.
+class PdfImageProvider {
+public:
+    static constexpr int DEFAULT_MIN_DIM = 64;
+
+    virtual ~PdfImageProvider() = default;
+
+    // Fast metadata-only enumeration of embedded raster images in a PDF.
+    // Does not decompress pixel streams. Filters out /ImageMask, /SMask,
+    // repeated XObject object numbers, and tiny artifacts below min_dim.
+    virtual bool list_images(const std::string& pdf_path,
+                             std::vector<PdfImageDescriptor>& out_images,
+                             int min_dim = DEFAULT_MIN_DIM,
+                             std::string* error_out = nullptr) const = 0;
+
+    // Look up metadata for a single image object inside a PDF.
+    virtual bool probe_image(const std::string& pdf_path,
+                             int obj_num,
+                             PdfImageDescriptor& out_desc) const = 0;
+
+    // Decode a specific embedded image object to 8-bit RGB, optionally downscaling
+    // toward target_w x target_h (0, 0 = full native resolution).
+    virtual PdfDecodedImage decode_image(const std::string& pdf_path,
+                                         int obj_num,
+                                         int target_w = 0,
+                                         int target_h = 0,
+                                         const std::atomic<bool>* cancelled = nullptr) const = 0;
+
+    // Extract native encoded bytes (JPEG for DCTDecode, JP2 for JPXDecode) or
+    // PNG-encoded RGB bytes for saving/external editing/content hashing.
+    virtual PdfExtractedImage extract_image(const std::string& pdf_path,
+                                            int obj_num,
+                                            const std::atomic<bool>* cancelled = nullptr) const = 0;
+
+    // Compute a content hash for an embedded image. For native JPEG/JP2 streams,
+    // hashes the exact embedded compressed bytes so standalone copies match!
+    virtual bool compute_image_hash(const std::string& pdf_path,
+                                    int obj_num,
+                                    std::string& hash_out,
+                                    const std::atomic<bool>* cancelled = nullptr) const = 0;
+};
+
+// Returns the process-wide default PdfImageProvider instance (thread-safe).
+const PdfImageProvider& default_pdf_image_provider();

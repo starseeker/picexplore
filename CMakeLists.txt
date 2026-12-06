@@ -45,6 +45,7 @@ else()
         pkg_check_modules(ZLIB REQUIRED zlib)
         pkg_check_modules(WEBP REQUIRED libwebp)
         pkg_check_modules(TIFF REQUIRED libtiff-4)
+        pkg_check_modules(OPENJP2 libopenjp2)
     else()
         find_package(JPEG REQUIRED)
         find_package(PNG REQUIRED)
@@ -104,6 +105,7 @@ endif()
 # Core non-GUI library (shared by CLI, GUI, and unit tests)
 add_library(picexplore_core STATIC
     src/database.cpp
+    src/pdf_image_reader.cpp
     src/sift_feature.cpp
     src/utils.cpp
     src/gui/app_settings.cpp
@@ -144,6 +146,11 @@ target_compile_definitions(picexplore_core PUBLIC
     _FILE_OFFSET_BITS=64
     TINYEXIF_NO_XMP_SUPPORT
 )
+if(OPENJP2_FOUND)
+    target_include_directories(picexplore_core SYSTEM PUBLIC ${OPENJP2_INCLUDE_DIRS})
+    target_link_libraries(picexplore_core PUBLIC ${OPENJP2_LIBRARIES})
+    target_compile_definitions(picexplore_core PUBLIC PICEXPLORE_HAVE_OPENJPEG=1)
+endif()
 target_compile_options(picexplore_core PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)
 
 # Platform-specific file watcher backend (Linux uses inotify; macOS/Windows drop in FSEvents/ReadDirectoryChangesW)
