@@ -31,9 +31,11 @@
 #include <iomanip>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <vector>
 #include <cstdint>
 #include <atomic>
+#include <string_view>
 
 // Filesystem identity and freshness belong to a path, not to shared image content.
 struct FileStamp {
@@ -49,6 +51,7 @@ struct FileStamp {
 bool read_file_stamp(const std::string& path, FileStamp& stamp);
 std::string normalize_path(const std::string& path);
 bool path_is_within(const std::string& path, const std::string& directory);
+bool normalized_path_is_within(std::string_view path, std::string_view directory);
 
 // Timer class for measuring execution time of different phases
 class Timer {
@@ -82,8 +85,9 @@ class StatusReporter {
 	int total_count_;
 	int current_count_;
 	bool running_;
-	std::thread* reporter_thread_;
+	std::thread reporter_thread_;
 	std::mutex status_mutex_;
+	std::condition_variable stop_cv_;
 };
 
 // Utility functions

@@ -258,33 +258,40 @@ public:
             return result;
         }
 
-        std::string effective_root = current_filter_dir.empty() ? base_root_dir : current_filter_dir;
-        while (effective_root.size() > 1 &&
-               (effective_root.back() == '/' || effective_root.back() == '\\')) {
-            effective_root.pop_back();
+        std::string clean_filter = current_filter_dir;
+        while (clean_filter.size() > 1 &&
+               (clean_filter.back() == '/' || clean_filter.back() == '\\')) {
+            clean_filter.pop_back();
+        }
+        std::string clean_base = base_root_dir;
+        while (clean_base.size() > 1 &&
+               (clean_base.back() == '/' || clean_base.back() == '\\')) {
+            clean_base.pop_back();
         }
 
+        std::string effective_root = clean_filter.empty() ? clean_base : clean_filter;
+
         // If we are drilled down into a subdirectory, add a top navigation parent bar
-        if (!current_filter_dir.empty()) {
+        if (!clean_filter.empty() && clean_filter != clean_base) {
             std::string parent_dir;
             std::string parent_label;
             
             // Extract parent path
-            size_t last_slash = current_filter_dir.find_last_of("/\\");
+            size_t last_slash = clean_filter.find_last_of("/\\");
             if (last_slash != std::string::npos && last_slash > 0) {
-                parent_dir = current_filter_dir.substr(0, last_slash);
+                parent_dir = clean_filter.substr(0, last_slash);
             } else {
-                parent_dir = base_root_dir;
+                parent_dir = clean_base;
             }
 
-            std::string cur_folder = current_filter_dir;
+            std::string cur_folder = clean_filter;
             if (last_slash != std::string::npos) {
-                cur_folder = current_filter_dir.substr(last_slash + 1);
+                cur_folder = clean_filter.substr(last_slash + 1);
             }
 
             parent_label = "📁 ⮤ " + parent_dir + "  /  " + cur_folder + "  (click to navigate up)";
 
-            double top_bar_h = 24.0;
+            double top_bar_h = std::max(24.0, header_height * 1.33);
             if (bounds_h > top_bar_h + 30.0) {
                 result.container_boxes.push_back(ContainerBox{
                     parent_dir,
@@ -424,7 +431,9 @@ public:
             double pad = (node->depth > 0) ? container_margin : 0.0;
             double hdr = 0.0;
             // Only allocate header space if container is large enough to show a title
-            if (node->depth > 0 && bh >= 36.0 && bw >= 60.0) {
+            const double min_hdr_h = std::max(36.0, header_height * 2.0 + 2.0 * pad);
+            const double min_hdr_w = std::max(60.0, header_height * 3.0 + 2.0 * pad);
+            if (node->depth > 0 && header_height > 0.0 && bh >= min_hdr_h && bw >= min_hdr_w) {
                 hdr = header_height;
             }
 

@@ -23,6 +23,7 @@
  */
 
 #include "sift_feature.h"
+#include "utils.h"
 #include "../third_party/vlsift/vl_sift.h"
 #include "../third_party/stb/stb_image.h"
 
@@ -53,9 +54,10 @@ namespace {
 
         // Use 0.1% and 99.9% quantiles so sparse line drawings (where ink or
         // blueprint lines cover <1% of pixels) are never clipped into background.
-        int target_lo = std::max(1, num_pixels / 1000);
-        int target_hi = std::max(1, (num_pixels * 999) / 1000);
-        int cum = 0, p_lo = 0, p_hi = 255;
+        int64_t target_lo = std::max<int64_t>(1, static_cast<int64_t>(num_pixels) / 1000);
+        int64_t target_hi = std::max<int64_t>(1, (static_cast<int64_t>(num_pixels) * 999) / 1000);
+        int64_t cum = 0;
+        int p_lo = 0, p_hi = 255;
         for (int v = 0; v < 256; ++v) {
             cum += hist[v];
             if (cum >= target_lo) { p_lo = v; break; }
@@ -339,7 +341,13 @@ bool SiftFeatureEngine::extract_from_gray(const uint8_t* gray_data, int width, i
 bool SiftFeatureEngine::extract_from_jpeg_bytes(const uint8_t* jpeg_data, size_t jpeg_size, SiftFeatureData& out_data) {
     if (!jpeg_data || jpeg_size == 0) return false;
 
-    int w = 0, h = 0, channels = 0;
+    std::vector<uint8_t> rgb;
+    int w = 0, h = 0;
+    if (decode_jpeg_memory(jpeg_data, jpeg_size, rgb, w, h, false) && w > 0 && h > 0) {
+        return extract_from_rgb(rgb.data(), w, h, out_data);
+    }
+
+    int channels = 0;
     unsigned char* decoded = stbi_load_from_memory(jpeg_data, static_cast<int>(jpeg_size), &w, &h, &channels, 3);
     if (!decoded || w <= 0 || h <= 0) {
         if (decoded) stbi_image_free(decoded);
@@ -491,7 +499,6 @@ void SiftFeatureEngine::build_global_vector(const uint8_t* gray, const uint8_t* 
     float lr_asymmetry = ((col_edge[2] + col_edge[3]) - (col_edge[0] + col_edge[1])) / tot_e;
 
     float log_aspect = std::log(static_cast<float>(width) / static_cast<float>(height));
-    float signed_aspect = std::tanh(0.85f * log_aspect);
     float abs_aspect = std::tanh(0.65f * std::abs(log_aspect)) - 0.35f;
 
     // Populate the 4 quadrants (quad = 0..3, base_idx = quad * 16)
@@ -587,7 +594,6 @@ float SiftFeatureEngine::compute_keypoint_similarity(const SiftFeatureData& a, c
         for (size_t j = 0; j < nb; ++j) {
             const uint8_t* desc_b = b.keypoints[j].descriptor.data();
             int dist_sq = 0;
-            #pragma unroll(8)
             for (int d = 0; d < 128; ++d) {
                 int diff = static_cast<int>(desc_a[d]) - static_cast<int>(desc_b[d]);
                 dist_sq += diff * diff;
@@ -605,7 +611,7 @@ float SiftFeatureEngine::compute_keypoint_similarity(const SiftFeatureData& a, c
     int best_dist_a[SiftFeatureData::MAX_KEYPOINTS];
 
     for (size_t i = 0; i < na; ++i) {
-        int row[SiftFeatureData::MAX_KEYPOINTS];
+        int row[SiftFeatureData::MAX_KEYPOINTS] = {};
         for (size_t j = 0; j < nb; ++j) row[j] = dist_matrix[i][j];
         std::sort(row, row + nb);
         best_dist_a[i] = row[0];

@@ -157,10 +157,10 @@ inline void Row::layout(double newH, WidowStyle ws) {
     double spacing = c.sh;
     double minH = 0.5 * c.rh, maxH = 2 * c.rh;
 
-    double wsW = width - (its_.size() - 1) * spacing;
-    double clampH = std::max(minH, std::min(newH, maxH));
-    double scale = (newH != clampH)
-	? ((wsW / clampH) / (wsW / newH))
+    double safeNewH = (std::isfinite(newH) && newH > 0.0) ? newH : c.rh;
+    double clampH = std::max(minH, std::min(safeNewH, maxH));
+    double scale = (safeNewH != clampH && clampH > 0.0)
+	? (safeNewH / clampH)
 	: 1.0;
     h_ = clampH;
 
@@ -261,7 +261,7 @@ inline JustifiedLayout::JustifiedLayout(const std::vector<Item>& input, const La
 	if (!row) row = std::make_unique<Row>(newRow(rc));
 	Item& it = items[idx];
 
-	if (std::isnan(it.ar)) throw std::runtime_error("Item has invalid aspect ratio");
+	if (!std::isfinite(it.ar) || it.ar <= 0.0) throw std::runtime_error("Item has invalid aspect ratio");
 
 	bool added = row->add(it);
 

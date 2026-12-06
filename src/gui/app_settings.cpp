@@ -1,6 +1,8 @@
 #include "app_settings.h"
 #include <iostream>
 #include <cstdlib>
+#include <locale>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -45,7 +47,7 @@ std::string AppSettings::resolve_db_path(const std::string& explicit_db, const s
         }
     }
 
-    if (fs::exists("./images.db")) {
+    if (directory.empty() && fs::exists("./images.db")) {
         return "./images.db";
     }
 
@@ -174,27 +176,42 @@ void AppSettings::load() {
 
 void AppSettings::save() const {
     std::string path = get_settings_path();
-    std::ofstream out(path);
-    if (!out.is_open()) return;
+    std::string tmp_path = path + ".tmp." + std::to_string(getpid());
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return;
+        out.imbue(std::locale::classic());
 
-    out << "{\n";
-    out << "  \"save_window_size\": " << (save_window_size ? "true" : "false") << ",\n";
-    out << "  \"window_width\": " << window_width << ",\n";
-    out << "  \"window_height\": " << window_height << ",\n";
-    out << "  \"window_x\": " << window_x << ",\n";
-    out << "  \"window_y\": " << window_y << ",\n";
-    out << "  \"hierarchy_thumbnail_threshold\": " << hierarchy_thumbnail_threshold << ",\n";
-    out << "  \"deduplicate_flat_views\": " << (deduplicate_flat_views ? "true" : "false") << ",\n";
-    out << "  \"sift_thumbnail_size\": " << sift_thumbnail_size << ",\n";
-    out << "  \"default_layout\": \"" << escape_json_string(default_layout) << "\",\n";
-    out << "  \"default_treemap_metric\": \"" << escape_json_string(default_treemap_metric) << "\",\n";
-    out << "  \"default_treemap_style\": \"" << escape_json_string(default_treemap_style) << "\",\n";
-    out << "  \"default_row_height\": " << default_row_height << ",\n";
-    out << "  \"default_sort_order\": \"" << escape_json_string(default_sort_order) << "\",\n";
-    out << "  \"info_panel_visible\": " << (info_panel_visible ? "true" : "false") << ",\n";
-    out << "  \"info_panel_width\": " << info_panel_width << ",\n";
-    out << "  \"info_panel_font_size\": " << info_panel_font_size << ",\n";
-    out << "  \"show_minimap\": " << (show_minimap ? "true" : "false") << ",\n";
-    out << "  \"external_editor\": \"" << escape_json_string(external_editor) << "\"\n";
-    out << "}\n";
+        out << "{\n";
+        out << "  \"save_window_size\": " << (save_window_size ? "true" : "false") << ",\n";
+        out << "  \"window_width\": " << window_width << ",\n";
+        out << "  \"window_height\": " << window_height << ",\n";
+        out << "  \"window_x\": " << window_x << ",\n";
+        out << "  \"window_y\": " << window_y << ",\n";
+        out << "  \"hierarchy_thumbnail_threshold\": " << hierarchy_thumbnail_threshold << ",\n";
+        out << "  \"deduplicate_flat_views\": " << (deduplicate_flat_views ? "true" : "false") << ",\n";
+        out << "  \"sift_thumbnail_size\": " << sift_thumbnail_size << ",\n";
+        out << "  \"default_layout\": \"" << escape_json_string(default_layout) << "\",\n";
+        out << "  \"default_treemap_metric\": \"" << escape_json_string(default_treemap_metric) << "\",\n";
+        out << "  \"default_treemap_style\": \"" << escape_json_string(default_treemap_style) << "\",\n";
+        out << "  \"default_row_height\": " << default_row_height << ",\n";
+        out << "  \"default_sort_order\": \"" << escape_json_string(default_sort_order) << "\",\n";
+        out << "  \"info_panel_visible\": " << (info_panel_visible ? "true" : "false") << ",\n";
+        out << "  \"info_panel_width\": " << info_panel_width << ",\n";
+        out << "  \"info_panel_font_size\": " << info_panel_font_size << ",\n";
+        out << "  \"show_minimap\": " << (show_minimap ? "true" : "false") << ",\n";
+        out << "  \"external_editor\": \"" << escape_json_string(external_editor) << "\"\n";
+        out << "}\n";
+        out.flush();
+        if (!out.good()) {
+            std::error_code ec;
+            fs::remove(tmp_path, ec);
+            return;
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp_path, path, ec);
+    if (ec) {
+        fs::remove(tmp_path, ec);
+    }
 }

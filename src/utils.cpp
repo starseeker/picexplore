@@ -93,7 +93,7 @@ void Timer::print_summary() const {
 // StatusReporter implementation
 StatusReporter::StatusReporter(int interval_seconds)
     : interval_seconds_(interval_seconds), current_status_("Initializing..."),
-    total_count_(0), current_count_(0), running_(false), reporter_thread_(nullptr) {
+    total_count_(0), current_count_(0), running_(false) {
     }
 
 StatusReporter::~StatusReporter() {
@@ -116,37 +116,40 @@ void StatusReporter::set_current_count(int current) {
 }
 
 void StatusReporter::start() {
+    std::lock_guard<std::mutex> lock(status_mutex_);
     if (running_) return;
 
     running_ = true;
-    reporter_thread_ = new std::thread(&StatusReporter::report_thread, this);
+    reporter_thread_ = std::thread(&StatusReporter::report_thread, this);
 }
 
 void StatusReporter::stop() {
-    if (!running_) return;
-
-    running_ = false;
-    if (reporter_thread_) {
-	reporter_thread_->join();
-	delete reporter_thread_;
-	reporter_thread_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        if (!running_) return;
+        running_ = false;
+    }
+    stop_cv_.notify_all();
+    if (reporter_thread_.joinable()) {
+        reporter_thread_.join();
     }
 }
 
 void StatusReporter::report_thread() {
+    std::unique_lock<std::mutex> lock(status_mutex_);
     while (running_) {
-	std::this_thread::sleep_for(std::chrono::seconds(interval_seconds_));
+        if (stop_cv_.wait_for(lock, std::chrono::seconds(interval_seconds_), [this] { return !running_; })) {
+            break;
+        }
+        if (!running_) break;
 
-	if (!running_) break;
-
-	std::lock_guard<std::mutex> lock(status_mutex_);
-	std::cout << "[STATUS] " << current_status_;
-	if (total_count_ > 0) {
-	    std::cout << " (" << current_count_ << "/" << total_count_ << " - "
-		<< std::fixed << std::setprecision(1)
-		<< (current_count_ * 100.0 / total_count_) << "%)";
-	}
-	std::cout << std::endl;
+        std::cout << "[STATUS] " << current_status_;
+        if (total_count_ > 0) {
+            std::cout << " (" << current_count_ << "/" << total_count_ << " - "
+                << std::fixed << std::setprecision(1)
+                << (current_count_ * 100.0 / total_count_) << "%)";
+        }
+        std::cout << std::endl;
     }
 }
 
@@ -166,19 +169,19 @@ std::vector<uint8_t> encode_jpeg(const unsigned char* rgb_data, int width, int h
 
     struct jpeg_compress_struct cinfo;
     struct my_jpeg_enc_error_mgr jerr;
+    unsigned char* outbuffer = nullptr;
+    unsigned long outsize = 0;
 
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = my_jpeg_enc_error_exit;
 
     if (setjmp(jerr.setjmp_buffer)) {
         jpeg_destroy_compress(&cinfo);
+        if (outbuffer) free(outbuffer);
         return {};
     }
 
     jpeg_create_compress(&cinfo);
-
-    unsigned char* outbuffer = nullptr;
-    unsigned long outsize = 0;
     jpeg_mem_dest(&cinfo, &outbuffer, &outsize);
 
     cinfo.image_width = width;
@@ -190,9 +193,9 @@ std::vector<uint8_t> encode_jpeg(const unsigned char* rgb_data, int width, int h
     jpeg_set_quality(&cinfo, std::clamp(quality, 1, 100), TRUE);
     jpeg_start_compress(&cinfo, TRUE);
 
-    int row_stride = width * 3;
+    const size_t row_stride = static_cast<size_t>(width) * 3;
     while (cinfo.next_scanline < cinfo.image_height) {
-        JSAMPROW row_pointer[1] = { const_cast<JSAMPROW>(&rgb_data[cinfo.next_scanline * row_stride]) };
+        JSAMPROW row_pointer[1] = { const_cast<JSAMPROW>(&rgb_data[static_cast<size_t>(cinfo.next_scanline) * row_stride]) };
         jpeg_write_scanlines(&cinfo, row_pointer, 1);
     }
 
@@ -202,8 +205,8 @@ std::vector<uint8_t> encode_jpeg(const unsigned char* rgb_data, int width, int h
     std::vector<uint8_t> jpeg_data;
     if (outbuffer && outsize > 0) {
         jpeg_data.assign(outbuffer, outbuffer + outsize);
-        free(outbuffer);
     }
+    if (outbuffer) free(outbuffer);
     return jpeg_data;
 }
 
@@ -260,27 +263,51 @@ bool decode_jpeg_memory(const uint8_t* jpeg_data, size_t jpeg_size, std::vector<
 }
 
 bool is_image_file(const std::string& filepath) {
-    auto ext = std::filesystem::path(filepath).extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+    std::string_view p(filepath);
+    size_t dot = p.find_last_of('.');
+    if (dot == std::string_view::npos) return false;
+    size_t slash = p.find_last_of("/\\");
+    if (slash != std::string_view::npos && dot < slash) return false;
+    std::string_view ext_view = p.substr(dot);
+    if (ext_view.size() > 8) return false;
+    char buf[9];
+    for (size_t i = 0; i < ext_view.size(); ++i) {
+        buf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(ext_view[i])));
+    }
+    std::string_view ext(buf, ext_view.size());
     return (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" ||
             ext == ".tga" || ext == ".webp" || ext == ".tif" || ext == ".tiff");
+}
+
+bool normalized_path_is_within(std::string_view path, std::string_view directory) {
+    while (directory.size() > 1 && (directory.back() == '/' || directory.back() == '\\')) {
+        directory.remove_suffix(1);
+    }
+    while (path.size() > 1 && (path.back() == '/' || path.back() == '\\')) {
+        path.remove_suffix(1);
+    }
+    if (directory.empty()) return false;
+    if (directory == "/") return !path.empty() && path.front() == '/';
+    if (path.size() < directory.size()) return false;
+    if (path.compare(0, directory.size(), directory) != 0) return false;
+    return path.size() == directory.size() || path[directory.size()] == '/' || path[directory.size()] == '\\';
+}
+
+static bool fast_path_is_within(std::string_view path, std::string_view root) {
+    if (root.empty()) return false;
+    // Fast zero-allocation path when both are already clean absolute paths without /./ or /../
+    if (!path.empty() && path.front() == '/' && root.front() == '/' &&
+        path.find("/.") == std::string_view::npos && root.find("/.") == std::string_view::npos) {
+        return normalized_path_is_within(path, root);
+    }
+    return path_is_within(std::string(path), std::string(root));
 }
 
 bool is_cache_or_db_path(const std::string& path, const std::string& db_path) {
     if (path.empty()) return false;
 
-    const char* override_dir = getenv("PICEXPLORE_CACHE_DIR");
-    const char* xdg = getenv("XDG_CACHE_HOME");
-    const char* home = getenv("HOME");
-    const std::string cache = override_dir && *override_dir ? override_dir :
-        xdg && *xdg ? (std::filesystem::path(xdg) / "picexplore").string() :
-        home ? (std::filesystem::path(home) / ".cache/picexplore").string() : "/tmp/picexplore";
-    if (path_is_within(path, cache) || path_is_within(path, "/tmp/picexplore")) return true;
-    if (!db_path.empty() && (normalize_path(path) == normalize_path(db_path) ||
-                            normalize_path(path) == normalize_path(db_path + "-lock"))) return true;
     std::string_view p = path;
-
-    // Fast filename check without fs::path construction
+    // Fast filename check first (zero allocations)
     size_t last_slash = p.find_last_of("/\\");
     std::string_view filename = (last_slash == std::string_view::npos) ? p : p.substr(last_slash + 1);
 
@@ -290,6 +317,53 @@ bool is_cache_or_db_path(const std::string& path, const std::string& db_path) {
         filename == "data.mdb" || filename == "lock.mdb" ||
         filename == ".picexplore") {
         return true;
+    }
+
+    if (fast_path_is_within(p, "/tmp/picexplore")) return true;
+
+    // Thread-local cache for default cache directory that still honors runtime setenv()
+    struct CachedEnvDir {
+        std::string last_override, last_xdg, last_home;
+        std::string resolved;
+        bool initialized = false;
+    };
+    thread_local CachedEnvDir env_cache;
+    const char* override_dir = getenv("PICEXPLORE_CACHE_DIR");
+    const char* xdg = getenv("XDG_CACHE_HOME");
+    const char* home = getenv("HOME");
+    std::string_view ov = override_dir ? std::string_view(override_dir) : std::string_view();
+    std::string_view xv = xdg ? std::string_view(xdg) : std::string_view();
+    std::string_view hv = home ? std::string_view(home) : std::string_view();
+    if (!env_cache.initialized || env_cache.last_override != ov || env_cache.last_xdg != xv || env_cache.last_home != hv) {
+        env_cache.last_override.assign(ov);
+        env_cache.last_xdg.assign(xv);
+        env_cache.last_home.assign(hv);
+        if (!ov.empty()) {
+            env_cache.resolved = normalize_path(env_cache.last_override);
+        } else if (!xv.empty()) {
+            env_cache.resolved = normalize_path((std::filesystem::path(env_cache.last_xdg) / "picexplore").string());
+        } else if (!hv.empty()) {
+            env_cache.resolved = normalize_path((std::filesystem::path(env_cache.last_home) / ".cache/picexplore").string());
+        } else {
+            env_cache.resolved = "/tmp/picexplore";
+        }
+        env_cache.initialized = true;
+    }
+
+    if (fast_path_is_within(p, env_cache.resolved)) return true;
+
+    if (!db_path.empty()) {
+        std::string_view dbv(db_path);
+        if (!p.empty() && p.front() == '/' && dbv.front() == '/' &&
+            p.find("/.") == std::string_view::npos && dbv.find("/.") == std::string_view::npos) {
+            if (p == dbv) return true;
+            if (p.size() == dbv.size() + 5 && p.compare(0, dbv.size(), dbv) == 0 &&
+                p.compare(dbv.size(), 5, "-lock") == 0) return true;
+        } else {
+            std::string np = normalize_path(path);
+            std::string ndb = normalize_path(db_path);
+            if (np == ndb || np == ndb + "-lock") return true;
+        }
     }
 
     return false;
@@ -335,20 +409,19 @@ bool load_webp_file(const std::string& filepath, int target_w, int target_h, std
         tw = orig_w_val;
         th = orig_h_val;
     } else {
-        double ar = static_cast<double>(orig_w_val) / orig_h_val;
-        if (orig_w_val > orig_h_val) {
-            th = std::max(1, static_cast<int>(tw / ar));
-        } else {
-            tw = std::max(1, static_cast<int>(th * ar));
-        }
+        double scale = std::min({1.0, static_cast<double>(tw) / orig_w_val, static_cast<double>(th) / orig_h_val});
+        tw = std::max(1, static_cast<int>(orig_w_val * scale));
+        th = std::max(1, static_cast<int>(orig_h_val * scale));
     }
 
-    config.options.use_scaling = 1;
+    if (static_cast<uint64_t>(tw) * th > 64000000ULL) return false;
+
+    config.options.use_scaling = (tw != orig_w_val || th != orig_h_val) ? 1 : 0;
     config.options.scaled_width = tw;
     config.options.scaled_height = th;
     config.output.colorspace = MODE_RGB;
 
-    rgb_out.resize(tw * th * 3);
+    rgb_out.resize(static_cast<size_t>(tw) * th * 3);
     config.output.u.RGBA.rgba = rgb_out.data();
     config.output.u.RGBA.stride = tw * 3;
     config.output.u.RGBA.size = rgb_out.size();
@@ -465,7 +538,7 @@ bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std
                         size_t src_idx = (row * w + col) * std::min<uint16_t>(spp, 4);
                         size_t dst_idx = (row * w + col) * 3;
 
-                        if (spp == 1) {
+                        if (spp == 1 || spp == 2) {
                             double v = raw_values[src_idx];
                             uint8_t byte_val = 0;
                             if (sampleformat == SAMPLEFORMAT_IEEEFP) {
@@ -762,8 +835,10 @@ bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, s
     // Calculate optimal scaling factor (1/1, 1/2, 1/4, 1/8)
     if (target_w <= 0) target_w = cinfo.image_width;
     if (target_h <= 0) target_h = cinfo.image_height;
-    int scale = 1;
-    while (scale < 8 && (cinfo.image_width / (scale * 2)) >= target_w && (cinfo.image_height / (scale * 2)) >= target_h) {
+    unsigned int scale = 1;
+    while (scale < 8 &&
+           (cinfo.image_width / (scale * 2)) >= static_cast<unsigned int>(target_w) &&
+           (cinfo.image_height / (scale * 2)) >= static_cast<unsigned int>(target_h)) {
         scale *= 2;
     }
 
@@ -791,10 +866,10 @@ bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, s
     int channels = cinfo.output_components;
 
     rgb_data.resize(size_t(out_w) * out_h * channels);
-    int row_stride = out_w * channels;
+    const size_t row_stride = static_cast<size_t>(out_w) * channels;
 
     while (cinfo.output_scanline < cinfo.output_height) {
-        unsigned char* row = rgb_data.data() + cinfo.output_scanline * row_stride;
+        unsigned char* row = rgb_data.data() + static_cast<size_t>(cinfo.output_scanline) * row_stride;
         jpeg_read_scanlines(&cinfo, &row, 1);
     }
 
@@ -841,6 +916,7 @@ ImageProbe probe_image(const std::string& path) {
         result.supports_tiles = size >= 29 && header[28] == PNG_INTERLACE_NONE;
     } else if (size >= 2 && header[0] == 0xff && header[1] == 0xd8) {
         result.format = ImageFormat::JPEG;
+        result.supports_tiles = true;
         file.clear(); file.seekg(0);
         TinyEXIF::EXIFInfo exif(file);
         if (exif.Orientation >= 1 && exif.Orientation <= 8) result.orientation = exif.Orientation;
@@ -853,10 +929,16 @@ ImageProbe probe_image(const std::string& path) {
         TIFF* tif = TIFFOpen(path.c_str(), "r");
         if (tif) {
             uint32_t w = 0, h = 0;
+            uint16_t planar = PLANARCONFIG_CONTIG;
             TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
             TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+            TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
             TIFFClose(tif);
-            if (w <= INT_MAX && h <= INT_MAX) { result.width = w; result.height = h; }
+            if (w <= INT_MAX && h <= INT_MAX) {
+                result.width = w;
+                result.height = h;
+                result.supports_tiles = (planar == PLANARCONFIG_CONTIG);
+            }
         }
     } else result.format = ImageFormat::OTHER;
     if (result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF)
@@ -918,7 +1000,7 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     } else if (source.format == ImageFormat::PNG && source.supports_tiles) {
         const double scale = scaled ? std::min({1.0, double(max_w) / source.width, double(max_h) / source.height}) : 1;
         estimate = uint64_t(std::max(1, int(source.width * scale))) * std::max(1, int(source.height * scale)) * 6 + uint64_t(source.width) * 40 + 1024 * 1024;
-    } else if (source.format == ImageFormat::TIFF) estimate = pixels * 40 + 1024 * 1024;
+    } else if (source.format == ImageFormat::TIFF) estimate = pixels * 16 + 1024 * 1024;
     else if (source.format == ImageFormat::WEBP) estimate += before.size;
     WorkPermit work(cancelled);
     if (!work) { result.status = DecodeStatus::CANCELLED; return result; }
@@ -1099,6 +1181,12 @@ bool launch_external_editor(const std::string& command_str, const std::string& f
         return false;
     }
 
+    // Build argv before fork() so the child performs no heap allocations (async-signal-safe).
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+
     int pfd[2] = {-1, -1};
     if (pipe2(pfd, O_CLOEXEC) != 0) {
         if (error_out) *error_out = std::strerror(errno);
@@ -1132,10 +1220,6 @@ bool launch_external_editor(const std::string& command_str, const std::string& f
             dup2(devnull, STDIN_FILENO);
             if (devnull > STDERR_FILENO) close(devnull);
         }
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (auto& a : args) argv.push_back(a.data());
-        argv.push_back(nullptr);
         execvp(argv[0], argv.data());
         int err = errno;
         ssize_t wr = write(pfd[1], &err, sizeof(err));
@@ -1292,7 +1376,7 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
         return sel;
     }
 
-    if (raw_inputs.size() == 1 && !has_glob_chars(raw_inputs[0])) {
+    if (raw_inputs.size() == 1) {
         std::error_code ec;
         if (fs::exists(raw_inputs[0], ec) && fs::is_directory(raw_inputs[0], ec)) {
             sel.root_directory = normalize_path(raw_inputs[0]);
@@ -1306,7 +1390,8 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
 
     for (const auto& arg : raw_inputs) {
         std::error_code ec;
-        if (!has_glob_chars(arg) && fs::exists(arg, ec)) {
+        // Always check literal path existence first so paths with '[' or '{' open directly.
+        if (fs::exists(arg, ec)) {
             if (fs::is_regular_file(arg, ec)) {
                 if (is_image_file(arg) && !is_cache_or_db_path(arg)) {
                     std::string norm = normalize_path(arg);
@@ -1323,12 +1408,13 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
                 return sel;
             }
             for (const auto& m : matches) {
-                if (fs::is_regular_file(m, ec)) {
+                std::error_code mec;
+                if (fs::is_regular_file(m, mec)) {
                     if (is_image_file(m) && !is_cache_or_db_path(m)) {
                         std::string norm = normalize_path(m);
                         if (seen.insert(norm).second) sel.files.push_back(norm);
                     }
-                } else if (fs::is_directory(m, ec)) {
+                } else if (fs::is_directory(m, mec)) {
                     collect_directory_images(normalize_path(m), !no_recurse, sel.files, seen);
                 }
             }
