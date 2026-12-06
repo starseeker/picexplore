@@ -36,6 +36,7 @@
 #include "stb_image_resize2.h"
 #include "pdfimg.hpp"
 #include "../view_config.h"
+#include "../gui/cushion_shading.h"
 #include "../gui/file_type_colors.h"
 
 namespace fs = std::filesystem;
@@ -145,50 +146,12 @@ void PDFGenerator::draw_cushion(std::vector<uint8_t>& buffer, int buf_w, int buf
                                 double layout_w, double layout_h,
                                 double ax, double bx, double ay, double by,
                                 uint8_t base_r, uint8_t base_g, uint8_t base_b) {
-    if (w <= 0 || h <= 0 || layout_w <= 0.0 || layout_h <= 0.0) return;
-
-    if (ax == 0.0 && ay == 0.0) {
-        double h_val = 0.5;
-        ax = -8.0 * h_val / (layout_w * layout_w);
-        bx = 4.0 * h_val * (2.0 * layout_x + layout_w) / (layout_w * layout_w);
-        ay = -8.0 * h_val / (layout_h * layout_h);
-        by = 4.0 * h_val * (2.0 * layout_y + layout_h) / (layout_h * layout_h);
-    }
-
-    int x1 = std::clamp(x, 0, buf_w);
-    int y1 = std::clamp(y, 0, buf_h);
-    int x2 = std::clamp(x + w, 0, buf_w);
-    int y2 = std::clamp(y + h, 0, buf_h);
-
-    constexpr double lx = -0.436739;
-    constexpr double ly = -0.436739;
-    constexpr double lz = 0.786130;
-    constexpr double Ia = 0.20;
-    constexpr double Id = 0.80;
-
-    const double sx = layout_w / static_cast<double>(w);
-    const double sy = layout_h / static_cast<double>(h);
-
-    for (int cy = y1; cy < y2; ++cy) {
-        double py = layout_y + (static_cast<double>(cy - y) + 0.5) * sy;
-        double ny = ay * py + by;
-        double ny_term = -ny * ly + lz;
-        double ny2_plus1 = ny * ny + 1.0;
-        uint8_t* ptr = buffer.data() + (cy * buf_w + x1) * 3;
-
-        for (int cx = x1; cx < x2; ++cx) {
-            double px = layout_x + (static_cast<double>(cx - x) + 0.5) * sx;
-            double nx = ax * px + bx;
-            double num = -nx * lx + ny_term;
-            double den = std::sqrt(nx * nx + ny2_plus1);
-            double cos_theta = (num > 0.0) ? (num / den) : 0.0;
-            double intensity = Ia + Id * cos_theta;
-
-            *ptr++ = static_cast<uint8_t>(std::clamp(base_r * intensity + 0.5, 0.0, 255.0));
-            *ptr++ = static_cast<uint8_t>(std::clamp(base_g * intensity + 0.5, 0.0, 255.0));
-            *ptr++ = static_cast<uint8_t>(std::clamp(base_b * intensity + 0.5, 0.0, 255.0));
-        }
-    }
+    thread_local std::vector<double> nx_buf;
+    thread_local std::vector<double> ny_buf;
+    cushion_shading::render_rect(
+        buffer.data(), buf_w, buf_h, x, y, w, h,
+        layout_x, layout_y, layout_w, layout_h,
+        ax, bx, ay, by, base_r, base_g, base_b, nx_buf, ny_buf);
 }
 
 void PDFGenerator::draw_text_simple(std::vector<uint8_t>& buffer, int buf_w, int buf_h,
@@ -615,13 +578,19 @@ bool PDFGenerator::generate_from_store(
 {
     if (store.size() == 0) return false;
 
-    pdfimg::PDFDocument pdf;
-
     const int page_w = options.page_width_px();
     const int page_h = options.page_height_px();
     if (page_w <= 0 || page_h <= 0 || options.exceeds_pixel_limit()) {
         const std::string err = "Page resolution (" + std::to_string(page_w) + "x" + std::to_string(page_h) +
                                 ") exceeds the 75 MP raster limit. Lower DPI or choose a smaller paper size.";
+        if (progress_cb) progress_cb(0, 0, err);
+        std::cerr << "Error: " << err << std::endl;
+        return false;
+    }
+
+    pdfimg::PDFDocument pdf;
+    if (!pdf.open_stream(output_path)) {
+        const std::string err = "Could not open PDF output file for writing: " + output_path;
         if (progress_cb) progress_cb(0, 0, err);
         std::cerr << "Error: " << err << std::endl;
         return false;

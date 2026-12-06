@@ -47,6 +47,7 @@
 #include <string>
 #include <memory>
 #include <stdexcept>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <locale>
@@ -224,6 +225,10 @@ private:
     static constexpr int CATALOG_OBJ_ID = 2;
 
     std::vector<uint8_t> data_;
+    std::ofstream stream_file_;
+    std::string stream_path_;
+    bool stream_mode_ = false;
+    size_t bytes_written_ = 0;
     std::vector<size_t> object_offsets_; // Indexed by (obj_id - 1) for strict xref order
     std::vector<int> page_objects_;
     size_t xref_offset_;
@@ -237,15 +242,34 @@ private:
         return oss.str();
     }
 
+    size_t current_offset() const {
+        return stream_mode_ ? bytes_written_ : data_.size();
+    }
+
     void reserve_capacity(size_t additional_size) {
+        if (stream_mode_) return;
         if (data_.capacity() < data_.size() + additional_size) {
             data_.reserve(std::max(data_.capacity() * 2, data_.size() + additional_size));
         }
     }
 
+    void append_bytes(const void* ptr, size_t len) {
+        if (len == 0) return;
+        if (stream_mode_) {
+            stream_file_.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(len));
+            if (!stream_file_.good()) {
+                throw PDFException("Failed writing PDF stream to disk");
+            }
+            bytes_written_ += len;
+        } else {
+            reserve_capacity(len);
+            const auto* b = reinterpret_cast<const uint8_t*>(ptr);
+            data_.insert(data_.end(), b, b + len);
+        }
+    }
+
     void append_string(const std::string& str) {
-        reserve_capacity(str.size());
-        data_.insert(data_.end(), str.begin(), str.end());
+        append_bytes(str.data(), str.size());
     }
 
     void append_formatted(const char* format, ...) {
@@ -266,7 +290,7 @@ private:
         vsnprintf(buffer.data(), buffer.size(), format, args);
         va_end(args);
 
-        append_string(std::string(buffer.data(), size));
+        append_bytes(buffer.data(), static_cast<size_t>(size));
     }
 
     void set_object_offset(int obj_id) {
@@ -275,7 +299,12 @@ private:
         if (object_offsets_.size() <= idx) {
             object_offsets_.resize(idx + 1, 0);
         }
-        object_offsets_[idx] = data_.size();
+        object_offsets_[idx] = current_offset();
+    }
+
+    void write_header() {
+        // PDF 1.4 header + binary comment marker per PDF spec
+        append_string("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
     }
 
 public:
@@ -283,9 +312,44 @@ public:
         data_.reserve(4096);
         object_offsets_.assign(CATALOG_OBJ_ID, 0);
         page_objects_.reserve(16);
+        write_header();
+    }
 
-        // PDF 1.4 header + binary comment marker per PDF spec
-        append_string("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    ~PDFDocument() {
+        // Clean up partial output if streaming was aborted before finish().
+        if (stream_mode_ && !finalized_) {
+            if (stream_file_.is_open()) stream_file_.close();
+            if (!stream_path_.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(stream_path_, ec);
+            }
+        }
+    }
+
+    // Open a disk file for direct page streaming (avoids buffering multi-page PDFs in RAM).
+    // Must be called before adding any pages.
+    bool open_stream(const std::string& filename) {
+        if (!page_objects_.empty() || stream_mode_) return false;
+        stream_file_.open(filename, std::ios::binary | std::ios::trunc);
+        if (!stream_file_.is_open()) return false;
+        stream_path_ = filename;
+        stream_mode_ = true;
+        bytes_written_ = 0;
+        std::vector<uint8_t>().swap(data_);
+        object_offsets_.assign(CATALOG_OBJ_ID, 0);
+        next_object_id_ = CATALOG_OBJ_ID + 1;
+        finalized_ = false;
+        try {
+            write_header();
+        } catch (...) {
+            stream_file_.close();
+            std::error_code ec;
+            std::filesystem::remove(stream_path_, ec);
+            stream_mode_ = false;
+            stream_path_.clear();
+            return false;
+        }
+        return true;
     }
 
     // Disable copy constructor and assignment (move-only class)
@@ -318,9 +382,8 @@ public:
                         image_data.is_rgb() ? "RGB" : "Gray",
                         image_data.filter_name().c_str(), image_data.size());
 
-        // Add image data
-        reserve_capacity(image_data.size());
-        data_.insert(data_.end(), image_data.data().begin(), image_data.data().end());
+        // Add image data (streamed directly to disk when in stream mode)
+        append_bytes(image_data.data().data(), image_data.size());
         append_string("\nendstream\nendobj\n");
 
         // Add content stream (locale-independent decimal formatting)
@@ -367,8 +430,34 @@ public:
         add_image_page(*compressed_image, dpi);
     }
 
-    // Save PDF to file
+    // Finalize and close a disk-streamed PDF.
+    bool finish() {
+        if (!stream_mode_) return false;
+        try {
+            if (!finalized_) {
+                finalize_pdf();
+            }
+            stream_file_.flush();
+            bool ok = stream_file_.good();
+            stream_file_.close();
+            if (!ok) {
+                std::error_code ec;
+                std::filesystem::remove(stream_path_, ec);
+            }
+            return ok;
+        } catch (const std::exception&) {
+            if (stream_file_.is_open()) stream_file_.close();
+            std::error_code ec;
+            std::filesystem::remove(stream_path_, ec);
+            return false;
+        }
+    }
+
+    // Save PDF to file (works in both in-memory and disk-streamed modes)
     bool save(const std::string& filename) {
+        if (stream_mode_) {
+            return finish();
+        }
         try {
             if (!finalized_) {
                 finalize_pdf();
@@ -406,7 +495,7 @@ private:
                         CATALOG_OBJ_ID, PAGES_OBJ_ID);
 
         // Emit xref table in ascending object-ID order (0..N)
-        xref_offset_ = data_.size();
+        xref_offset_ = current_offset();
         append_formatted("xref\n0 %zu\n0000000000 65535 f \n", object_offsets_.size() + 1);
         for (size_t offset : object_offsets_) {
             append_formatted("%010zu 00000 n \n", offset);

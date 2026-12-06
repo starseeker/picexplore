@@ -199,6 +199,13 @@ void test_pdf_document_generation() {
         huge_opts.page_dpi = 600.0;
         assert(huge_opts.exceeds_pixel_limit());
         assert(!generator.generate_from_store(store, tmp_dir + "/huge.pdf", huge_opts));
+        assert(!fs::exists(tmp_dir + "/huge.pdf"));
+
+        // Verify cancelled streaming export cleans up partial output file.
+        std::atomic<bool> pre_cancelled{true};
+        const std::string cancelled_path = tmp_dir + "/cancelled.pdf";
+        assert(!generator.generate_from_store(store, cancelled_path, options, nullptr, nullptr, &pre_cancelled));
+        assert(!fs::exists(cancelled_path));
     }
 
     // 2. Test Flat Treemap PDF (Thumbnails & Cushion)
