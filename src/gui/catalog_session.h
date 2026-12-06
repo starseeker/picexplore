@@ -24,6 +24,8 @@ public:
         std::string cache_dir;
         bool recursive = true;
         bool include_pdfs = true;
+        bool include_office = true;
+        bool include_archives = true;
         bool has_explicit_files = false;
         std::vector<std::string> explicit_files;
     };

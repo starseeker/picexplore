@@ -279,7 +279,12 @@ LayoutEngine::LayoutResult PDFGenerator::calculate_treemap_layout(
         for (size_t i = 0; i < store.size(); ++i) {
             const auto& entry = store.at_position(i);
             const double weight = view_config::compute_treemap_weight(entry, options.treemap_metric);
-            hitems.push_back({entry.index, entry.filepath, weight});
+            std::string layout_path = entry.filepath;
+            const auto vp = parse_virtual_image_path(entry.filepath);
+            if (vp.is_virtual && vp.kind == ContainerKind::OfficeZip) {
+                layout_path = vp.container_path + "/" + fs::path(vp.member_path).filename().string();
+            }
+            hitems.push_back({entry.index, std::move(layout_path), weight});
         }
 
         // Scale header height and container margins proportionally to target print DPI.
@@ -949,7 +954,8 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
 
     if (selection.explicit_selection) {
         std::cout << "Scanning " << selection.files.size() << " selected file(s)..." << std::endl;
-        int processed = db.scan_files_parallel(selection.files, timer, reporter, 0, selection.include_pdfs);
+        int processed = db.scan_files_parallel(selection.files, timer, reporter, 0,
+                                               selection.include_pdfs, selection.include_office, selection.include_archives);
         if (processed < 0) {
             std::cerr << "Error: Failed to scan selected files" << std::endl;
             reporter.stop();
@@ -965,7 +971,8 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
         std::cout << "Scanning directory" << (selection.recursive ? ": " : " (non-recursive): ")
                   << selection.root_directory << std::endl;
         int processed = db.scan_directory_parallel(selection.root_directory, timer, reporter, 0,
-                                                   selection.recursive, selection.include_pdfs);
+                                                   selection.recursive, selection.include_pdfs,
+                                                   selection.include_office, selection.include_archives);
         if (processed < 0) {
             std::cerr << "Error: Failed to scan directory" << std::endl;
             reporter.stop();
@@ -973,6 +980,14 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
         }
         std::cout << "Processed " << processed << " images" << std::endl;
     }
+
+    auto container_allowed = [&](const VirtualImagePath& vp) {
+        if (!vp.is_virtual) return true;
+        if (vp.kind == ContainerKind::Pdf) return selection.include_pdfs;
+        if (vp.kind == ContainerKind::OfficeZip) return selection.include_office;
+        if (vp.kind == ContainerKind::Archive) return selection.include_archives;
+        return false;
+    };
 
     timer.start("Database Query");
     reporter.update_status("Loading images from database...");
@@ -984,7 +999,7 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
             for (auto& img : all_dir) {
                 const std::string norm = normalize_path(img.path);
                 const auto vp = parse_virtual_image_path(norm);
-                if (vp.is_virtual && !selection.include_pdfs) continue;
+                if (!container_allowed(vp)) continue;
                 if (wanted.count(norm) || (vp.is_virtual && wanted.count(vp.container_path))) {
                     images.push_back(std::move(img));
                 }
@@ -993,7 +1008,7 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
             std::string norm_root = normalize_path(selection.root_directory);
             for (auto& img : all_dir) {
                 const auto vp = parse_virtual_image_path(img.path);
-                if (vp.is_virtual && !selection.include_pdfs) continue;
+                if (!container_allowed(vp)) continue;
                 const std::string& scope_path = vp.is_virtual ? vp.container_path : img.path;
                 if (fs::path(scope_path).parent_path().lexically_normal().string() == norm_root) {
                     images.push_back(std::move(img));
@@ -1001,13 +1016,13 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
             }
         } else {
             for (auto& img : all_dir) {
-                if (!selection.include_pdfs && parse_virtual_image_path(img.path).is_virtual) continue;
+                if (!container_allowed(parse_virtual_image_path(img.path))) continue;
                 images.push_back(std::move(img));
             }
         }
     } else {
         for (auto& img : db.get_all_images()) {
-            if (!selection.include_pdfs && parse_virtual_image_path(img.path).is_virtual) continue;
+            if (!container_allowed(parse_virtual_image_path(img.path))) continue;
             images.push_back(std::move(img));
         }
     }

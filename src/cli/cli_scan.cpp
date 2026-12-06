@@ -49,12 +49,14 @@ int run_headless_scan(const InputSelection& selection, const std::string& db_pat
     int processed = -1;
     if (selection.explicit_selection) {
         std::cout << "Scanning " << selection.files.size() << " selected file(s)..." << std::endl;
-        processed = db.scan_files_parallel(selection.files, timer, reporter, 0, selection.include_pdfs);
+        processed = db.scan_files_parallel(selection.files, timer, reporter, 0,
+                                           selection.include_pdfs, selection.include_office, selection.include_archives);
     } else {
         std::cout << "Scanning directory" << (selection.recursive ? ": " : " (non-recursive): ")
                   << selection.root_directory << std::endl;
         processed = db.scan_directory_parallel(selection.root_directory, timer, reporter, 0,
-                                               selection.recursive, selection.include_pdfs);
+                                               selection.recursive, selection.include_pdfs,
+                                               selection.include_office, selection.include_archives);
     }
     if (processed < 0) {
         std::cerr << "Error: Failed to scan images" << std::endl;

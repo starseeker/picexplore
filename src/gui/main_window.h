@@ -37,6 +37,10 @@ public:
     void set_scan_scope(bool recursive, std::vector<std::string> explicit_files = {});
     void set_include_pdfs(bool include_pdfs);
     bool include_pdfs() const { return include_pdfs_; }
+    void set_include_office(bool include_office);
+    bool include_office() const { return include_office_; }
+    void set_include_archives(bool include_archives);
+    bool include_archives() const { return include_archives_; }
     void start();
 
     void enter_single_image_mode(size_t raw_idx, const std::string& filepath);
@@ -161,6 +165,8 @@ private:
     double hierarchy_thumbnail_threshold_ = 1.0;
     bool deduplicate_flat_views_ = true;
     bool include_pdfs_ = true;
+    bool include_office_ = true;
+    bool include_archives_ = true;
     int sift_thumbnail_size_ = 512;
 
     moodycamel::ConcurrentQueue<UpdateEvent> update_queue_;

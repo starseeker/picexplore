@@ -480,21 +480,54 @@ void VirtualViewport::draw_treemap() {
                 continue;
             }
 
-            const bool is_pdf_container = is_pdf_file(cbox.dir_path) || is_pdf_file(cbox.dir_name);
+            ContainerKind ckind = classify_container_file(cbox.dir_path);
+            if (ckind == ContainerKind::None) ckind = classify_container_file(cbox.dir_name);
+
             Fl_Color bg_tone;
             Fl_Color border_tone;
-            if (is_pdf_container) {
-                bg_tone = fl_rgb_color(34, 38, 48);
-                border_tone = fl_rgb_color(90, 118, 165);
-            } else if (cbox.depth == 1) {
-                bg_tone = fl_rgb_color(32, 34, 38);
-                border_tone = fl_rgb_color(65, 70, 80);
-            } else if (cbox.depth == 2) {
-                bg_tone = fl_rgb_color(38, 40, 46);
-                border_tone = fl_rgb_color(80, 86, 98);
+            Fl_Color hdr_tone;
+            Fl_Color badge_bg;
+            Fl_Color badge_fg = FL_WHITE;
+            Fl_Color title_fg;
+            std::string badge_text;
+
+            if (ckind == ContainerKind::Pdf) {
+                bg_tone = fl_rgb_color(32, 38, 52);
+                border_tone = fl_rgb_color(90, 128, 188);
+                hdr_tone = fl_rgb_color(40, 54, 82);
+                badge_bg = fl_rgb_color(66, 108, 182);
+                title_fg = fl_rgb_color(215, 232, 255);
+                badge_text = "PDF";
+            } else if (ckind == ContainerKind::OfficeZip) {
+                bg_tone = fl_rgb_color(26, 44, 46);
+                border_tone = fl_rgb_color(68, 152, 148);
+                hdr_tone = fl_rgb_color(28, 66, 68);
+                badge_bg = fl_rgb_color(42, 132, 128);
+                title_fg = fl_rgb_color(205, 245, 242);
+                badge_text = container_badge_label(cbox.dir_path.empty() ? cbox.dir_name : cbox.dir_path);
+            } else if (ckind == ContainerKind::Archive) {
+                bg_tone = fl_rgb_color(46, 38, 28);
+                border_tone = fl_rgb_color(185, 132, 62);
+                hdr_tone = fl_rgb_color(74, 52, 28);
+                badge_bg = fl_rgb_color(168, 108, 38);
+                title_fg = fl_rgb_color(255, 234, 198);
+                badge_text = container_badge_label(cbox.dir_path.empty() ? cbox.dir_name : cbox.dir_path);
             } else {
-                bg_tone = fl_rgb_color(44, 46, 54);
-                border_tone = fl_rgb_color(95, 102, 116);
+                if (cbox.depth == 1) {
+                    bg_tone = fl_rgb_color(32, 34, 38);
+                    border_tone = fl_rgb_color(65, 70, 80);
+                } else if (cbox.depth == 2) {
+                    bg_tone = fl_rgb_color(38, 40, 46);
+                    border_tone = fl_rgb_color(80, 86, 98);
+                } else {
+                    bg_tone = fl_rgb_color(44, 46, 54);
+                    border_tone = fl_rgb_color(95, 102, 116);
+                }
+                hdr_tone = fl_rgb_color(45, 48, 55);
+                badge_bg = fl_rgb_color(66, 72, 84);
+                badge_fg = fl_rgb_color(192, 198, 210);
+                title_fg = fl_rgb_color(210, 215, 225);
+                badge_text = "DIR";
             }
 
             fl_color(bg_tone);
@@ -503,20 +536,30 @@ void VirtualViewport::draw_treemap() {
             fl_color(border_tone);
             fl_rect(cx, cy, cw, ch);
 
-            // Draw folder or PDF container header if large enough
+            // Draw directory / PDF / Office / Archive container header with crisp pill badge
             if (ch >= 36 && cw >= 60) {
                 int hdr_h = 18;
-                fl_color(is_pdf_container ? fl_rgb_color(44, 56, 78) : fl_rgb_color(45, 48, 55));
+                fl_color(hdr_tone);
                 fl_rectf(cx + 1, cy + 1, cw - 2, hdr_h);
 
                 fl_color(border_tone);
                 fl_line(cx, cy + hdr_h, cx + cw, cy + hdr_h);
 
-                fl_push_clip(cx + 4, cy + 1, cw - 8, hdr_h);
+                fl_push_clip(cx + 3, cy + 1, cw - 6, hdr_h);
+                fl_font(FL_HELVETICA_BOLD, 9);
+                int badge_tw = static_cast<int>(fl_width(badge_text.c_str()));
+                int badge_w = badge_tw + 8;
+                int text_x = cx + 4;
+                if (cw >= badge_w + 20) {
+                    fl_color(badge_bg);
+                    fl_rectf(cx + 4, cy + 3, badge_w, 13);
+                    fl_color(badge_fg);
+                    fl_draw(badge_text.c_str(), cx + 8, cy + 13);
+                    text_x = cx + 4 + badge_w + 5;
+                }
                 fl_font(FL_HELVETICA_BOLD, 10);
-                fl_color(is_pdf_container ? fl_rgb_color(210, 228, 255) : fl_rgb_color(210, 215, 225));
-                std::string label = (is_pdf_container ? "📄 " : "📁 ") + cbox.dir_name;
-                fl_draw(label.c_str(), cx + 4, cy + 13);
+                fl_color(title_fg);
+                fl_draw(cbox.dir_name.c_str(), text_x, cy + 13);
                 fl_pop_clip();
             }
         }

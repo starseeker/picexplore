@@ -1,5 +1,6 @@
 #include "info_panel.h"
 #include "../database.h"
+#include "../archive_image_provider.h"
 #include "../pdf_image_provider.h"
 #include "../platform.h"
 #include <FL/Fl.H>
@@ -198,36 +199,53 @@ std::string InfoPanel::format_exif_summary(const std::string& filepath) {
 
     const auto vp = parse_virtual_image_path(filepath);
     if (vp.is_virtual) {
-        prefix << "=== Embedded PDF Image ===\n";
-        prefix << "Source PDF: " << vp.container_path << "\n";
-        prefix << "Page: " << vp.page << "\n";
-        prefix << "Object ID: " << vp.obj_num << "\n";
+        if (vp.kind == ContainerKind::Pdf) {
+            prefix << "=== Embedded PDF Image ===\n";
+            prefix << "Source PDF: " << vp.container_path << "\n";
+            prefix << "Page: " << vp.page << "\n";
+            prefix << "Object ID: " << vp.obj_num << "\n";
 
-        PdfImageDescriptor desc;
-        if (default_pdf_image_provider().probe_image(vp.container_path, vp.obj_num, desc)) {
-            prefix << "Codec/Filter: " << (desc.filter.empty() ? "Uncompressed" : desc.filter) << "\n";
-            if (!desc.colorspace.empty()) {
-                prefix << "Color Space: " << desc.colorspace << "\n";
-            }
-            if (desc.bits_per_component > 0) {
-                prefix << "Bits/Component: " << desc.bits_per_component << "\n";
-            }
-            if (desc.has_smask) {
-                prefix << "Soft Mask (Alpha): Yes\n";
-            }
-            if (desc.encoded_size > 0) {
-                prefix << "Encoded Stream: " << format_size(desc.encoded_size) << "\n";
-            }
-            if (desc.ext == "jpg") {
-                auto extracted = default_pdf_image_provider().extract_image(vp.container_path, vp.obj_num);
-                if (extracted && extracted.bytes.size() >= 2 &&
-                    extracted.bytes[0] == 0xFF && extracted.bytes[1] == 0xD8) {
-                    parsed = (exif.parseFrom(extracted.bytes.data(),
-                                             static_cast<unsigned>(extracted.bytes.size())) == TinyEXIF::PARSE_SUCCESS);
+            PdfImageDescriptor desc;
+            if (default_pdf_image_provider().probe_image(vp.container_path, vp.obj_num, desc)) {
+                prefix << "Codec/Filter: " << (desc.filter.empty() ? "Uncompressed" : desc.filter) << "\n";
+                if (!desc.colorspace.empty()) {
+                    prefix << "Color Space: " << desc.colorspace << "\n";
+                }
+                if (desc.bits_per_component > 0) {
+                    prefix << "Bits/Component: " << desc.bits_per_component << "\n";
+                }
+                if (desc.has_smask) {
+                    prefix << "Soft Mask (Alpha): Yes\n";
+                }
+                if (desc.encoded_size > 0) {
+                    prefix << "Encoded Stream: " << format_size(desc.encoded_size) << "\n";
+                }
+                if (desc.ext == "jpg") {
+                    auto extracted = default_pdf_image_provider().extract_image(vp.container_path, vp.obj_num);
+                    if (extracted && extracted.bytes.size() >= 2 &&
+                        extracted.bytes[0] == 0xFF && extracted.bytes[1] == 0xD8) {
+                        parsed = (exif.parseFrom(extracted.bytes.data(),
+                                                 static_cast<unsigned>(extracted.bytes.size())) == TinyEXIF::PARSE_SUCCESS);
+                    }
                 }
             }
+            prefix << "\n";
+        } else {
+            const std::string badge = container_badge_label(vp.container_path);
+            const char* kind_str = (vp.kind == ContainerKind::OfficeZip) ? "Office Document" : "Archive";
+            prefix << "=== Embedded " << kind_str << " Image (" << badge << ") ===\n";
+            prefix << "Container: " << vp.container_path << "\n";
+            prefix << "Member Path: " << vp.member_path << "\n";
+
+            std::vector<uint8_t> bytes;
+            if (default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes) && !bytes.empty()) {
+                prefix << "Member Size: " << format_size(bytes.size()) << "\n";
+                if (bytes.size() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+                    parsed = (exif.parseFrom(bytes.data(), static_cast<unsigned>(bytes.size())) == TinyEXIF::PARSE_SUCCESS);
+                }
+            }
+            prefix << "\n";
         }
-        prefix << "\n";
     } else {
         std::ifstream file(filepath, std::ios::binary);
         if (!file.is_open()) return "";
@@ -766,8 +784,23 @@ void InfoPanel::rebuild_breadcrumb() {
         int by = panel_y + ROW_GAP + static_cast<int>(i) * (ROW_H + ROW_GAP);
         int bw = std::max(panel_w - MARGIN * 2 - indent, 20);
 
-        const bool is_pdf = is_dir && is_pdf_file(abs_path);
-        std::string display_name = is_dir ? ((is_pdf ? "📄 " : "📁 ") + label) : ("📄 " + label);
+        const ContainerKind ck = is_dir ? classify_container_file(abs_path) : ContainerKind::None;
+        std::string display_name;
+        Fl_Color crumb_color = fl_rgb_color(100, 180, 255);
+        if (!is_dir) {
+            display_name = label;
+        } else if (ck == ContainerKind::Pdf) {
+            display_name = "[PDF] " + label;
+            crumb_color = fl_rgb_color(155, 205, 255);
+        } else if (ck == ContainerKind::OfficeZip) {
+            display_name = "[" + container_badge_label(abs_path) + "] " + label;
+            crumb_color = fl_rgb_color(115, 220, 215);
+        } else if (ck == ContainerKind::Archive) {
+            display_name = "[" + container_badge_label(abs_path) + "] " + label;
+            crumb_color = fl_rgb_color(240, 195, 115);
+        } else {
+            display_name = "[DIR] " + label;
+        }
         std::string dlabel = truncate(display_name, bw);
 
         if (is_dir) {
@@ -776,7 +809,7 @@ void InfoPanel::rebuild_breadcrumb() {
             btn->copy_label(dlabel.c_str());
             btn->box(FL_FLAT_BOX);
             btn->color(fl_darker(FL_DARK2));
-            btn->labelcolor(is_pdf ? fl_rgb_color(155, 205, 255) : fl_rgb_color(100, 180, 255));
+            btn->labelcolor(crumb_color);
             btn->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
             btn->labelsize(font_size_);
             btn->labelfont(FL_HELVETICA);

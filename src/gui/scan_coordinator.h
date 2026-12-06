@@ -21,6 +21,8 @@ public:
     void track_existing(const std::string& path) { if (!worker_.joinable()) known_.emplace(path, Record{}); }
     void set_recursive(bool recursive) { if (!worker_.joinable()) recursive_ = recursive; }
     void set_include_pdfs(bool include_pdfs) { if (!worker_.joinable()) include_pdfs_ = include_pdfs; }
+    void set_include_office(bool include_office) { if (!worker_.joinable()) include_office_ = include_office; }
+    void set_include_archives(bool include_archives) { if (!worker_.joinable()) include_archives_ = include_archives; }
     void set_explicit_files(std::vector<std::string> files) {
         if (!worker_.joinable()) {
             has_explicit_files_ = true;
@@ -43,6 +45,10 @@ private:
         FileStamp stamp;
         std::vector<PdfImageDescriptor> images;
     };
+    struct ArchiveRecord {
+        FileStamp stamp;
+        std::vector<ArchiveImageDescriptor> images;
+    };
     std::string directory_, db_path_;
     EventPublisher update_queue_;
     std::thread worker_;
@@ -53,6 +59,8 @@ private:
     bool explicit_rescan_ = false;
     bool recursive_ = true;
     bool include_pdfs_ = true;
+    bool include_office_ = true;
+    bool include_archives_ = true;
     bool has_explicit_files_ = false;
     bool initial_db_reconciled_ = false;
     bool reported_dir_error_ = false;
@@ -60,6 +68,7 @@ private:
     std::vector<std::pair<std::string, std::string>> renames_;
     std::unordered_map<std::string, Record> known_;
     std::unordered_map<std::string, PdfRecord> known_pdfs_;
+    std::unordered_map<std::string, ArchiveRecord> known_archives_;
     void run();
     bool reconcile(DatabaseManager& db);
     void rename(DatabaseManager& db, const std::string& from, const std::string& to);

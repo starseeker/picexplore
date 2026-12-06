@@ -74,12 +74,18 @@ void ScanCoordinator::rename(DatabaseManager& db, const std::string& from, const
         known_pdfs_[to] = std::move(pdf_it->second);
         known_pdfs_.erase(pdf_it);
     }
+    auto arc_it = known_archives_.find(from);
+    if (arc_it != known_archives_.end()) {
+        known_archives_[to] = std::move(arc_it->second);
+        known_archives_.erase(arc_it);
+    }
 }
 
 // Returns true if a short retry is useful (e.g. a file was still being written).
 bool ScanCoordinator::reconcile(DatabaseManager& db) {
     std::unordered_set<std::string> seen;
     std::unordered_set<std::string> seen_pdfs;
+    std::unordered_set<std::string> seen_archives;
     std::vector<std::string> stale_db_paths;
     bool complete = true, retry = false;
     bool any_changes = !initial_db_reconciled_;
@@ -315,6 +321,150 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         return !stop_requested_;
     };
 
+    auto container_enabled = [&](ContainerKind ck) -> bool {
+        if (ck == ContainerKind::Pdf) return include_pdfs_;
+        if (ck == ContainerKind::OfficeZip) return include_office_;
+        if (ck == ContainerKind::Archive) return include_archives_;
+        return false;
+    };
+
+    auto process_archive = [&](const std::string& arc_path, bool is_explicit) -> bool {
+        const ContainerKind ck = classify_container_file(arc_path);
+        if (!container_enabled(ck)) return true;
+
+        FileStamp before;
+        if (!read_file_stamp(arc_path, before)) {
+            if (!is_explicit || errno != ENOENT) {
+                seen_archives.insert(arc_path);
+                auto ait = known_archives_.find(arc_path);
+                if (ait != known_archives_.end()) {
+                    for (const auto& d : ait->second.images) {
+                        seen.insert(make_virtual_archive_path(arc_path, d.member_path));
+                    }
+                }
+                retry = true;
+            }
+            return true;
+        }
+
+        seen_archives.insert(arc_path);
+        auto ait = known_archives_.find(arc_path);
+        if (ait == known_archives_.end() || ait->second.stamp != before) {
+            CachedArchiveContainer cached;
+            if (db.is_open() && db.get_archive_container(arc_path, cached) && cached.stamp == before) {
+                known_archives_[arc_path] = ArchiveRecord{before, std::move(cached.images)};
+            } else {
+                std::vector<ArchiveImageDescriptor> descs;
+                std::string arc_err;
+                bool ok = default_archive_image_provider().list_images(arc_path, descs, &stop_requested_, &arc_err);
+                if (stop_requested_) return false;
+                FileStamp after;
+                if (!read_file_stamp(arc_path, after) || after != before) {
+                    retry = true;
+                    return true;
+                }
+                if (ok && db.is_open()) {
+                    db.store_archive_container(arc_path, before, descs);
+                }
+                known_archives_[arc_path] = ArchiveRecord{before, std::move(descs)};
+            }
+            ait = known_archives_.find(arc_path);
+        }
+
+        for (const auto& d : ait->second.images) {
+            if (stop_requested_) return false;
+            const std::string vpath = make_virtual_archive_path(arc_path, d.member_path);
+            seen.insert(vpath);
+
+            auto known = known_.find(vpath);
+            if (known != known_.end() && known->second.stamp == before &&
+                (known->second.width > 0 || known->second.fail_count >= 3)) {
+                continue;
+            }
+
+            std::string cached_hash;
+            ImageMetadata cached_meta{};
+            int best_thumb_size = 0;
+            bool had_stale = false;
+            const bool db_hit = db.is_open() &&
+                db.get_cached_file_record(vpath, before, cached_hash, cached_meta, best_thumb_size, &had_stale);
+            if (db_hit) {
+                Record record;
+                record.stamp = before;
+                record.hash = cached_hash;
+                record.width = cached_meta.orig_width;
+                record.height = cached_meta.orig_height;
+                const bool changed = known == known_.end() || known->second.stamp != before ||
+                    known->second.width != record.width || known->second.hash != record.hash;
+                known_[vpath] = record;
+                if (changed) {
+                    any_changes = true;
+                    const uint64_t display_size = d.uncompressed_size > 0 ? d.uncompressed_size : before.size;
+                    auto event = UpdateEvent::make_image_discovered(
+                        vpath, record.hash, record.width, record.height,
+                        record.height > 0 ? double(record.width) / record.height : 1.0,
+                        display_size, before.modified_ns / 1000000000,
+                        best_thumb_size > 0 ? canonical_thumb_quality(best_thumb_size) : ThumbQuality::NONE);
+                    event.image.stamp = before;
+                    update_queue_.enqueue(std::move(event));
+                }
+                continue;
+            }
+            if (had_stale) {
+                stale_db_paths.push_back(vpath);
+            }
+
+            if (d.width > 0 && d.height > 0) {
+                Record record;
+                record.stamp = before;
+                record.width = d.width;
+                record.height = d.height;
+                const bool changed = known == known_.end() || known->second.stamp != before ||
+                    known->second.width != record.width || known->second.height != record.height;
+                known_[vpath] = record;
+                if (changed) {
+                    any_changes = true;
+                    const uint64_t display_size = d.uncompressed_size > 0 ? d.uncompressed_size : before.size;
+                    auto event = UpdateEvent::make_image_discovered(
+                        vpath, "", record.width, record.height,
+                        double(record.width) / record.height,
+                        display_size, before.modified_ns / 1000000000,
+                        ThumbQuality::NONE);
+                    event.image.stamp = before;
+                    update_queue_.enqueue(std::move(event));
+                }
+            } else {
+                uncached_batch.push_back(UncachedFile{vpath, before});
+                if (uncached_batch.size() >= 256) {
+                    if (!flush_header_batch()) return false;
+                }
+            }
+        }
+        return !stop_requested_;
+    };
+
+    // Prioritize regular uncompressed images first, then fast random-access containers
+    // (PDF / Office / ZIP), then sequential archives (.tar.gz / .7z / etc.) last!
+    struct DeferredContainer {
+        std::string path;
+        ContainerKind kind = ContainerKind::None;
+        bool is_explicit = false;
+        uint64_t size = 0;
+    };
+    std::vector<DeferredContainer> deferred_fast_containers;
+    std::vector<DeferredContainer> deferred_seq_archives;
+
+    auto enqueue_container = [&](const std::string& cpath, ContainerKind ck, bool is_explicit) {
+        if (!container_enabled(ck)) return;
+        FileStamp st;
+        uint64_t sz = read_file_stamp(cpath, st) ? st.size : 0;
+        if (ck == ContainerKind::Archive && is_sequential_archive_file(cpath)) {
+            deferred_seq_archives.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
+        } else {
+            deferred_fast_containers.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
+        }
+    };
+
     size_t found = 0;
     if (has_explicit_files_) {
         for (const auto& raw_path : explicit_files_) {
@@ -323,8 +473,9 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             if (!is_cache_or_db_path(path, db_path_)) {
                 if (is_image_file(path)) {
                     if (!process_file(path, true)) break;
-                } else if (include_pdfs_ && is_pdf_file(path)) {
-                    if (!process_pdf(path, true)) break;
+                } else {
+                    const ContainerKind ck = classify_container_file(path);
+                    if (ck != ContainerKind::None) enqueue_container(path, ck, true);
                 }
             }
             if (++found % 1000 == 0) update_queue_.enqueue(UpdateEvent::make_scan_progress(static_cast<int>(found)));
@@ -406,10 +557,9 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                         if (!process_file(child, false)) {
                             break;
                         }
-                    } else if (include_pdfs_ && is_pdf_file(child)) {
-                        if (!process_pdf(child, false)) {
-                            break;
-                        }
+                    } else {
+                        const ContainerKind ck = classify_container_file(child);
+                        if (ck != ContainerKind::None) enqueue_container(child, ck, false);
                     }
                 }
 
@@ -420,6 +570,29 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         }
     }
 
+    // Phase 1 complete: flush all regular uncompressed images before opening containers.
+    if (!flush_header_batch() || stop_requested_) return false;
+
+    // Phase 2: fast random-access containers (PDF, Office ZIP, ZIP/CBZ), smallest first.
+    std::sort(deferred_fast_containers.begin(), deferred_fast_containers.end(),
+              [](const DeferredContainer& a, const DeferredContainer& b) { return a.size < b.size; });
+    for (const auto& c : deferred_fast_containers) {
+        if (stop_requested_) return false;
+        if (c.kind == ContainerKind::Pdf) {
+            if (!process_pdf(c.path, c.is_explicit)) return false;
+        } else {
+            if (!process_archive(c.path, c.is_explicit)) return false;
+        }
+    }
+    if (!flush_header_batch() || stop_requested_) return false;
+
+    // Phase 3: sequential / potentially large archives (.tar.gz, .tar.xz, .7z, etc.), smallest first.
+    std::sort(deferred_seq_archives.begin(), deferred_seq_archives.end(),
+              [](const DeferredContainer& a, const DeferredContainer& b) { return a.size < b.size; });
+    for (const auto& c : deferred_seq_archives) {
+        if (stop_requested_) return false;
+        if (!process_archive(c.path, c.is_explicit)) return false;
+    }
     if (!flush_header_batch() || stop_requested_) return false;
     std::vector<std::string> deleted_paths;
     if (complete) {
@@ -429,7 +602,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         if (db.is_open() && !has_explicit_files_ && !initial_db_reconciled_) {
             for (const auto& image : db.get_images_for_directory(directory_)) {
                 const auto vp = parse_virtual_image_path(image.path);
-                if (vp.is_virtual && !include_pdfs_) continue;
+                if (vp.is_virtual && !container_enabled(vp.kind)) continue;
                 if (!recursive_) {
                     const std::string& scope_path = vp.is_virtual ? vp.container_path : image.path;
                     if (fs::path(scope_path).parent_path().lexically_normal().string() != directory_) {
@@ -442,6 +615,10 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         }
         for (auto it = known_pdfs_.begin(); it != known_pdfs_.end(); ) {
             if (!seen_pdfs.count(it->first)) it = known_pdfs_.erase(it);
+            else ++it;
+        }
+        for (auto it = known_archives_.begin(); it != known_archives_.end(); ) {
+            if (!seen_archives.count(it->first)) it = known_archives_.erase(it);
             else ++it;
         }
         for (const auto& path : candidates) {
@@ -457,8 +634,9 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             if (ok && !tx.remove_file_record(path)) ok = false;
         }
         for (const auto& path : deleted_paths) {
-            // Do not erase cached virtual PDF records merely because the user toggled PDF scanning off.
-            if (!include_pdfs_ && parse_virtual_image_path(path).is_virtual) continue;
+            // Do not erase cached virtual container records merely because the user toggled that container type off.
+            const auto vp = parse_virtual_image_path(path);
+            if (vp.is_virtual && !container_enabled(vp.kind)) continue;
             if (ok && !tx.remove_file_record(path)) ok = false;
         }
         if (!ok || !tx.commit()) {

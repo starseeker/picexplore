@@ -13,6 +13,8 @@ struct AppSettings {
     double hierarchy_thumbnail_threshold = 1.0;
     bool deduplicate_flat_views = true;
     bool include_pdfs = true;
+    bool include_office = true;
+    bool include_archives = true;
     int sift_thumbnail_size = 512;
     std::string default_layout = "hierarchical-treemap";
     std::string default_treemap_metric = "file-size";
