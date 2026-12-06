@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -599,6 +600,16 @@ public:
         uint64_t total_bytes = 0;
         for (const auto& entry : fs::directory_iterator(root, ec)) {
             if (!entry.is_directory(ec)) continue;
+            const std::string dname = entry.path().filename().string();
+            // Clean up orphaned .tmp.<pid> directories left behind by killed/crashed runs
+            const size_t tmp_pos = dname.find(".tmp.");
+            if (tmp_pos != std::string::npos) {
+                const auto age = fs::file_time_type::clock::now() - entry.last_write_time(ec);
+                if (!ec && age > std::chrono::minutes(10)) {
+                    fs::remove_all(entry.path(), ec);
+                    continue;
+                }
+            }
             SubInfo info;
             info.path = entry.path();
             info.mtime = entry.last_write_time(ec);

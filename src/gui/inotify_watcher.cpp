@@ -94,6 +94,7 @@ void InotifyWatcher::add_watch_recursive(const std::string& root_path) {
         while (!stop_requested_ && (ent = readdir(dp)) != nullptr) {
             const char* name = ent->d_name;
             if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+            if (is_ignored_directory_name(name)) continue;
 
             bool is_dir = false;
 #ifdef DT_DIR

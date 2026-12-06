@@ -40,6 +40,7 @@ private:
         std::string hash;
         int width = 0, height = 0;
         int fail_count = 0;
+        bool stat_deferred = false;
     };
     struct PdfRecord {
         FileStamp stamp;

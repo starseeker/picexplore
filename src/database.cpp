@@ -1393,8 +1393,16 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
         } else if ((ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) && include_office) {
             doc_containers.push_back(std::move(path));
         } else if (ck == ContainerKind::Archive && include_archives) {
-            if (is_sequential_archive_file(path)) seq_archives.push_back(std::move(path));
-            else zip_archives.push_back(std::move(path));
+            if (is_sequential_archive_file(path)) {
+                constexpr uint64_t MAX_AUTO_SEQ_ARCHIVE_BYTES = 256ULL * 1024 * 1024;
+                std::error_code sz_ec;
+                const auto fsz = fs::file_size(path, sz_ec);
+                if (!sz_ec && fsz <= MAX_AUTO_SEQ_ARCHIVE_BYTES) {
+                    seq_archives.push_back(std::move(path));
+                }
+            } else {
+                zip_archives.push_back(std::move(path));
+            }
         }
     };
     try {
@@ -1405,7 +1413,10 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
                 std::string path = normalize_path(entry.path().string());
                 std::error_code ec;
                 if (entry.is_directory(ec)) {
-                    if (is_cache_or_db_path(path)) it.disable_recursion_pending();
+                    if (is_cache_or_db_path(path) ||
+                        is_ignored_directory_name(entry.path().filename().string())) {
+                        it.disable_recursion_pending();
+                    }
                 } else if (entry.is_regular_file(ec)) {
                     push_path(std::move(path));
                 }

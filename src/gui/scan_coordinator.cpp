@@ -106,9 +106,20 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
     std::vector<UncachedFile> uncached_batch;
     uncached_batch.reserve(256);
 
+    constexpr size_t FAST_HEADER_PROBE_LIMIT = 512;
+    constexpr uint64_t MAX_AUTO_SEQ_ARCHIVE_BYTES = 256ULL * 1024 * 1024;
+    size_t uncached_regular_probed = 0;
+    size_t batch_flushes = 0;
+    auto current_batch_limit = [&]() -> size_t {
+        if (batch_flushes == 0) return 16;
+        if (batch_flushes == 1) return 64;
+        return 256;
+    };
+
     auto flush_header_batch = [&]() -> bool {
         if (uncached_batch.empty()) return true;
         if (stop_requested_) return false;
+        ++batch_flushes;
 
         if (uncached_batch.size() == 1) {
             auto& item = uncached_batch[0];
@@ -193,7 +204,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                 }
             }
             if (known != known_.end() && known->second.stamp == before &&
-                (known->second.width > 0 || known->second.fail_count >= 3)) {
+                (known->second.width > 0 || known->second.stat_deferred || known->second.fail_count >= 3)) {
                 return true;
             }
             std::string cached_hash;
@@ -223,8 +234,29 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             if (had_stale) {
                 stale_db_paths.push_back(path);
             }
+            // On huge cold volumes (>512 uncached files), switch to stat-first discovery so
+            // slow spinning HDDs aren't stalled opening 100k+ files before showing the tree.
+            // Exact dimensions are backfilled automatically when ThumbnailPipeline decodes visible items.
+            if (!is_explicit && uncached_regular_probed >= FAST_HEADER_PROBE_LIMIT) {
+                Record record;
+                record.stamp = before;
+                record.width = 0;
+                record.height = 0;
+                record.stat_deferred = true;
+                const bool changed = known == known_.end() || known->second.stamp != before;
+                known_[path] = record;
+                if (changed) {
+                    any_changes = true;
+                    auto event = UpdateEvent::make_image_discovered(path, "", 0, 0, 1.0,
+                        before.size, before.modified_ns / 1000000000, ThumbQuality::NONE);
+                    event.image.stamp = before;
+                    update_queue_.enqueue(std::move(event));
+                }
+                return true;
+            }
+            ++uncached_regular_probed;
             uncached_batch.push_back(UncachedFile{path, before});
-            if (uncached_batch.size() >= 256) {
+            if (uncached_batch.size() >= current_batch_limit()) {
                 return flush_header_batch();
             }
         } else if (!is_explicit || errno != ENOENT) {
@@ -433,9 +465,25 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                     event.image.stamp = before;
                     update_queue_.enqueue(std::move(event));
                 }
+            } else if (!is_explicit && uncached_regular_probed >= FAST_HEADER_PROBE_LIMIT) {
+                Record record;
+                record.stamp = before;
+                record.stat_deferred = true;
+                const bool changed = known == known_.end() || known->second.stamp != before;
+                known_[vpath] = record;
+                if (changed) {
+                    any_changes = true;
+                    const uint64_t display_size = d.uncompressed_size > 0 ? d.uncompressed_size : before.size;
+                    auto event = UpdateEvent::make_image_discovered(
+                        vpath, "", 0, 0, 1.0,
+                        display_size, before.modified_ns / 1000000000, ThumbQuality::NONE);
+                    event.image.stamp = before;
+                    update_queue_.enqueue(std::move(event));
+                }
             } else {
+                ++uncached_regular_probed;
                 uncached_batch.push_back(UncachedFile{vpath, before});
-                if (uncached_batch.size() >= 256) {
+                if (uncached_batch.size() >= current_batch_limit()) {
                     if (!flush_header_batch()) return false;
                 }
             }
@@ -468,6 +516,8 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             deferred_legacy_docs.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
         } else if (ck == ContainerKind::Archive) {
             if (is_sequential_archive_file(cpath)) {
+                // Avoid stalling background scans on giant multi-GB backup tarballs unless explicitly targeted.
+                if (!is_explicit && sz > MAX_AUTO_SEQ_ARCHIVE_BYTES) return;
                 deferred_seq_archives.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
             } else {
                 deferred_zip_archives.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
@@ -561,7 +611,9 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                 }
 
                 if (is_dir) {
-                    if (recursive_) dir_stack.push_back(std::move(child));
+                    if (recursive_ && !is_ignored_directory_name(ent.name)) {
+                        dir_stack.push_back(std::move(child));
+                    }
                 } else if (is_reg) {
                     if (is_image_file(child)) {
                         if (!process_file(child, false)) {
@@ -683,13 +735,21 @@ void ScanCoordinator::run() {
     DatabaseManager db;
     if (!db_path_.empty() && !db.open(db_path_)) error("Could not open the image cache. Check permissions and use File > Rescan to retry.");
     unsigned retries = 0;
+    auto t0 = std::chrono::steady_clock::now();
     bool retry = reconcile(db);
+    auto last_reconcile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
     while (!stop_requested_) {
         std::vector<std::pair<std::string, std::string>> renames;
         bool was_explicit = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            const auto delay = retry && retries < 3 ? std::chrono::milliseconds(250 << retries++) : std::chrono::milliseconds(30000);
+            // Adapt periodic background reconcile interval to drive speed so large slow
+            // backup volumes go idle after scanning instead of re-walking every 30s.
+            const int64_t adaptive_ms = std::clamp<int64_t>(last_reconcile_ms * 20, 30000, 600000);
+            const auto delay = retry && retries < 3
+                ? std::chrono::milliseconds(250 << retries++)
+                : std::chrono::milliseconds(adaptive_ms);
             wake_.wait_for(lock, delay, [this] { return stop_requested_ || dirty_; });
             if (stop_requested_) break;
             if (dirty_) {
@@ -706,6 +766,9 @@ void ScanCoordinator::run() {
             reported_dir_error_ = false;
         }
         for (const auto& item : renames) rename(db, item.first, item.second);
+        t0 = std::chrono::steady_clock::now();
         retry = reconcile(db);
+        last_reconcile_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
     }
 }
