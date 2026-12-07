@@ -2307,7 +2307,13 @@ public:
         std::string off_tok = tp.read_token();
         uint64_t startxref = 0;
         try {
-            startxref = std::stoull(off_tok);
+            if (!off_tok.empty() && off_tok[0] == '-') {
+                // Recover >2 GiB PDFs written by buggy 32-bit tools that signed-overflowed startxref.
+                const int64_t signed_off = std::stoll(off_tok);
+                startxref = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(signed_off)));
+            } else {
+                startxref = std::stoull(off_tok);
+            }
         } catch (...) {
             if (error_out) *error_out = "Invalid startxref offset";
             return false;
@@ -2548,8 +2554,18 @@ public:
         PdfImageDescriptor desc;
         if (!fill_image_descriptor(obj, obj_num, 0, desc)) return false;
 
+        constexpr uint64_t MAX_STREAM_HASH_BYTES = 1024ULL * 1024 * 1024;
+        const bool unencrypted = !security_.active ||
+            security_.stream_cipher == PdfSecurityHandler::Cipher::None ||
+            obj.owner_obj <= 0 || obj.owner_obj == security_.encrypt_obj_num ||
+            stream_uses_identity_crypt(obj);
+        const bool stream_from_file = unencrypted && obj.stream_length > MAX_STREAM_READ_BYTES &&
+                                      obj.stream_length <= MAX_STREAM_HASH_BYTES;
+
         std::vector<uint8_t> raw_bytes;
-        if (!read_raw_stream(obj, raw_bytes)) return false;
+        if (!stream_from_file) {
+            if (!read_raw_stream(obj, raw_bytes)) return false;
+        }
 
         XXH3_state_t* state = XXH3_createState();
         if (!state) return false;
@@ -2576,7 +2592,27 @@ public:
                 XXH3_128bits_update(state, cs.palette.data(), cs.palette.size());
             }
         }
-        XXH3_128bits_update(state, raw_bytes.data(), raw_bytes.size());
+        if (stream_from_file) {
+            uint64_t rem = obj.stream_length;
+            uint64_t cur = obj.stream_offset;
+            std::vector<uint8_t> hbuf;
+            while (rem > 0) {
+                if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+                    XXH3_freeState(state);
+                    return false;
+                }
+                const size_t chunk_sz = static_cast<size_t>(std::min<uint64_t>(rem, 262144));
+                if (!read_file_slice(cur, chunk_sz, hbuf) || hbuf.empty()) {
+                    XXH3_freeState(state);
+                    return false;
+                }
+                XXH3_128bits_update(state, hbuf.data(), hbuf.size());
+                cur += hbuf.size();
+                rem -= hbuf.size();
+            }
+        } else {
+            XXH3_128bits_update(state, raw_bytes.data(), raw_bytes.size());
+        }
 
         if (desc.filter == "JBIG2Decode") {
             std::vector<std::string> h_filters;
@@ -2623,9 +2659,6 @@ public:
         if (!fill_image_descriptor(obj, obj_num, 0, desc)) return false;
         if (!PdfImageProvider::supports_streaming(desc)) return false;
 
-        std::vector<uint8_t> data;
-        if (!read_raw_stream(obj, data)) return false;
-
         std::vector<std::string> filters;
         std::vector<PdfValue> parms;
         extract_filters(obj, filters, parms);
@@ -2640,6 +2673,17 @@ public:
             active_filters.push_back(filters[i]);
             active_parms.push_back(parms[i]);
         }
+
+        // Direct-from-file chunked Flate streaming: handles arbitrarily large (>128MB)
+        // unencrypted FlateDecode streams with O(width) RAM!
+        if (active_filters.size() == 1 && (active_filters[0] == "FlateDecode" || active_filters[0] == "Fl") &&
+            can_stream_raw_unencrypted(obj)) {
+            return stream_flate_from_file(obj, active_parms[0], desc.width, desc.height,
+                                          desc.bits_per_component, cs, decode_arr, out_w, out_h, row_cb, cancelled);
+        }
+
+        std::vector<uint8_t> data;
+        if (!read_raw_stream(obj, data)) return false;
 
         // Apply any pre-codec wrapper filters before the terminal filter
         if (!active_filters.empty()) {
@@ -2844,7 +2888,11 @@ private:
                     if (index_->xref.find(obj_id) == index_->xref.end()) {
                         XRefEntry e;
                         e.type = 1;
-                        e.field2 = std::stoull(off_s);
+                        if (!off_s.empty() && off_s[0] == '-') {
+                            e.field2 = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(std::stoll(off_s))));
+                        } else {
+                            e.field2 = std::stoull(off_s);
+                        }
                         e.field3 = std::stoi(gen_s);
                         index_->xref[obj_id] = e;
                     }
@@ -3064,7 +3112,20 @@ private:
         auto xit = index_->xref.find(obj_num);
         if (xit == index_->xref.end()) return false;
         if (xit->second.type == 1) {
-            return parse_indirect_object_at(pdf_base_offset_ + xit->second.field2, out);
+            if (parse_indirect_object_at(pdf_base_offset_ + xit->second.field2, out) &&
+                out.owner_obj == obj_num) {
+                return true;
+            }
+            // Recover >2 GiB PDFs whose 32-bit writer wrote abs(int32_t(offset)) instead of uint64.
+            if (file_size_ > 0x80000000ULL && xit->second.field2 > 0 && xit->second.field2 < 0x80000000ULL) {
+                const uint64_t alt = (1ULL << 32) - xit->second.field2;
+                if (pdf_base_offset_ + alt < file_size_ &&
+                    parse_indirect_object_at(pdf_base_offset_ + alt, out) &&
+                    out.owner_obj == obj_num) {
+                    return true;
+                }
+            }
+            return false;
         }
         if (xit->second.type == 2) {
             int stm_id = static_cast<int>(xit->second.field2);
@@ -4583,13 +4644,169 @@ private:
         return true;
     }
 
+    bool can_stream_raw_unencrypted(const PdfValue& stm) {
+        constexpr uint64_t MAX_DIRECT_STREAM_BYTES = 1024ULL * 1024 * 1024;
+        if (!stm.is_stream() || stm.stream_length == 0 || stm.stream_length > MAX_DIRECT_STREAM_BYTES) {
+            return false;
+        }
+        return !security_.active ||
+               security_.stream_cipher == PdfSecurityHandler::Cipher::None ||
+               stm.owner_obj <= 0 || stm.owner_obj == security_.encrypt_obj_num ||
+               stream_uses_identity_crypt(stm);
+    }
+
+    bool stream_flate_from_file(const PdfValue& stm,
+                                const PdfValue& parm,
+                                int w, int h, int bpc,
+                                const ColorSpaceInfo& cs,
+                                const std::vector<double>& decode_arr,
+                                int& out_w, int& out_h,
+                                const std::function<bool(int y, const uint8_t* rgb_row)>& row_cb,
+                                const std::atomic<bool>* cancelled) {
+        if (w <= 0 || h <= 0 || (bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16)) return false;
+        const int nc = cs.num_components;
+        const size_t row_bytes = (static_cast<size_t>(w) * nc * bpc + 7) / 8;
+        if (row_bytes == 0) return false;
+
+        int pred = 1, p_cols = w, p_colors = nc, p_bpc = bpc;
+        if (parm.is_dict()) {
+            if (auto* v = parm.dict_get("Predictor")) pred = static_cast<int>(v->as_int(1));
+            if (auto* v = parm.dict_get("Columns")) p_cols = static_cast<int>(v->as_int(w));
+            if (auto* v = parm.dict_get("Colors")) p_colors = static_cast<int>(v->as_int(nc));
+            if (auto* v = parm.dict_get("BitsPerComponent")) p_bpc = static_cast<int>(v->as_int(bpc));
+        }
+
+        const bool png_pred = (pred >= 10 && pred <= 15 && p_cols == w && p_colors == nc && p_bpc == bpc);
+        const bool tiff_pred = (pred == 2 && p_cols == w && p_colors == nc && p_bpc == 8);
+        if (pred > 1 && !png_pred && !tiff_pred) {
+            std::vector<uint8_t> comp;
+            if (!read_raw_stream(stm, comp)) return false;
+            return stream_flate_sample_rows(comp, parm, w, h, bpc, cs, decode_arr, out_w, out_h, row_cb, cancelled);
+        }
+
+        const size_t stride = row_bytes + (png_pred ? 1 : 0);
+        const size_t bpp = std::max<size_t>(1, (static_cast<size_t>(p_colors) * p_bpc + 7) / 8);
+
+        z_stream zs{};
+        bool raw_deflate = false;
+        if (inflateInit(&zs) != Z_OK) return false;
+
+        std::vector<uint8_t> in_buf;
+        std::vector<uint8_t> out_chunk(65536);
+        std::vector<uint8_t> line_buf;
+        line_buf.reserve(stride * 2);
+        std::vector<uint8_t> decoded_row(row_bytes, 0);
+        std::vector<uint8_t> prev_row(row_bytes, 0);
+        std::vector<uint8_t> rgb_row(static_cast<size_t>(w) * 3, 255);
+
+        uint64_t file_cur = stm.stream_offset;
+        uint64_t file_rem = stm.stream_length;
+        auto refill = [&]() -> bool {
+            if (file_rem == 0) return false;
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(file_rem, 65536));
+            if (!read_file_slice(file_cur, n, in_buf) || in_buf.empty()) return false;
+            file_cur += in_buf.size();
+            file_rem -= in_buf.size();
+            zs.next_in = in_buf.data();
+            zs.avail_in = static_cast<uInt>(in_buf.size());
+            return true;
+        };
+
+        out_w = w;
+        out_h = h;
+        int y = 0;
+        bool ok = true;
+
+        auto emit_line = [&](const uint8_t* src_line) -> bool {
+            if (png_pred) {
+                const uint8_t ftype = src_line[0];
+                const uint8_t* raw = src_line + 1;
+                for (size_t x = 0; x < row_bytes; ++x) {
+                    uint8_t left = (x >= bpp) ? decoded_row[x - bpp] : 0;
+                    uint8_t up = prev_row[x];
+                    uint8_t up_left = (x >= bpp) ? prev_row[x - bpp] : 0;
+                    switch (ftype) {
+                        case 0: decoded_row[x] = raw[x]; break;
+                        case 1: decoded_row[x] = static_cast<uint8_t>(raw[x] + left); break;
+                        case 2: decoded_row[x] = static_cast<uint8_t>(raw[x] + up); break;
+                        case 3: decoded_row[x] = static_cast<uint8_t>(raw[x] + ((int(left) + int(up)) >> 1)); break;
+                        case 4: decoded_row[x] = static_cast<uint8_t>(raw[x] + paeth_predictor(left, up, up_left)); break;
+                        default: decoded_row[x] = raw[x]; break;
+                    }
+                }
+                std::memcpy(prev_row.data(), decoded_row.data(), row_bytes);
+            } else if (tiff_pred) {
+                std::memcpy(decoded_row.data(), src_line, row_bytes);
+                for (int x = 1; x < w; ++x) {
+                    for (int c = 0; c < nc; ++c) {
+                        decoded_row[static_cast<size_t>(x) * nc + c] = static_cast<uint8_t>(
+                            decoded_row[static_cast<size_t>(x) * nc + c] +
+                            decoded_row[static_cast<size_t>(x - 1) * nc + c]);
+                    }
+                }
+            } else {
+                std::memcpy(decoded_row.data(), src_line, row_bytes);
+            }
+            convert_sample_row_to_rgb(decoded_row.data(), w, bpc, cs, decode_arr, rgb_row.data());
+            return row_cb(y++, rgb_row.data());
+        };
+
+        while (y < h) {
+            if ((y & 31) == 0 && cancelled && cancelled->load(std::memory_order_relaxed)) {
+                ok = false;
+                break;
+            }
+            if (zs.avail_in == 0 && !refill()) {
+                // No more compressed input; allow inflate to flush remaining output once.
+            }
+            zs.next_out = out_chunk.data();
+            zs.avail_out = static_cast<uInt>(out_chunk.size());
+            int rc = inflate(&zs, Z_NO_FLUSH);
+            if (rc == Z_DATA_ERROR && !raw_deflate && y == 0 && line_buf.empty()) {
+                inflateEnd(&zs);
+                zs = {};
+                file_cur = stm.stream_offset;
+                file_rem = stm.stream_length;
+                if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+                raw_deflate = true;
+                continue;
+            }
+            const size_t produced = out_chunk.size() - zs.avail_out;
+            if (produced > 0) {
+                line_buf.insert(line_buf.end(), out_chunk.data(), out_chunk.data() + produced);
+                size_t consumed = 0;
+                while (y < h && line_buf.size() - consumed >= stride) {
+                    if (!emit_line(line_buf.data() + consumed)) {
+                        ok = false;
+                        break;
+                    }
+                    consumed += stride;
+                }
+                if (consumed > 0) {
+                    line_buf.erase(line_buf.begin(), line_buf.begin() + static_cast<std::ptrdiff_t>(consumed));
+                }
+                if (!ok) break;
+            }
+            if (rc == Z_STREAM_END) break;
+            if (rc != Z_OK && rc != Z_BUF_ERROR) {
+                if (y == 0) ok = false;
+                break;
+            }
+            if (produced == 0 && zs.avail_in == 0 && file_rem == 0) break;
+        }
+        inflateEnd(&zs);
+        if (!ok || y == 0) return false;
+        std::fill(rgb_row.begin(), rgb_row.end(), 255);
+        while (y < h) {
+            if (!row_cb(y++, rgb_row.data())) return false;
+        }
+        return true;
+    }
+
     bool decode_stream_to_rgb(const PdfValue& obj, const PdfImageDescriptor& desc,
                               int target_w, int target_h,
                               std::vector<uint8_t>& rgb_out, int& out_w, int& out_h,
                               const std::atomic<bool>* cancelled) {
-        std::vector<uint8_t> data;
-        if (!read_raw_stream(obj, data)) return false;
-
         std::vector<std::string> filters;
         std::vector<PdfValue> parms;
         extract_filters(obj, filters, parms);
@@ -4606,6 +4823,7 @@ private:
         }
 
         // Streaming box-downsample helper for large FlateDecode images when scaled thumbnails are requested.
+        // Streams directly from file when unencrypted so even >128MB compressed streams decode with O(width) RAM!
         const bool downscale = (target_w > 0 && target_h > 0 && (desc.width > target_w || desc.height > target_h));
         if (active_filters.size() == 1 && (active_filters[0] == "FlateDecode" || active_filters[0] == "Fl") && downscale) {
             const double sc = std::min({1.0, static_cast<double>(target_w) / desc.width, static_cast<double>(target_h) / desc.height});
@@ -4626,21 +4844,31 @@ private:
                     std::fill(sums.begin(), sums.end(), 0);
                 };
                 int sw = 0, sh = 0;
-                if (stream_flate_sample_rows(data, active_parms[0], desc.width, desc.height, desc.bits_per_component,
-                                             cs, decode_arr, sw, sh,
-                    [&](int y, const uint8_t* rgb_row) -> bool {
-                        const int ty = std::min(th - 1, static_cast<int>((static_cast<int64_t>(y) * th) / desc.height));
-                        if (ty != cur_ty) { flush_row(cur_ty); cur_ty = ty; }
-                        for (int x = 0; x < desc.width; ++x) {
-                            const int tx = std::min(tw - 1, static_cast<int>((static_cast<int64_t>(x) * tw) / desc.width));
-                            uint64_t* s = sums.data() + static_cast<size_t>(tx) * 4;
-                            s[0] += rgb_row[static_cast<size_t>(x) * 3 + 0];
-                            s[1] += rgb_row[static_cast<size_t>(x) * 3 + 1];
-                            s[2] += rgb_row[static_cast<size_t>(x) * 3 + 2];
-                            s[3] += 1;
-                        }
-                        return true;
-                    }, cancelled)) {
+                auto on_row = [&](int y, const uint8_t* rgb_row) -> bool {
+                    const int ty = std::min(th - 1, static_cast<int>((static_cast<int64_t>(y) * th) / desc.height));
+                    if (ty != cur_ty) { flush_row(cur_ty); cur_ty = ty; }
+                    for (int x = 0; x < desc.width; ++x) {
+                        const int tx = std::min(tw - 1, static_cast<int>((static_cast<int64_t>(x) * tw) / desc.width));
+                        uint64_t* s = sums.data() + static_cast<size_t>(tx) * 4;
+                        s[0] += rgb_row[static_cast<size_t>(x) * 3 + 0];
+                        s[1] += rgb_row[static_cast<size_t>(x) * 3 + 1];
+                        s[2] += rgb_row[static_cast<size_t>(x) * 3 + 2];
+                        s[3] += 1;
+                    }
+                    return true;
+                };
+                bool flate_ok = false;
+                if (can_stream_raw_unencrypted(obj)) {
+                    flate_ok = stream_flate_from_file(obj, active_parms[0], desc.width, desc.height,
+                                                      desc.bits_per_component, cs, decode_arr, sw, sh, on_row, cancelled);
+                } else {
+                    std::vector<uint8_t> comp_data;
+                    if (read_raw_stream(obj, comp_data)) {
+                        flate_ok = stream_flate_sample_rows(comp_data, active_parms[0], desc.width, desc.height,
+                                                            desc.bits_per_component, cs, decode_arr, sw, sh, on_row, cancelled);
+                    }
+                }
+                if (flate_ok) {
                     flush_row(cur_ty);
                     out_w = tw;
                     out_h = th;
@@ -4649,6 +4877,9 @@ private:
                 return false;
             }
         }
+
+        std::vector<uint8_t> data;
+        if (!read_raw_stream(obj, data)) return false;
 
         // Run filter pipeline up to any image-specific terminal filter.
         for (size_t i = 0; i < active_filters.size(); ++i) {

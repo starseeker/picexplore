@@ -304,11 +304,13 @@ ContainerKind classify_container_file(const std::string& filepath) {
 
     if (ends_with_ci(name, ".pdf")) return ContainerKind::Pdf;
 
-    // Office & Ebook ZIP containers
+    // Office & Ebook ZIP containers (including OpenOffice 1.x XML-in-ZIP .sxw/.sxi/.sxc/.sxd)
     if (ends_with_ci(name, ".odt") || ends_with_ci(name, ".odp") ||
         ends_with_ci(name, ".ods") || ends_with_ci(name, ".odg") ||
         ends_with_ci(name, ".docx") || ends_with_ci(name, ".pptx") ||
-        ends_with_ci(name, ".xlsx") || ends_with_ci(name, ".epub")) {
+        ends_with_ci(name, ".xlsx") || ends_with_ci(name, ".epub") ||
+        ends_with_ci(name, ".sxw") || ends_with_ci(name, ".sxi") ||
+        ends_with_ci(name, ".sxc") || ends_with_ci(name, ".sxd")) {
         return ContainerKind::OfficeZip;
     }
 
@@ -321,9 +323,7 @@ ContainerKind classify_container_file(const std::string& filepath) {
         ends_with_ci(name, ".pub") || ends_with_ci(name, ".vsd") ||
         ends_with_ci(name, ".vsdx") || ends_with_ci(name, ".pages") ||
         ends_with_ci(name, ".key") || ends_with_ci(name, ".numbers") ||
-        ends_with_ci(name, ".cdr") || ends_with_ci(name, ".sxw") ||
-        ends_with_ci(name, ".sxi") || ends_with_ci(name, ".sxc") ||
-        ends_with_ci(name, ".sxd") || ends_with_ci(name, ".abw")) {
+        ends_with_ci(name, ".cdr") || ends_with_ci(name, ".abw")) {
         return ContainerKind::LegacyDoc;
     }
 #endif
@@ -662,6 +662,9 @@ bool is_cache_or_db_path(const std::string& path, const std::string& db_path) {
 }
 
 #include <webp/decode.h>
+#ifdef PICEXPLORE_HAVE_WEBPDEMUX
+#include <webp/demux.h>
+#endif
 #include <tiffio.h>
 #include <fstream>
 
@@ -672,28 +675,62 @@ bool get_image_info(const std::string& filepath, int* width, int* height) {
     return bool(result);
 }
 
-bool load_webp_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w, int* orig_h) {
-    std::ifstream file(filepath, std::ios::binary | std::ios::ate);
-    if (!file) return false;
-    size_t fsize = file.tellg();
-    file.seekg(0, std::ios::beg);
-    if (fsize == 0 || fsize > 128ULL * 1024 * 1024) return false;
-
-    std::vector<uint8_t> data(fsize);
-    if (!file.read(reinterpret_cast<char*>(data.data()), fsize)) return false;
+static bool decode_webp_buffer_scaled(const uint8_t* data, size_t size, int target_w, int target_h,
+                                      std::vector<uint8_t>& rgb_out, int& out_w, int& out_h,
+                                      int* orig_w = nullptr, int* orig_h = nullptr) {
+    if (!data || size < 12) return false;
 
     WebPDecoderConfig config;
     if (!WebPInitDecoderConfig(&config)) return false;
+    if (WebPGetFeatures(data, size, &config.input) != VP8_STATUS_OK) return false;
 
-    if (WebPGetFeatures(data.data(), data.size(), &config.input) != VP8_STATUS_OK) {
-        return false;
-    }
-
-    int orig_w_val = config.input.width;
-    int orig_h_val = config.input.height;
+    const int orig_w_val = config.input.width;
+    const int orig_h_val = config.input.height;
     if (orig_w) *orig_w = orig_w_val;
     if (orig_h) *orig_h = orig_h_val;
     if (orig_w_val <= 0 || orig_h_val <= 0) return false;
+
+    // Animated WebPs require libwebpdemux to extract frame 1 (WebPDecode rejects them directly).
+    if (config.input.has_animation) {
+#ifdef PICEXPLORE_HAVE_WEBPDEMUX
+        WebPData wp_data{data, size};
+        WebPDemuxer* demux = WebPDemux(&wp_data);
+        if (!demux) return false;
+        WebPIterator iter{};
+        bool ok = false;
+        if (WebPDemuxGetFrame(demux, 1, &iter)) {
+            int tw = orig_w_val, th = orig_h_val;
+            if (target_w > 0 && target_h > 0 && (orig_w_val > target_w || orig_h_val > target_h)) {
+                const double sc = std::min(double(target_w) / orig_w_val, double(target_h) / orig_h_val);
+                tw = std::max(1, static_cast<int>(std::llround(orig_w_val * sc)));
+                th = std::max(1, static_cast<int>(std::llround(orig_h_val * sc)));
+            }
+            if (uint64_t(tw) * th <= 64000000ULL) {
+                WebPDecoderConfig fcfg;
+                if (WebPInitDecoderConfig(&fcfg)) {
+                    fcfg.options.use_scaling = (tw != iter.width || th != iter.height) ? 1 : 0;
+                    fcfg.options.scaled_width = tw;
+                    fcfg.options.scaled_height = th;
+                    fcfg.output.colorspace = MODE_RGB;
+                    rgb_out.resize(static_cast<size_t>(tw) * th * 3);
+                    fcfg.output.u.RGBA.rgba = rgb_out.data();
+                    fcfg.output.u.RGBA.stride = tw * 3;
+                    fcfg.output.u.RGBA.size = rgb_out.size();
+                    fcfg.output.is_external_memory = 1;
+                    ok = (WebPDecode(iter.fragment.bytes, iter.fragment.size, &fcfg) == VP8_STATUS_OK);
+                    WebPFreeDecBuffer(&fcfg.output);
+                    if (ok) { out_w = tw; out_h = th; }
+                    else rgb_out.clear();
+                }
+            }
+            WebPDemuxReleaseIterator(&iter);
+        }
+        WebPDemuxDelete(demux);
+        return ok;
+#else
+        return false;
+#endif
+    }
 
     int tw = target_w;
     int th = target_h;
@@ -702,10 +739,9 @@ bool load_webp_file(const std::string& filepath, int target_w, int target_h, std
         th = orig_h_val;
     } else {
         double scale = std::min({1.0, static_cast<double>(tw) / orig_w_val, static_cast<double>(th) / orig_h_val});
-        tw = std::max(1, static_cast<int>(orig_w_val * scale));
-        th = std::max(1, static_cast<int>(orig_h_val * scale));
+        tw = std::max(1, static_cast<int>(std::llround(orig_w_val * scale)));
+        th = std::max(1, static_cast<int>(std::llround(orig_h_val * scale)));
     }
-
     if (static_cast<uint64_t>(tw) * th > 64000000ULL) return false;
 
     config.options.use_scaling = (tw != orig_w_val || th != orig_h_val) ? 1 : 0;
@@ -719,13 +755,25 @@ bool load_webp_file(const std::string& filepath, int target_w, int target_h, std
     config.output.u.RGBA.size = rgb_out.size();
     config.output.is_external_memory = 1;
 
-    if (WebPDecode(data.data(), data.size(), &config) == VP8_STATUS_OK) {
-        out_w = tw;
-        out_h = th;
-        return true;
-    }
+    const bool ok = (WebPDecode(data, size, &config) == VP8_STATUS_OK);
+    WebPFreeDecBuffer(&config.output);
+    if (!ok) { rgb_out.clear(); return false; }
+    out_w = tw;
+    out_h = th;
+    return true;
+}
 
-    return false;
+bool load_webp_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w, int* orig_h) {
+    std::ifstream file(filepath, std::ios::binary | std::ios::ate);
+    if (!file) return false;
+    size_t fsize = file.tellg();
+    file.seekg(0, std::ios::beg);
+    if (fsize == 0 || fsize > 128ULL * 1024 * 1024) return false;
+
+    std::vector<uint8_t> data(fsize);
+    if (!file.read(reinterpret_cast<char*>(data.data()), fsize)) return false;
+
+    return decode_webp_buffer_scaled(data.data(), data.size(), target_w, target_h, rgb_out, out_w, out_h, orig_w, orig_h);
 }
 
 // Bounded-memory streaming downscale for arbitrarily large TIFFs (tiled, strip-based,
@@ -1696,35 +1744,7 @@ bool load_png_memory(const uint8_t* data, size_t size, int target_w, int target_
 
 bool load_webp_memory(const uint8_t* data, size_t size, int target_w, int target_h,
                       std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
-    int orig_w = 0, orig_h = 0;
-    if (!WebPGetInfo(data, size, &orig_w, &orig_h) || orig_w <= 0 || orig_h <= 0) return false;
-
-    WebPDecoderConfig config;
-    if (!WebPInitDecoderConfig(&config)) return false;
-    config.output.colorspace = MODE_RGB;
-    int dw = orig_w, dh = orig_h;
-    if (target_w > 0 && target_h > 0 && (orig_w > target_w || orig_h > target_h)) {
-        const double sc = std::min(double(target_w) / orig_w, double(target_h) / orig_h);
-        dw = std::max(1, static_cast<int>(std::round(orig_w * sc)));
-        dh = std::max(1, static_cast<int>(std::round(orig_h * sc)));
-        config.options.use_scaling = 1;
-        config.options.scaled_width = dw;
-        config.options.scaled_height = dh;
-    }
-    if (uint64_t(dw) * dh > 64000000ULL) { WebPFreeDecBuffer(&config.output); return false; }
-
-    rgb_out.resize(size_t(dw) * dh * 3);
-    config.output.u.RGBA.rgba = rgb_out.data();
-    config.output.u.RGBA.stride = dw * 3;
-    config.output.u.RGBA.size = rgb_out.size();
-    config.output.is_external_memory = 1;
-
-    const bool ok = (WebPDecode(data, size, &config) == VP8_STATUS_OK);
-    WebPFreeDecBuffer(&config.output);
-    if (!ok) { rgb_out.clear(); return false; }
-    out_w = dw;
-    out_h = dh;
-    return true;
+    return decode_webp_buffer_scaled(data, size, target_w, target_h, rgb_out, out_w, out_h);
 }
 
 bool load_tiff_memory(const uint8_t* data, size_t size, int target_w, int target_h,
@@ -1950,8 +1970,11 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
         if (exif.Orientation >= 1 && exif.Orientation <= 8) result.orientation = exif.Orientation;
     } else if (size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
         result.format = ImageFormat::WEBP;
-        if (WebPGetInfo(data, size, &result.width, &result.height)) {
-            result.supports_tiles = true;
+        WebPBitstreamFeatures feat{};
+        if (WebPGetFeatures(data, size, &feat) == VP8_STATUS_OK) {
+            result.width = feat.width;
+            result.height = feat.height;
+            result.supports_tiles = !feat.has_animation;
         }
     } else if (size >= 4 && ((!memcmp(data, "II", 2) && (data[2] == 42 || data[2] == 43)) ||
                              (!memcmp(data, "MM", 2) && (data[3] == 42 || data[3] == 43)))) {
@@ -2149,8 +2172,11 @@ ImageProbe probe_image(const std::string& path) {
         parse_jpeg_sof_dimensions(header, size, result.width, result.height);
     } else if (size >= 12 && !memcmp(header, "RIFF", 4) && !memcmp(header + 8, "WEBP", 4)) {
         result.format = ImageFormat::WEBP;
-        if (WebPGetInfo(header, size, &result.width, &result.height)) {
-            result.supports_tiles = true;
+        WebPBitstreamFeatures feat{};
+        if (WebPGetFeatures(header, size, &feat) == VP8_STATUS_OK) {
+            result.width = feat.width;
+            result.height = feat.height;
+            result.supports_tiles = !feat.has_animation;
         }
     } else if (size >= 4 && ((!memcmp(header, "II", 2) && (header[2] == 42 || header[2] == 43)) ||
                              (!memcmp(header, "MM", 2) && (header[3] == 42 || header[3] == 43)))) {
