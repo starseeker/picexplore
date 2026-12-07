@@ -74,6 +74,11 @@ void ScanCoordinator::rename(DatabaseManager& db, const std::string& from, const
         known_pdfs_[to] = std::move(pdf_it->second);
         known_pdfs_.erase(pdf_it);
     }
+    auto djvu_it = known_djvus_.find(from);
+    if (djvu_it != known_djvus_.end()) {
+        known_djvus_[to] = std::move(djvu_it->second);
+        known_djvus_.erase(djvu_it);
+    }
     auto arc_it = known_archives_.find(from);
     if (arc_it != known_archives_.end()) {
         known_archives_[to] = std::move(arc_it->second);
@@ -85,6 +90,7 @@ void ScanCoordinator::rename(DatabaseManager& db, const std::string& from, const
 bool ScanCoordinator::reconcile(DatabaseManager& db) {
     std::unordered_set<std::string> seen;
     std::unordered_set<std::string> seen_pdfs;
+    std::unordered_set<std::string> seen_djvus;
     std::unordered_set<std::string> seen_archives;
     std::vector<std::string> stale_db_paths;
     bool complete = true, retry = false;
@@ -354,7 +360,85 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         return !stop_requested_;
     };
 
+    auto process_djvu = [&](const std::string& djvu_path, bool is_explicit) -> bool {
+        FileStamp before;
+        if (!read_file_stamp(djvu_path, before)) {
+            if (!is_explicit || errno != ENOENT) {
+                seen_djvus.insert(djvu_path);
+                auto dit = known_djvus_.find(djvu_path);
+                if (dit != known_djvus_.end()) {
+                    for (const auto& p : dit->second.pages) {
+                        seen.insert(make_virtual_djvu_path(djvu_path, p.page));
+                    }
+                }
+                retry = true;
+            }
+            return true;
+        }
+
+        seen_djvus.insert(djvu_path);
+        auto dit = known_djvus_.find(djvu_path);
+        if (dit == known_djvus_.end() || dit->second.stamp != before) {
+            std::vector<DjvuPageDescriptor> pages;
+            (void)default_djvu_image_provider().list_pages(djvu_path, pages, &stop_requested_);
+            if (stop_requested_) return false;
+            FileStamp after;
+            if (!read_file_stamp(djvu_path, after) || after != before) {
+                retry = true;
+                return true;
+            }
+            known_djvus_[djvu_path] = DjvuRecord{before, std::move(pages)};
+            dit = known_djvus_.find(djvu_path);
+        }
+
+        for (const auto& p : dit->second.pages) {
+            if (stop_requested_) return false;
+            const std::string vpath = make_virtual_djvu_path(djvu_path, p.page);
+            seen.insert(vpath);
+
+            auto known = known_.find(vpath);
+            if (known != known_.end() && known->second.stamp == before &&
+                known->second.width == p.width && known->second.height == p.height &&
+                p.width > 0 && p.height > 0) {
+                continue;
+            }
+
+            std::string cached_hash;
+            ImageMetadata cached_meta{};
+            int best_thumb_size = 0;
+            bool had_stale = false;
+            const bool db_hit = db.is_open() &&
+                db.get_cached_file_record(vpath, before, cached_hash, cached_meta, best_thumb_size, &had_stale);
+            if (!db_hit && had_stale) {
+                stale_db_paths.push_back(vpath);
+            }
+
+            Record record;
+            record.stamp = before;
+            record.hash = db_hit ? cached_hash : "";
+            record.width = p.width;
+            record.height = p.height;
+            const bool changed = known == known_.end() || known->second.stamp != before ||
+                known->second.width != record.width || known->second.height != record.height ||
+                known->second.hash != record.hash;
+            known_[vpath] = record;
+            if (changed) {
+                any_changes = true;
+                const uint64_t display_size = p.encoded_size > 0 ? p.encoded_size : before.size;
+                auto event = UpdateEvent::make_image_discovered(
+                    vpath, record.hash, record.width, record.height,
+                    record.height > 0 ? double(record.width) / record.height : 1.0,
+                    display_size, before.modified_ns / 1000000000,
+                    (db_hit && best_thumb_size > 0) ? canonical_thumb_quality(best_thumb_size) : ThumbQuality::NONE);
+                event.image.stamp = before;
+                update_queue_.enqueue(std::move(event));
+            }
+        }
+        return !stop_requested_;
+    };
+
     auto container_enabled = [&](ContainerKind ck) -> bool {
+        if (ck == ContainerKind::Djvu) return true;
         if (ck == ContainerKind::Pdf) return include_pdfs_;
         if (ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) return include_office_;
         if (ck == ContainerKind::Archive) return include_archives_;
@@ -511,7 +595,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         if (!container_enabled(ck)) return;
         FileStamp st;
         uint64_t sz = read_file_stamp(cpath, st) ? st.size : 0;
-        if (ck == ContainerKind::Pdf || ck == ContainerKind::OfficeZip) {
+        if (ck == ContainerKind::Pdf || ck == ContainerKind::Djvu || ck == ContainerKind::OfficeZip) {
             deferred_docs.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
         } else if (ck == ContainerKind::LegacyDoc) {
             deferred_legacy_docs.push_back(DeferredContainer{cpath, ck, is_explicit, sz});
@@ -646,6 +730,8 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         if (stop_requested_) return false;
         if (c.kind == ContainerKind::Pdf) {
             if (!process_pdf(c.path, c.is_explicit)) return false;
+        } else if (c.kind == ContainerKind::Djvu) {
+            if (!process_djvu(c.path, c.is_explicit)) return false;
         } else {
             if (!process_archive(c.path, c.is_explicit)) return false;
         }
@@ -694,6 +780,10 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         }
         for (auto it = known_pdfs_.begin(); it != known_pdfs_.end(); ) {
             if (!seen_pdfs.count(it->first)) it = known_pdfs_.erase(it);
+            else ++it;
+        }
+        for (auto it = known_djvus_.begin(); it != known_djvus_.end(); ) {
+            if (!seen_djvus.count(it->first)) it = known_djvus_.erase(it);
             else ++it;
         }
         for (auto it = known_archives_.begin(); it != known_archives_.end(); ) {

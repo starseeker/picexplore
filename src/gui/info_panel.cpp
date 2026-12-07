@@ -2,6 +2,7 @@
 #include "../database.h"
 #include "../archive_image_provider.h"
 #include "../pdf_image_provider.h"
+#include "../djvu_image_reader.h"
 #include "../platform.h"
 #include <FL/Fl.H>
 #include <FL/fl_draw.H>
@@ -232,6 +233,15 @@ std::string InfoPanel::format_exif_summary(const std::string& filepath) {
                                                  static_cast<unsigned>(extracted.bytes.size())) == TinyEXIF::PARSE_SUCCESS);
                     }
                 }
+            }
+            prefix << "\n";
+        } else if (vp.kind == ContainerKind::Djvu) {
+            prefix << "=== DjVu Document Page ===\n";
+            prefix << "Source DjVu: " << vp.container_path << "\n";
+            prefix << "Page: " << vp.page << "\n";
+            DjvuPageDescriptor desc;
+            if (default_djvu_image_provider().probe_page(vp.container_path, vp.page, desc) && desc.encoded_size > 0) {
+                prefix << "Page Chunk Size: " << format_size(desc.encoded_size) << "\n";
             }
             prefix << "\n";
         } else {
@@ -797,6 +807,9 @@ void InfoPanel::rebuild_breadcrumb() {
         } else if (ck == ContainerKind::Pdf) {
             display_name = "[PDF] " + label;
             crumb_color = fl_rgb_color(155, 205, 255);
+        } else if (ck == ContainerKind::Djvu) {
+            display_name = "[DJVU] " + label;
+            crumb_color = fl_rgb_color(240, 160, 140);
         } else if (ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) {
             display_name = "[" + container_badge_label(abs_path) + "] " + label;
             crumb_color = fl_rgb_color(115, 220, 215);

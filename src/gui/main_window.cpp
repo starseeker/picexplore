@@ -2,6 +2,8 @@
 #include "pdf_export_dialog.h"
 #include "../database.h"
 #include "../pdf_image_provider.h"
+#include "../djvu_image_reader.h"
+#include "stb_image_write.h"
 #include "../archive_image_provider.h"
 #include "../view_config.h"
 #include <FL/Fl.H>
@@ -876,6 +878,22 @@ void MainWindow::open_in_external_editor(const std::string& command_str, const s
             default_leaf = is_pdf_mosaic_id(vp.obj_num)
                 ? ("p" + std::to_string(vp.page) + "_mosaic" + std::to_string(pdf_mosaic_group(vp.obj_num) + 1) + "." + ext)
                 : ("p" + std::to_string(vp.page) + "_obj" + std::to_string(vp.obj_num) + "." + ext);
+        } else if (vp.kind == ContainerKind::Djvu) {
+            std::vector<uint8_t> rgb;
+            int rw = 0, rh = 0;
+            if (!default_djvu_image_provider().decode_page(vp.container_path, vp.page, 0, 0, rgb, rw, rh) ||
+                rw <= 0 || rh <= 0) {
+                fl_alert("Could not decode DjVu page %d from %s", vp.page, vp.container_path.c_str());
+                return;
+            }
+            auto png_cb = [](void* ctx, void* data, int size) {
+                auto* out = static_cast<std::vector<uint8_t>*>(ctx);
+                const auto* p = static_cast<const uint8_t*>(data);
+                out->insert(out->end(), p, p + size);
+            };
+            stbi_write_png_to_func(png_cb, &bytes, rw, rh, 3, rgb.data(), rw * 3);
+            ext = "png";
+            default_leaf = "p" + std::to_string(vp.page) + ".png";
         } else {
             if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes) || bytes.empty()) {
                 fl_alert("Could not extract embedded image from %s", vp.container_path.c_str());
@@ -937,6 +955,24 @@ void MainWindow::extract_pdf_image_dialog(const std::string& virtual_path) {
             : ("_obj" + std::to_string(vp.obj_num));
         default_path = fs::path(vp.container_path).parent_path() /
             (stem + "_p" + std::to_string(vp.page) + tag + "." + ext);
+    } else if (vp.kind == ContainerKind::Djvu) {
+        std::vector<uint8_t> rgb;
+        int rw = 0, rh = 0;
+        if (!default_djvu_image_provider().decode_page(vp.container_path, vp.page, 0, 0, rgb, rw, rh) ||
+            rw <= 0 || rh <= 0) {
+            fl_alert("Could not decode DjVu page %d from %s", vp.page, vp.container_path.c_str());
+            return;
+        }
+        auto png_cb = [](void* ctx, void* data, int size) {
+            auto* out = static_cast<std::vector<uint8_t>*>(ctx);
+            const auto* p = static_cast<const uint8_t*>(data);
+            out->insert(out->end(), p, p + size);
+        };
+        stbi_write_png_to_func(png_cb, &bytes, rw, rh, 3, rgb.data(), rw * 3);
+        ext = "png";
+        std::string stem = fs::path(vp.container_path).stem().string();
+        default_path = fs::path(vp.container_path).parent_path() /
+            (stem + "_p" + std::to_string(vp.page) + ".png");
     } else {
         if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes) || bytes.empty()) {
             fl_alert("Could not extract embedded image from %s", vp.container_path.c_str());
@@ -1032,6 +1068,7 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
                     extract_pdf_image_dialog(single_path);
                 }});
                 const char* open_src_lbl = (vp.kind == ContainerKind::Pdf) ? "Open Source PDF"
+                    : (vp.kind == ContainerKind::Djvu) ? "Open Source DjVu"
                     : ((vp.kind == ContainerKind::OfficeZip || vp.kind == ContainerKind::LegacyDoc)
                         ? "Open Source Document" : "Open Source Archive");
                 items.push_back({open_src_lbl, 0, 0, [this, cpath = vp.container_path]() {
@@ -1096,6 +1133,7 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
                         extract_pdf_image_dialog(hit_image);
                     }});
                     const char* open_src_lbl = (hit_vp.kind == ContainerKind::Pdf) ? "Open Source PDF"
+                        : (hit_vp.kind == ContainerKind::Djvu) ? "Open Source DjVu"
                         : ((hit_vp.kind == ContainerKind::OfficeZip || hit_vp.kind == ContainerKind::LegacyDoc)
                             ? "Open Source Document" : "Open Source Archive");
                     items.push_back({open_src_lbl, 0, 0, [this, cpath = hit_vp.container_path]() {
@@ -1139,6 +1177,7 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
                 if (folder_name.empty()) folder_name = target_drill_dir;
                 const ContainerKind target_ck = classify_container_file(target_drill_dir);
                 const char* kind_prefix = (target_ck == ContainerKind::Pdf) ? "Zoom into PDF: \""
+                    : (target_ck == ContainerKind::Djvu) ? "Zoom into DjVu: \""
                     : ((target_ck == ContainerKind::OfficeZip || target_ck == ContainerKind::LegacyDoc)
                         ? "Zoom into Document: \""
                         : (target_ck == ContainerKind::Archive) ? "Zoom into Archive: \""
@@ -1149,6 +1188,7 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
                 }});
                 if (target_ck != ContainerKind::None && hit_image.empty()) {
                     const char* open_lbl = (target_ck == ContainerKind::Pdf) ? "Open Source PDF"
+                        : (target_ck == ContainerKind::Djvu) ? "Open Source DjVu"
                         : ((target_ck == ContainerKind::OfficeZip || target_ck == ContainerKind::LegacyDoc)
                             ? "Open Source Document" : "Open Source Archive");
                     items.push_back({open_lbl, 0, 0, [this, target_drill_dir]() {
@@ -1158,6 +1198,7 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
             } else if (!hit_dir.empty() && is_container_file(hit_dir) && hit_image.empty()) {
                 const ContainerKind hit_ck = classify_container_file(hit_dir);
                 const char* open_lbl = (hit_ck == ContainerKind::Pdf) ? "Open Source PDF"
+                    : (hit_ck == ContainerKind::Djvu) ? "Open Source DjVu"
                     : ((hit_ck == ContainerKind::OfficeZip || hit_ck == ContainerKind::LegacyDoc)
                         ? "Open Source Document" : "Open Source Archive");
                 items.push_back({open_lbl, 0, 0, [this, hit_dir]() {

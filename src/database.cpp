@@ -23,6 +23,7 @@
  */
 
 #include "database.h"
+#include "djvu_image_reader.h"
 #include "work_budget.h"
 #include "sift_feature.h"
 #include <filesystem>
@@ -1388,7 +1389,9 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
             return;
         }
         const ContainerKind ck = classify_container_file(path);
-        if (ck == ContainerKind::Pdf && include_pdfs) {
+        if (ck == ContainerKind::Djvu) {
+            doc_containers.push_back(std::move(path));
+        } else if (ck == ContainerKind::Pdf && include_pdfs) {
             doc_containers.push_back(std::move(path));
         } else if ((ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) && include_office) {
             doc_containers.push_back(std::move(path));
@@ -1481,7 +1484,14 @@ int DatabaseManager::scan_files_parallel(const std::vector<std::string>& input_f
     for (const auto& raw_path : input_files) {
         std::string norm = normalize_path(raw_path);
         const ContainerKind ck = classify_container_file(norm);
-        if (ck == ContainerKind::Pdf) {
+        if (ck == ContainerKind::Djvu) {
+            std::vector<DjvuPageDescriptor> pages;
+            if (default_djvu_image_provider().list_pages(norm, pages)) {
+                for (const auto& p : pages) {
+                    image_files.push_back(make_virtual_djvu_path(norm, p.page));
+                }
+            }
+        } else if (ck == ContainerKind::Pdf) {
             if (!include_pdfs) continue;
             FileStamp st;
             if (!read_file_stamp(norm, st)) continue;
@@ -1657,6 +1667,9 @@ int DatabaseManager::garbage_collect(const std::string& tile_cache_dir,
                         FileStamp c_stamp;
                         if (!read_file_stamp(vp.container_path, c_stamp)) {
                             missing = true;
+                        } else if (vp.kind == ContainerKind::Djvu) {
+                            DjvuPageDescriptor desc;
+                            missing = !default_djvu_image_provider().probe_page(vp.container_path, vp.page, desc);
                         } else if (vp.kind == ContainerKind::Pdf) {
                             CachedPdfContainer cached;
                             if (tx.get_pdf_container(vp.container_path, cached) && cached.stamp == c_stamp) {

@@ -90,6 +90,7 @@ set(CXXOPTS_DIR ${CMAKE_SOURCE_DIR}/third_party/cxxopts)
 set(CONCURRENTQUEUE_DIR ${CMAKE_SOURCE_DIR}/third_party/concurrentqueue)
 set(VLSIFT_DIR ${CMAKE_SOURCE_DIR}/third_party/vlsift)
 set(JBIG2_DIR ${CMAKE_SOURCE_DIR}/third_party/jbig2)
+set(DJVU_DIR ${CMAKE_SOURCE_DIR}/third_party/djvu)
 
 # xxHash - compile the source
 add_library(xxhash STATIC ${XXHASH_DIR}/xxhash.c)
@@ -145,10 +146,23 @@ if(PICEXPLORE_ENABLE_LIBREOFFICE AND NOT WIN32)
     endif()
 endif()
 
+# Pure C++17 MIT-licensed DjVu decoder (translated from matyushkin/djvu-rs)
+add_library(djvu_decode STATIC
+    third_party/djvu/djvu_zp.cpp
+    third_party/djvu/djvu_bzz.cpp
+    third_party/djvu/djvu_iff.cpp
+    third_party/djvu/djvu_iw44.cpp
+    third_party/djvu/djvu_jb2.cpp
+    third_party/djvu/djvu_document.cpp
+)
+target_include_directories(djvu_decode PUBLIC ${DJVU_DIR})
+target_compile_options(djvu_decode PRIVATE -g -O2 -Wall -Wextra -Wno-unused-parameter)
+
 # Core non-GUI library (shared by CLI, GUI, and unit tests)
 add_library(picexplore_core STATIC
     src/archive_image_reader.cpp
     src/database.cpp
+    src/djvu_image_reader.cpp
     src/lok_bridge.cpp
     src/pdf_image_reader.cpp
     src/sift_feature.cpp
@@ -179,6 +193,7 @@ target_include_directories(picexplore_core SYSTEM PUBLIC
 )
 target_link_libraries(picexplore_core PUBLIC
     picexplore_third_party
+    djvu_decode
     xxhash
     lmdb
     ${JPEG_LIBRARIES}

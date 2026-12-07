@@ -25,6 +25,8 @@
 #include "utils.h"
 #include "platform.h"
 #include "archive_image_provider.h"
+#include "djvu_image_reader.h"
+#include "djvu_document.h"
 #include "pdf_image_provider.h"
 #include "work_budget.h"
 #include <thread>
@@ -292,7 +294,7 @@ bool is_raster_image_ext_lower(std::string_view ext) {
     return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "bmp" ||
            ext == "tga" || ext == "webp" || ext == "tif" || ext == "tiff" ||
            ext == "gif" || ext == "ppm" || ext == "pgm" || ext == "pnm" ||
-           ext == "psd" || ext == "hdr"
+           ext == "psd" || ext == "hdr" || ext == "djvu" || ext == "djv"
 #ifdef PICEXPLORE_HAVE_OPENJPEG
            || ext == "jp2" || ext == "j2k" || ext == "j2c" || ext == "jpx"
 #endif
@@ -321,6 +323,7 @@ ContainerKind classify_container_file(const std::string& filepath) {
     if (name.size() < 4) return ContainerKind::None;
 
     if (ends_with_ci(name, ".pdf")) return ContainerKind::Pdf;
+    if (ends_with_ci(name, ".djvu") || ends_with_ci(name, ".djv")) return ContainerKind::Djvu;
 
     // Office & Ebook ZIP containers (including OpenOffice 1.x XML-in-ZIP .sxw/.sxi/.sxc/.sxd)
     if (ends_with_ci(name, ".odt") || ends_with_ci(name, ".odp") ||
@@ -368,6 +371,10 @@ ContainerKind classify_container_file(const std::string& filepath) {
 
 bool is_pdf_file(const std::string& filepath) {
     return classify_container_file(filepath) == ContainerKind::Pdf;
+}
+
+bool is_djvu_file(const std::string& filepath) {
+    return classify_container_file(filepath) == ContainerKind::Djvu;
 }
 
 bool is_office_container_file(const std::string& filepath) {
@@ -432,6 +439,16 @@ std::string make_virtual_pdf_path(const std::string& pdf_path, int page, int obj
         snprintf(leaf, sizeof(leaf), "/p%04d_obj%04d.%s",
                  std::max(0, page), std::max(0, obj_num), clean_ext.c_str());
     }
+    return base + leaf;
+}
+
+std::string make_virtual_djvu_path(const std::string& djvu_path, int page) {
+    std::string base = djvu_path;
+    while (base.size() > 1 && (base.back() == '/' || base.back() == '\\')) {
+        base.pop_back();
+    }
+    char leaf[32];
+    snprintf(leaf, sizeof(leaf), "/p%04d.djvu", std::max(1, page));
     return base + leaf;
 }
 
@@ -505,6 +522,30 @@ VirtualImagePath parse_virtual_image_path(const std::string& filepath) {
                             }
                         }
                     }
+                }
+            }
+        } else if (ends_with_ci(parent, ".djvu") || ends_with_ci(parent, ".djv")) {
+            std::string_view leaf = sv.substr(last_slash + 1);
+            if (leaf.size() >= 7 && leaf[0] == 'p' && ends_with_ci(leaf, ".djvu")) {
+                const size_t dot_pos = leaf.size() - 5;
+                int page = 0;
+                size_t digits = 0;
+                bool all_digits = true;
+                for (size_t i = 1; i < dot_pos; ++i) {
+                    if (!std::isdigit(static_cast<unsigned char>(leaf[i])) || digits > 7) {
+                        all_digits = false;
+                        break;
+                    }
+                    page = page * 10 + (leaf[i] - '0');
+                    ++digits;
+                }
+                if (all_digits && digits > 0 && page > 0) {
+                    out.is_virtual = true;
+                    out.kind = ContainerKind::Djvu;
+                    out.container_path.assign(parent.data(), parent.size());
+                    out.page = page;
+                    out.ext = "djvu";
+                    return out;
                 }
             }
         }
@@ -1235,7 +1276,7 @@ bool read_and_hash_image_bytes(const std::string& filepath, std::vector<uint8_t>
 
     const auto vp = parse_virtual_image_path(filepath);
     if (vp.is_virtual) {
-        if (vp.kind == ContainerKind::Pdf) return false;
+        if (vp.kind == ContainerKind::Pdf || vp.kind == ContainerKind::Djvu) return false;
         if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes_out, cancelled) ||
             bytes_out.empty()) {
             bytes_out.clear();
@@ -1292,6 +1333,9 @@ bool compute_file_hash(const std::string& filepath, std::string& hash_out, const
     if (vp.is_virtual) {
         if (vp.kind == ContainerKind::Pdf) {
             return default_pdf_image_provider().compute_image_hash(vp.container_path, vp.obj_num, hash_out, cancelled);
+        }
+        if (vp.kind == ContainerKind::Djvu) {
+            return default_djvu_image_provider().compute_page_hash(vp.container_path, vp.page, hash_out, cancelled);
         }
         std::vector<uint8_t> bytes;
         if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes, cancelled) ||
@@ -2690,6 +2734,16 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
             probe_heif_memory(data, size, result.width, result.height);
 #endif
         }
+    } else if (size >= 16 && std::memcmp(data, "AT&TFORM", 8) == 0 &&
+               (std::memcmp(data + 12, "DJVU", 4) == 0 || std::memcmp(data + 12, "DJVM", 4) == 0 ||
+                std::memcmp(data + 12, "PM44", 4) == 0 || std::memcmp(data + 12, "BM44", 4) == 0)) {
+        result.format = ImageFormat::DJVU;
+        djvu::DjvuDocument doc;
+        if (doc.open_memory(std::vector<uint8_t>(data, data + size)) && doc.page_count() > 0) {
+            const auto& p0 = doc.page_desc(0);
+            result.width = static_cast<int>(p0.info.display_width());
+            result.height = static_cast<int>(p0.info.display_height());
+        }
     } else {
         result.format = ImageFormat::OTHER;
         UncompressedBmpInfo binfo;
@@ -2702,7 +2756,8 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
 
     if (result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF &&
         result.format != ImageFormat::JP2 && result.format != ImageFormat::AVIF &&
-        result.format != ImageFormat::JXL && result.format != ImageFormat::HEIF) {
+        result.format != ImageFormat::JXL && result.format != ImageFormat::HEIF &&
+        result.format != ImageFormat::DJVU) {
         if (size <= static_cast<size_t>(INT_MAX)) {
             stbi_info_from_memory(data, static_cast<int>(size), &result.width, &result.height, &channels);
         }
@@ -2778,6 +2833,36 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
 #ifdef PICEXPLORE_HAVE_HEIF
         case ImageFormat::HEIF: ok = load_heif_memory(data, size, result.rgb, result.width, result.height); break;
 #endif
+        case ImageFormat::DJVU: {
+            djvu::DjvuDocument doc;
+            djvu::RgbImage dimg;
+            auto ext_dec = [](const uint8_t* edata, size_t esize, bool is_jp2, djvu::RgbImage& eout) -> bool {
+                if (!is_jp2) {
+                    std::vector<uint8_t> rgb;
+                    int w = 0, h = 0;
+                    if (!decode_jpeg_memory(edata, esize, rgb, w, h, false) || w <= 0 || h <= 0) return false;
+                    eout.width = static_cast<uint32_t>(w);
+                    eout.height = static_cast<uint32_t>(h);
+                    eout.rgb = std::move(rgb);
+                    return true;
+                }
+                DecodeResult dr = decode_image_memory(edata, esize, "jp2", 0, 0, nullptr);
+                if (!dr || dr.width <= 0 || dr.height <= 0) return false;
+                eout.width = static_cast<uint32_t>(dr.width);
+                eout.height = static_cast<uint32_t>(dr.height);
+                eout.rgb = std::move(dr.rgb);
+                return true;
+            };
+            if (doc.open_memory(std::vector<uint8_t>(data, data + size)) &&
+                doc.render_page(0, dimg, tw > 0 ? static_cast<uint32_t>(tw) : 0u,
+                                th > 0 ? static_cast<uint32_t>(th) : 0u, ext_dec, cancelled)) {
+                result.width = static_cast<int>(dimg.width);
+                result.height = static_cast<int>(dimg.height);
+                result.rgb = std::move(dimg.rgb);
+                ok = true;
+            }
+            break;
+        }
         default: {
             if (scaled && source.supports_tiles &&
                 load_bmp_scaled_streaming_memory(data, size, tw, th, result.rgb, result.width, result.height, cancelled)) {
@@ -2835,6 +2920,20 @@ ImageProbe probe_image(const std::string& path) {
                 result.supports_tiles = PdfImageProvider::supports_streaming(desc);
             } else {
                 result.error = "Cannot identify embedded PDF image: " + path;
+            }
+            return result;
+        }
+        if (vp.kind == ContainerKind::Djvu) {
+            DjvuPageDescriptor desc;
+            if (default_djvu_image_provider().probe_page(vp.container_path, vp.page, desc) &&
+                desc.width > 0 && desc.height > 0 && desc.width <= 1000000 && desc.height <= 1000000) {
+                result.format = ImageFormat::DJVU;
+                result.width = desc.width;
+                result.height = desc.height;
+                result.orientation = 1;
+                result.encoded_size = desc.encoded_size;
+            } else {
+                result.error = "Cannot identify DjVu page: " + path;
             }
             return result;
         }
@@ -2957,6 +3056,16 @@ ImageProbe probe_image(const std::string& path) {
             probe_heif_file(path, result.width, result.height);
 #endif
         }
+    } else if (size >= 16 && std::memcmp(header, "AT&TFORM", 8) == 0 &&
+               (std::memcmp(header + 12, "DJVU", 4) == 0 || std::memcmp(header + 12, "DJVM", 4) == 0 ||
+                std::memcmp(header + 12, "PM44", 4) == 0 || std::memcmp(header + 12, "BM44", 4) == 0)) {
+        result.format = ImageFormat::DJVU;
+        DjvuPageDescriptor desc;
+        if (default_djvu_image_provider().probe_page(path, 1, desc)) {
+            result.width = desc.width;
+            result.height = desc.height;
+            result.encoded_size = desc.encoded_size;
+        }
     } else if (size >= 10 && (std::memcmp(header, "GIF87a", 6) == 0 || std::memcmp(header, "GIF89a", 6) == 0)) {
         result.format = ImageFormat::OTHER;
         result.width = static_cast<int>(uint16_t(header[6]) | (uint16_t(header[7]) << 8));
@@ -2975,7 +3084,8 @@ ImageProbe probe_image(const std::string& path) {
     if ((result.width <= 0 || result.height <= 0) &&
         result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF &&
         result.format != ImageFormat::JP2 && result.format != ImageFormat::AVIF &&
-        result.format != ImageFormat::JXL && result.format != ImageFormat::HEIF) {
+        result.format != ImageFormat::JXL && result.format != ImageFormat::HEIF &&
+        result.format != ImageFormat::DJVU) {
         stbi_info(path.c_str(), &result.width, &result.height, &channels);
     }
     if (result.orientation >= 5) std::swap(result.width, result.height);
@@ -3019,6 +3129,41 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     const auto& source = result.source;
     const auto vp = parse_virtual_image_path(path);
     if (vp.is_virtual) {
+        if (vp.kind == ContainerKind::Djvu) {
+            const uint64_t pixels = uint64_t(source.width) * source.height;
+            const bool scaled = max_w > 0 && max_h > 0;
+            if (!scaled && pixels > 64000000ULL) {
+                result.status = DecodeStatus::TOO_LARGE;
+                result.error = "This DjVu page exceeds the decoder memory limit; a smaller copy is required.";
+                return result;
+            }
+            const double sc = scaled ? std::min({1.0, double(max_w) / source.width, double(max_h) / source.height}) : 1.0;
+            const uint64_t out_px = uint64_t(std::max(1, int(source.width * sc))) *
+                                    uint64_t(std::max(1, int(source.height * sc)));
+            const uint64_t estimate = out_px * 6 + pixels / 4 + 4 * 1024 * 1024;
+            WorkPermit work(cancelled);
+            if (!work) { result.status = DecodeStatus::CANCELLED; return result; }
+            auto memory = ByteBudget::decode().acquire(estimate, cancelled);
+            if (!memory) {
+                result.status = stopped() ? DecodeStatus::CANCELLED : DecodeStatus::TOO_LARGE;
+                result.error = "Image decoding exceeds the shared memory budget.";
+                return result;
+            }
+            bool ok = default_djvu_image_provider().decode_page(
+                vp.container_path, vp.page, max_w, max_h, result.rgb, result.width, result.height, cancelled);
+            if (stopped()) result.status = DecodeStatus::CANCELLED;
+            else if (!read_file_stamp(path, after) || before != after) result.status = DecodeStatus::SOURCE_CHANGED;
+            else if (ok && result.width > 0 && result.height > 0 &&
+                     result.rgb.size() == size_t(result.width) * result.height * 3)
+                result.status = DecodeStatus::READY;
+            if (!result) {
+                result.rgb.clear();
+                result.error = result.status == DecodeStatus::SOURCE_CHANGED
+                    ? "DjVu file changed while page was being decoded; retry."
+                    : "Cannot decode DjVu page " + path;
+            }
+            return result;
+        }
         if (vp.kind != ContainerKind::Pdf) {
             std::vector<uint8_t> bytes;
             if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes, cancelled) ||
@@ -3181,6 +3326,9 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
 #ifdef PICEXPLORE_HAVE_HEIF
         case ImageFormat::HEIF: ok = load_heif_file(path, result.rgb, result.width, result.height); break;
 #endif
+        case ImageFormat::DJVU:
+            ok = default_djvu_image_provider().decode_page(path, 1, tw, th, result.rgb, result.width, result.height, cancelled);
+            break;
         default: {
             if (scaled && source.supports_tiles &&
                 load_bmp_scaled_streaming_file(path, tw, th, result.rgb, result.width, result.height, cancelled)) {
@@ -3441,6 +3589,7 @@ void collect_directory_images(const std::string& dir, bool recursive,
         if (is_cache_or_db_path(p)) return false;
         if (is_image_file(p)) return true;
         const ContainerKind ck = classify_container_file(p);
+        if (ck == ContainerKind::Djvu) return true;
         if (ck == ContainerKind::Pdf) return include_pdfs;
         if (ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) return include_office;
         if (ck == ContainerKind::Archive) return include_archives;
@@ -3591,6 +3740,7 @@ InputSelection resolve_input_targets(const std::vector<std::string>& raw_inputs,
         if (is_cache_or_db_path(p)) return false;
         if (is_image_file(p)) return true;
         const ContainerKind ck = classify_container_file(p);
+        if (ck == ContainerKind::Djvu) return true;
         if (ck == ContainerKind::Pdf) return include_pdfs;
         if (ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc) return include_office;
         if (ck == ContainerKind::Archive) return include_archives;

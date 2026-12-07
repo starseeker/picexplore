@@ -64,6 +64,8 @@ ColorRGB get_color_rgb(const std::string& filepath) {
         return {26, 188, 156};   // Turquoise
     } else if (ext == ".pdf") {
         return {231, 76, 60};    // Crimson Red
+    } else if (ext == ".djvu" || ext == ".djv") {
+        return {192, 57, 43};    // Terracotta / Rust (DjVu)
     } else if (ext == ".svg") {
         return {22, 160, 133};   // Deep Teal
     }
@@ -108,6 +110,7 @@ std::vector<LegendEntry> get_legend_entries() {
         {"PSD", {44, 62, 140}},
         {"BMP", {87, 96, 111}},
         {"PDF", {231, 76, 60}},
+        {"DJVU", {192, 57, 43}},
         {"SVG", {22, 160, 133}},
         {"OTHER", {116, 125, 140}}
     };

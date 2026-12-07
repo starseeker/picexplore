@@ -97,6 +97,7 @@ bool decode_jpeg_memory(const uint8_t* jpeg_data, size_t jpeg_size, std::vector<
 enum class ContainerKind {
     None,
     Pdf,        // .pdf
+    Djvu,       // .djvu, .djv
     OfficeZip,  // .odt, .odp, .ods, .odg, .docx, .pptx, .xlsx, .epub
     Archive,    // .zip, .cbz, .tar, .tar.gz, .tgz, .tar.bz2, .tbz2, .tar.xz, .txz, .tar.zst, .tzst, .7z, .cbt
     LegacyDoc   // Reserved for optional LibreOffice legacy docs (.doc, .ppt, .xls, .rtf, ...)
@@ -105,6 +106,7 @@ enum class ContainerKind {
 bool is_image_file(const std::string& filepath);
 ContainerKind classify_container_file(const std::string& filepath);
 bool is_pdf_file(const std::string& filepath);
+bool is_djvu_file(const std::string& filepath);
 bool is_office_container_file(const std::string& filepath);
 bool is_archive_file(const std::string& filepath);
 bool is_container_file(const std::string& filepath);
@@ -124,6 +126,7 @@ struct VirtualImagePath {
     std::string ext;
 };
 std::string make_virtual_pdf_path(const std::string& pdf_path, int page, int obj_num, const std::string& ext);
+std::string make_virtual_djvu_path(const std::string& djvu_path, int page);
 std::string make_virtual_archive_path(const std::string& container_path, const std::string& member_path);
 VirtualImagePath parse_virtual_image_path(const std::string& filepath);
 
@@ -151,7 +154,7 @@ bool read_and_hash_image_bytes(const std::string& filepath, std::vector<uint8_t>
 // ex: shiftwidth=4 tabstop=8 cino=N-s
 
 // All consumers share identification, orientation, and bounded decode policy.
-enum class ImageFormat { UNKNOWN, JPEG, PNG, WEBP, TIFF, JP2, AVIF, JXL, HEIF, OTHER };
+enum class ImageFormat { UNKNOWN, JPEG, PNG, WEBP, TIFF, JP2, AVIF, JXL, HEIF, DJVU, OTHER };
 struct ImageProbe {
     ImageFormat format = ImageFormat::UNKNOWN;
     int width = 0, height = 0, orientation = 1;

@@ -66,7 +66,8 @@ bool is_supported_member_image_ext(const std::string& lower_ext) {
            lower_ext == "bmp" || lower_ext == "tga" ||
            lower_ext == "gif" || lower_ext == "ppm" ||
            lower_ext == "pgm" || lower_ext == "pnm" ||
-           lower_ext == "psd" || lower_ext == "hdr"
+           lower_ext == "psd" || lower_ext == "hdr" ||
+           lower_ext == "djvu" || lower_ext == "djv"
 #ifdef PICEXPLORE_HAVE_OPENJPEG
            || lower_ext == "jp2" || lower_ext == "j2k" ||
            lower_ext == "j2c" || lower_ext == "jpx"

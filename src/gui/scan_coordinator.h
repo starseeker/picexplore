@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include "update_events.h"
 #include "../database.h"
+#include "../djvu_image_reader.h"
 
 // The sole producer of catalog changes. File notifications request reconciliation;
 // they never directly mutate the catalog or durable path records.
@@ -46,6 +47,10 @@ private:
         FileStamp stamp;
         std::vector<PdfImageDescriptor> images;
     };
+    struct DjvuRecord {
+        FileStamp stamp;
+        std::vector<DjvuPageDescriptor> pages;
+    };
     struct ArchiveRecord {
         FileStamp stamp;
         std::vector<ArchiveImageDescriptor> images;
@@ -69,6 +74,7 @@ private:
     std::vector<std::pair<std::string, std::string>> renames_;
     std::unordered_map<std::string, Record> known_;
     std::unordered_map<std::string, PdfRecord> known_pdfs_;
+    std::unordered_map<std::string, DjvuRecord> known_djvus_;
     std::unordered_map<std::string, ArchiveRecord> known_archives_;
     void run();
     bool reconcile(DatabaseManager& db);

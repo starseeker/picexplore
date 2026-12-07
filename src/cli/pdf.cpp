@@ -983,6 +983,7 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
 
     auto container_allowed = [&](const VirtualImagePath& vp) {
         if (!vp.is_virtual) return true;
+        if (vp.kind == ContainerKind::Djvu) return true;
         if (vp.kind == ContainerKind::Pdf) return selection.include_pdfs;
         if (vp.kind == ContainerKind::OfficeZip || vp.kind == ContainerKind::LegacyDoc) return selection.include_office;
         if (vp.kind == ContainerKind::Archive) return selection.include_archives;
