@@ -1283,56 +1283,11 @@ OPJ_BOOL opj_mem_seek(OPJ_OFF_T nb_bytes, void* user_data) {
     return OPJ_TRUE;
 }
 
-bool decode_pdf_jpx(const uint8_t* data, size_t size,
-                    std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
-    if (!data || size < 4) return false;
-
-    OPJ_CODEC_FORMAT fmt = OPJ_CODEC_JP2;
-    if (data[0] == 0xFF && data[1] == 0x4F && data[2] == 0xFF && data[3] == 0x51) {
-        fmt = OPJ_CODEC_J2K;
-    }
-
-    OpjMemStream mem{data, size, 0};
-    opj_stream_t* stream = opj_stream_default_create(OPJ_TRUE);
-    if (!stream) return false;
-    opj_stream_set_user_data(stream, &mem, nullptr);
-    opj_stream_set_user_data_length(stream, static_cast<OPJ_UINT64>(size));
-    opj_stream_set_read_function(stream, opj_mem_read);
-    opj_stream_set_skip_function(stream, opj_mem_skip);
-    opj_stream_set_seek_function(stream, opj_mem_seek);
-
-    opj_codec_t* codec = opj_create_decompress(fmt);
-    if (!codec) {
-        opj_stream_destroy(stream);
-        return false;
-    }
-
-    opj_dparameters_t params;
-    opj_set_default_decoder_parameters(&params);
-    if (!opj_setup_decoder(codec, &params)) {
-        opj_destroy_codec(codec);
-        opj_stream_destroy(stream);
-        return false;
-    }
-
-    opj_image_t* img = nullptr;
-    bool ok = opj_read_header(stream, codec, &img) &&
-              opj_decode(codec, stream, img) &&
-              opj_end_decompress(codec, stream);
-    opj_destroy_codec(codec);
-    opj_stream_destroy(stream);
-
-    if (!ok || !img || img->numcomps < 1) {
-        if (img) opj_image_destroy(img);
-        return false;
-    }
-
+bool convert_opj_image_to_rgb(const opj_image_t* img, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    if (!img || img->numcomps < 1) return false;
     const int w = static_cast<int>(img->comps[0].w);
     const int h = static_cast<int>(img->comps[0].h);
-    if (w <= 0 || h <= 0 || static_cast<uint64_t>(w) * h > MAX_DECODE_PIXELS) {
-        opj_image_destroy(img);
-        return false;
-    }
+    if (w <= 0 || h <= 0 || static_cast<uint64_t>(w) * h > MAX_DECODE_PIXELS) return false;
 
     auto comp_to_u8 = [&](int comp_idx, int x, int y) -> uint8_t {
         const auto& c = img->comps[comp_idx];
@@ -1397,9 +1352,228 @@ bool decode_pdf_jpx(const uint8_t* data, size_t size,
             }
         }
     }
-
-    opj_image_destroy(img);
     return true;
+}
+
+bool stream_pdf_jpx_rows(const uint8_t* data, size_t size,
+                         int& out_w, int& out_h,
+                         const std::function<bool(int y, const uint8_t* rgb_row)>& row_cb,
+                         const std::atomic<bool>* cancelled) {
+    if (!data || size < 4) return false;
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
+    const OPJ_CODEC_FORMAT fmt =
+        (data[0] == 0xFF && data[1] == 0x4F && data[2] == 0xFF && data[3] == 0x51)
+            ? OPJ_CODEC_J2K : OPJ_CODEC_JP2;
+
+    auto open_header = [&](OpjMemStream& mem, opj_stream_t*& stream, opj_codec_t*& codec, opj_image_t*& img) -> bool {
+        mem = OpjMemStream{data, size, 0};
+        stream = opj_stream_default_create(OPJ_TRUE);
+        if (!stream) return false;
+        opj_stream_set_user_data(stream, &mem, nullptr);
+        opj_stream_set_user_data_length(stream, static_cast<OPJ_UINT64>(size));
+        opj_stream_set_read_function(stream, opj_mem_read);
+        opj_stream_set_skip_function(stream, opj_mem_skip);
+        opj_stream_set_seek_function(stream, opj_mem_seek);
+        codec = opj_create_decompress(fmt);
+        if (!codec) { opj_stream_destroy(stream); stream = nullptr; return false; }
+        opj_dparameters_t params;
+        opj_set_default_decoder_parameters(&params);
+        if (!opj_setup_decoder(codec, &params) || !opj_read_header(stream, codec, &img) || !img) {
+            if (img) { opj_image_destroy(img); img = nullptr; }
+            opj_destroy_codec(codec); codec = nullptr;
+            opj_stream_destroy(stream); stream = nullptr;
+            return false;
+        }
+        return true;
+    };
+
+    OpjMemStream mem{};
+    opj_stream_t* stream = nullptr;
+    opj_codec_t* codec = nullptr;
+    opj_image_t* hdr = nullptr;
+    if (!open_header(mem, stream, codec, hdr)) return false;
+    const OPJ_INT32 x0 = static_cast<OPJ_INT32>(hdr->x0);
+    const OPJ_INT32 y0 = static_cast<OPJ_INT32>(hdr->y0);
+    const OPJ_INT32 x1 = static_cast<OPJ_INT32>(hdr->x1);
+    const OPJ_INT32 y1 = static_cast<OPJ_INT32>(hdr->y1);
+    const int full_w = static_cast<int>(x1 - x0);
+    const int full_h = static_cast<int>(y1 - y0);
+    opj_image_destroy(hdr);
+    opj_destroy_codec(codec);
+    opj_stream_destroy(stream);
+    if (full_w <= 0 || full_h <= 0) return false;
+
+    out_w = full_w;
+    out_h = full_h;
+
+    constexpr int BAND_H = 256;
+    std::vector<uint8_t> band_rgb;
+    for (int by = 0; by < full_h; by += BAND_H) {
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+        const int bh = std::min(BAND_H, full_h - by);
+
+        opj_stream_t* bstream = nullptr;
+        opj_codec_t* bcodec = nullptr;
+        opj_image_t* bimg = nullptr;
+        if (!open_header(mem, bstream, bcodec, bimg)) return false;
+
+        bool ok = opj_set_decode_area(bcodec, bimg, x0, y0 + by, x1, y0 + by + bh) &&
+                  opj_decode(bcodec, bstream, bimg) &&
+                  opj_end_decompress(bcodec, bstream);
+        opj_destroy_codec(bcodec);
+        opj_stream_destroy(bstream);
+
+        int bw = 0, bdec_h = 0;
+        if (ok) ok = convert_opj_image_to_rgb(bimg, band_rgb, bw, bdec_h) && bw == full_w && bdec_h == bh;
+        opj_image_destroy(bimg);
+        if (!ok) return false;
+
+        for (int r = 0; r < bh; ++r) {
+            if (!row_cb(by + r, band_rgb.data() + static_cast<size_t>(r) * full_w * 3)) return false;
+        }
+    }
+    return true;
+}
+
+bool decode_pdf_jpx(const uint8_t* data, size_t size,
+                    int target_w, int target_h,
+                    std::vector<uint8_t>& rgb_out, int& out_w, int& out_h,
+                    const std::atomic<bool>* cancelled = nullptr) {
+    if (!data || size < 4) return false;
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
+    OPJ_CODEC_FORMAT fmt = OPJ_CODEC_JP2;
+    if (data[0] == 0xFF && data[1] == 0x4F && data[2] == 0xFF && data[3] == 0x51) {
+        fmt = OPJ_CODEC_J2K;
+    }
+
+    auto try_decode = [&](OPJ_UINT32 reduce, bool& need_stream_fallback) -> bool {
+        need_stream_fallback = false;
+        OpjMemStream mem{data, size, 0};
+        opj_stream_t* stream = opj_stream_default_create(OPJ_TRUE);
+        if (!stream) return false;
+        opj_stream_set_user_data(stream, &mem, nullptr);
+        opj_stream_set_user_data_length(stream, static_cast<OPJ_UINT64>(size));
+        opj_stream_set_read_function(stream, opj_mem_read);
+        opj_stream_set_skip_function(stream, opj_mem_skip);
+        opj_stream_set_seek_function(stream, opj_mem_seek);
+
+        opj_codec_t* codec = opj_create_decompress(fmt);
+        if (!codec) { opj_stream_destroy(stream); return false; }
+
+        opj_dparameters_t params;
+        opj_set_default_decoder_parameters(&params);
+        params.cp_reduce = reduce;
+        if (!opj_setup_decoder(codec, &params)) {
+            opj_destroy_codec(codec);
+            opj_stream_destroy(stream);
+            return false;
+        }
+
+        opj_image_t* img = nullptr;
+        if (!opj_read_header(stream, codec, &img) || !img) {
+            if (img) opj_image_destroy(img);
+            opj_destroy_codec(codec);
+            opj_stream_destroy(stream);
+            return false;
+        }
+
+        // Compute optimal wavelet resolution reduction factor when thumbnailing large JP2s.
+        OPJ_UINT32 used_reduce = reduce;
+        if (reduce == 0 && target_w > 0 && target_h > 0 && img->numcomps >= 1) {
+            const int fw = static_cast<int>(img->comps[0].w);
+            const int fh = static_cast<int>(img->comps[0].h);
+            OPJ_UINT32 want = 0;
+            int rw = fw, rh = fh;
+            while (want < 5 && (rw / 2) >= target_w && (rh / 2) >= target_h) {
+                rw /= 2; rh /= 2; ++want;
+            }
+            if (want > 0 && opj_set_decoded_resolution_factor(codec, want)) {
+                used_reduce = want;
+            }
+        }
+
+        if (img->numcomps >= 1) {
+            const uint64_t rw = (img->comps[0].w + ((1ULL << used_reduce) - 1)) >> used_reduce;
+            const uint64_t rh = (img->comps[0].h + ((1ULL << used_reduce) - 1)) >> used_reduce;
+            if (rw * rh > MAX_DECODE_PIXELS) {
+                need_stream_fallback = (target_w > 0 && target_h > 0);
+                opj_image_destroy(img);
+                opj_destroy_codec(codec);
+                opj_stream_destroy(stream);
+                return false;
+            }
+        }
+
+        bool ok = opj_decode(codec, stream, img) && opj_end_decompress(codec, stream);
+        opj_destroy_codec(codec);
+        opj_stream_destroy(stream);
+        if (!ok) {
+            need_stream_fallback = (target_w > 0 && target_h > 0);
+            opj_image_destroy(img);
+            return false;
+        }
+        ok = convert_opj_image_to_rgb(img, rgb_out, out_w, out_h);
+        opj_image_destroy(img);
+        return ok;
+    };
+
+    // Fast path: OpenJPEG native wavelet resolution reduction (cp_reduce / resolution factor).
+    bool need_stream = false;
+    if (try_decode(0, need_stream)) return true;
+
+    // If a huge >64MP JP2 had insufficient wavelet decomposition levels for cp_reduce,
+    // stream 256-row bands and box-average into target_w x target_h with bounded memory!
+    if (need_stream && target_w > 0 && target_h > 0) {
+        int fw = 0, fh = 0;
+        int tw = 0, th = 0;
+        std::vector<uint64_t> sums;
+        int cur_ty = 0;
+        std::vector<uint8_t> scaled_rgb;
+        auto flush_row = [&](int ty) {
+            if (ty < 0 || ty >= th) return;
+            uint8_t* dst = scaled_rgb.data() + static_cast<size_t>(ty) * tw * 3;
+            for (int x = 0; x < tw; ++x) {
+                const uint64_t* s = sums.data() + static_cast<size_t>(x) * 4;
+                const uint64_t c = s[3];
+                if (c > 0) {
+                    dst[x * 3 + 0] = static_cast<uint8_t>((s[0] + c / 2) / c);
+                    dst[x * 3 + 1] = static_cast<uint8_t>((s[1] + c / 2) / c);
+                    dst[x * 3 + 2] = static_cast<uint8_t>((s[2] + c / 2) / c);
+                }
+            }
+            std::fill(sums.begin(), sums.end(), 0);
+        };
+        if (stream_pdf_jpx_rows(data, size, fw, fh, [&](int y, const uint8_t* rgb_row) -> bool {
+            if (y == 0) {
+                const double sc = std::min({1.0, static_cast<double>(target_w) / fw, static_cast<double>(target_h) / fh});
+                tw = std::max(1, static_cast<int>(std::llround(fw * sc)));
+                th = std::max(1, static_cast<int>(std::llround(fh * sc)));
+                scaled_rgb.assign(static_cast<size_t>(tw) * th * 3, 0);
+                sums.assign(static_cast<size_t>(tw) * 4, 0);
+                cur_ty = 0;
+            }
+            const int ty = std::min(th - 1, static_cast<int>((static_cast<int64_t>(y) * th) / fh));
+            if (ty != cur_ty) { flush_row(cur_ty); cur_ty = ty; }
+            for (int x = 0; x < fw; ++x) {
+                const int tx = std::min(tw - 1, static_cast<int>((static_cast<int64_t>(x) * tw) / fw));
+                uint64_t* s = sums.data() + static_cast<size_t>(tx) * 4;
+                s[0] += rgb_row[static_cast<size_t>(x) * 3 + 0];
+                s[1] += rgb_row[static_cast<size_t>(x) * 3 + 1];
+                s[2] += rgb_row[static_cast<size_t>(x) * 3 + 2];
+                s[3] += 1;
+            }
+            return true;
+        }, cancelled)) {
+            flush_row(cur_ty);
+            rgb_out = std::move(scaled_rgb);
+            out_w = tw;
+            out_h = th;
+            return true;
+        }
+    }
+    return false;
 }
 #endif
 
@@ -2520,6 +2694,14 @@ public:
                 return stream_pdf_jbig2_rows(data.data(), data.size(),
                                              globals.empty() ? nullptr : globals.data(), globals.size(),
                                              desc.width, desc.height, invert_decode, row_cb, cancelled);
+            }
+#endif
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+            if (last_f == "JPXDecode") {
+                for (size_t i = 0; i + 1 < active_filters.size(); ++i) {
+                    if (!apply_non_image_filter(active_filters[i], active_parms[i], data)) return false;
+                }
+                return stream_pdf_jpx_rows(data.data(), data.size(), out_w, out_h, row_cb, cancelled);
             }
 #endif
             for (size_t i = 0; i < active_filters.size(); ++i) {
@@ -4499,7 +4681,8 @@ private:
             }
             if (f == "JPXDecode") {
 #ifdef PICEXPLORE_HAVE_OPENJPEG
-                return decode_pdf_jpx(data.data(), data.size(), rgb_out, out_w, out_h);
+                return decode_pdf_jpx(data.data(), data.size(), target_w, target_h,
+                                      rgb_out, out_w, out_h, cancelled);
 #else
                 return false;
 #endif

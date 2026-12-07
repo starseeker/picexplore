@@ -16,6 +16,9 @@
 #include <sstream>
 #include <vector>
 #include <zlib.h>
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+#include <openjpeg.h>
+#endif
 #include <tiffio.h>
 
 #ifdef PICEXPLORE_HAVE_OPENJPEG
@@ -1245,6 +1248,97 @@ void test_streaming_large_ccitt_and_jbig2(const std::string& base) {
         assert(inv && inv.width == 64 && inv.height == 64);
         assert(inv.rgb[0] == 255);
         assert(inv.rgb[(63 * 64 + 32) * 3] == 0);
+    }
+#endif
+
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+    // JPXDecode (JPEG 2000) wavelet cp_reduce thumbnail + banded opj_set_decode_area streaming
+    {
+        const int JW = 600, JH = 520;
+        opj_image_cmptparm_t cmpt[3]{};
+        for (int c = 0; c < 3; ++c) {
+            cmpt[c].dx = 1; cmpt[c].dy = 1;
+            cmpt[c].w = JW; cmpt[c].h = JH;
+            cmpt[c].prec = 8; cmpt[c].sgnd = 0;
+        }
+        opj_image_t* jimg = opj_image_create(3, cmpt, OPJ_CLRSPC_SRGB);
+        assert(jimg != nullptr);
+        jimg->x0 = 0; jimg->y0 = 0; jimg->x1 = JW; jimg->y1 = JH;
+        for (int y = 0; y < JH; ++y) {
+            const bool top = (y < JH / 2);
+            for (int x = 0; x < JW; ++x) {
+                const size_t idx = static_cast<size_t>(y) * JW + x;
+                jimg->comps[0].data[idx] = top ? 220 : 30;
+                jimg->comps[1].data[idx] = top ? 40  : 210;
+                jimg->comps[2].data[idx] = top ? 30  : 220;
+            }
+        }
+        std::vector<uint8_t> jp2_bytes;
+        struct EncBuf { std::vector<uint8_t>* out; size_t pos = 0; } eb{&jp2_bytes, 0};
+        opj_stream_t* st = opj_stream_default_create(OPJ_FALSE);
+        opj_stream_set_user_data(st, &eb, nullptr);
+        opj_stream_set_write_function(st, [](void* p, OPJ_SIZE_T n, void* ud) -> OPJ_SIZE_T {
+            auto* b = static_cast<EncBuf*>(ud);
+            if (b->pos + n > b->out->size()) b->out->resize(b->pos + n);
+            std::memcpy(b->out->data() + b->pos, p, n);
+            b->pos += n;
+            return n;
+        });
+        opj_stream_set_skip_function(st, [](OPJ_OFF_T n, void* ud) -> OPJ_OFF_T {
+            auto* b = static_cast<EncBuf*>(ud);
+            b->pos = static_cast<size_t>(std::max<OPJ_OFF_T>(0, static_cast<OPJ_OFF_T>(b->pos) + n));
+            return n;
+        });
+        opj_stream_set_seek_function(st, [](OPJ_OFF_T n, void* ud) -> OPJ_BOOL {
+            auto* b = static_cast<EncBuf*>(ud);
+            if (n < 0) return OPJ_FALSE;
+            b->pos = static_cast<size_t>(n);
+            return OPJ_TRUE;
+        });
+        opj_codec_t* enc = opj_create_compress(OPJ_CODEC_JP2);
+        opj_cparameters_t cp{};
+        opj_set_default_encoder_parameters(&cp);
+        cp.numresolution = 5;
+        assert(opj_setup_encoder(enc, &cp, jimg));
+        assert(opj_start_compress(enc, jimg, st));
+        assert(opj_encode(enc, st));
+        assert(opj_end_compress(enc, st));
+        opj_destroy_codec(enc);
+        opj_stream_destroy(st);
+        opj_image_destroy(jimg);
+        assert(!jp2_bytes.empty());
+
+        const std::string jpx_pdf = normalize_path(base + "/jpx_stream.pdf");
+        SimplePdfBuilder b;
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add_obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 520] /Resources << /XObject << /Im0 4 0 R >> >> >>");
+        b.add_stream_obj(4,
+            "/Type /XObject /Subtype /Image /Width 600 /Height 520 /ColorSpace /DeviceRGB "
+            "/BitsPerComponent 8 /Filter /JPXDecode",
+            jp2_bytes);
+        write_bytes(jpx_pdf, b.build(1));
+
+        std::vector<PdfImageDescriptor> list;
+        assert(provider.list_images(jpx_pdf, list, 64));
+        assert(list.size() == 1 && list[0].filter == "JPXDecode");
+        assert(PdfImageProvider::supports_streaming(list[0]));
+
+        // Reduced-resolution wavelet thumbnail decode
+        auto thumb = provider.decode_image(jpx_pdf, 4, 150, 130);
+        assert(thumb && thumb.width <= 150 && thumb.height <= 130);
+        assert(thumb.rgb[(10 * thumb.width + thumb.width / 2) * 3 + 0] > 180);
+        assert(thumb.rgb[((thumb.height - 10) * thumb.width + thumb.width / 2) * 3 + 2] > 180);
+
+        // Banded streaming rows across 3 256-row bands
+        int sw = 0, sh = 0, rows_seen = 0;
+        assert(provider.stream_image_rows(jpx_pdf, 4, sw, sh, [&](int y, const uint8_t* row) {
+            ++rows_seen;
+            if (y == 10) assert(row[300 * 3 + 0] > 180 && row[300 * 3 + 2] < 80);
+            if (y == 500) assert(row[300 * 3 + 2] > 180 && row[300 * 3 + 0] < 80);
+            return true;
+        }));
+        assert(sw == JW && sh == JH && rows_seen == JH);
     }
 #endif
 

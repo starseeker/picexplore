@@ -111,6 +111,9 @@ public:
 #ifdef PICEXPLORE_HAVE_JBIG2
                desc.filter == "JBIG2Decode" ||
 #endif
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+               desc.filter == "JPXDecode" ||
+#endif
                desc.filter == "Mosaic" ||
                desc.filter == "Raw";
     }
