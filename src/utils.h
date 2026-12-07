@@ -151,7 +151,7 @@ bool read_and_hash_image_bytes(const std::string& filepath, std::vector<uint8_t>
 // ex: shiftwidth=4 tabstop=8 cino=N-s
 
 // All consumers share identification, orientation, and bounded decode policy.
-enum class ImageFormat { UNKNOWN, JPEG, PNG, WEBP, TIFF, JP2, OTHER };
+enum class ImageFormat { UNKNOWN, JPEG, PNG, WEBP, TIFF, JP2, AVIF, JXL, HEIF, OTHER };
 struct ImageProbe {
     ImageFormat format = ImageFormat::UNKNOWN;
     int width = 0, height = 0, orientation = 1;

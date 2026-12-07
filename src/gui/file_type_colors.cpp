@@ -48,6 +48,16 @@ ColorRGB get_color_rgb(const std::string& filepath) {
         return {74, 105, 189};   // Royal Indigo / Slate
     } else if (ext == ".jp2" || ext == ".j2k" || ext == ".j2c" || ext == ".jpx") {
         return {211, 84, 0};     // Burnt Orange (JPEG 2000)
+    } else if (ext == ".avif") {
+        return {46, 204, 113};   // Mint Green (AVIF)
+    } else if (ext == ".jxl") {
+        return {52, 152, 219};   // Sky Blue (JPEG XL)
+    } else if (ext == ".heic" || ext == ".heif" || ext == ".hif") {
+        return {155, 89, 182};   // Amethyst Purple (HEIF/HEIC)
+    } else if (ext == ".psd") {
+        return {44, 62, 140};    // Deep Cobalt (PSD)
+    } else if (ext == ".ppm" || ext == ".pgm" || ext == ".pnm" || ext == ".hdr") {
+        return {127, 140, 141};  // Cool Pewter (PNM/HDR)
     } else if (ext == ".bmp") {
         return {87, 96, 111};    // Steel Blue
     } else if (ext == ".tga") {
@@ -89,9 +99,13 @@ std::vector<LegendEntry> get_legend_entries() {
         {"JPG", {230, 126, 34}},
         {"PNG", {41, 128, 185}},
         {"WEBP", {39, 174, 96}},
+        {"AVIF", {46, 204, 113}},
+        {"JXL", {52, 152, 219}},
+        {"HEIC", {155, 89, 182}},
         {"GIF", {142, 68, 173}},
         {"TIFF", {74, 105, 189}},
         {"JP2", {211, 84, 0}},
+        {"PSD", {44, 62, 140}},
         {"BMP", {87, 96, 111}},
         {"PDF", {231, 76, 60}},
         {"SVG", {22, 160, 133}},

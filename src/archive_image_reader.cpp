@@ -63,7 +63,24 @@ bool is_supported_member_image_ext(const std::string& lower_ext) {
     return lower_ext == "jpg" || lower_ext == "jpeg" ||
            lower_ext == "png" || lower_ext == "webp" ||
            lower_ext == "tif" || lower_ext == "tiff" ||
-           lower_ext == "bmp" || lower_ext == "tga";
+           lower_ext == "bmp" || lower_ext == "tga" ||
+           lower_ext == "gif" || lower_ext == "ppm" ||
+           lower_ext == "pgm" || lower_ext == "pnm" ||
+           lower_ext == "psd" || lower_ext == "hdr"
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+           || lower_ext == "jp2" || lower_ext == "j2k" ||
+           lower_ext == "j2c" || lower_ext == "jpx"
+#endif
+#ifdef PICEXPLORE_HAVE_AVIF
+           || lower_ext == "avif"
+#endif
+#ifdef PICEXPLORE_HAVE_JXL
+           || lower_ext == "jxl"
+#endif
+#ifdef PICEXPLORE_HAVE_HEIF
+           || lower_ext == "heic" || lower_ext == "heif" || lower_ext == "hif"
+#endif
+           ;
 }
 
 bool is_odf_container_ext(const std::string& container_path) {

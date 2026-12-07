@@ -290,9 +290,23 @@ bool ends_with_ci(std::string_view s, const char* suffix) {
 
 bool is_raster_image_ext_lower(std::string_view ext) {
     return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "bmp" ||
-           ext == "tga" || ext == "webp" || ext == "tif" || ext == "tiff"
+           ext == "tga" || ext == "webp" || ext == "tif" || ext == "tiff" ||
+           ext == "gif" || ext == "ppm" || ext == "pgm" || ext == "pnm" ||
+           ext == "psd" || ext == "hdr"
 #ifdef PICEXPLORE_HAVE_OPENJPEG
            || ext == "jp2" || ext == "j2k" || ext == "j2c" || ext == "jpx"
+#endif
+#ifdef PICEXPLORE_HAVE_AVIF
+           || ext == "avif"
+#endif
+#ifdef PICEXPLORE_HAVE_JXL
+           || ext == "jxl"
+#endif
+#ifdef PICEXPLORE_HAVE_HEIF
+           || ext == "heic" || ext == "heif" || ext == "hif"
+#ifndef PICEXPLORE_HAVE_AVIF
+           || ext == "avif"
+#endif
 #endif
            ;
 }
@@ -547,9 +561,23 @@ bool is_image_file(const std::string& filepath) {
     }
     std::string_view ext(buf, ext_view.size());
     return (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" ||
-            ext == ".tga" || ext == ".webp" || ext == ".tif" || ext == ".tiff"
+            ext == ".tga" || ext == ".webp" || ext == ".tif" || ext == ".tiff" ||
+            ext == ".gif" || ext == ".ppm" || ext == ".pgm" || ext == ".pnm" ||
+            ext == ".psd" || ext == ".hdr"
 #ifdef PICEXPLORE_HAVE_OPENJPEG
             || ext == ".jp2" || ext == ".j2k" || ext == ".j2c" || ext == ".jpx"
+#endif
+#ifdef PICEXPLORE_HAVE_AVIF
+            || ext == ".avif"
+#endif
+#ifdef PICEXPLORE_HAVE_JXL
+            || ext == ".jxl"
+#endif
+#ifdef PICEXPLORE_HAVE_HEIF
+            || ext == ".heic" || ext == ".heif" || ext == ".hif"
+#ifndef PICEXPLORE_HAVE_AVIF
+            || ext == ".avif"
+#endif
 #endif
             );
 }
@@ -676,6 +704,15 @@ bool is_cache_or_db_path(const std::string& path, const std::string& db_path) {
 #include <tiffio.h>
 #ifdef PICEXPLORE_HAVE_OPENJPEG
 #include <openjpeg.h>
+#endif
+#ifdef PICEXPLORE_HAVE_AVIF
+#include <avif/avif.h>
+#endif
+#ifdef PICEXPLORE_HAVE_JXL
+#include <jxl/decode.h>
+#endif
+#ifdef PICEXPLORE_HAVE_HEIF
+#include <libheif/heif.h>
 #endif
 #include <fstream>
 
@@ -2271,6 +2308,303 @@ static bool load_jp2_memory(const uint8_t* data, size_t size, int target_w, int 
 }
 #endif
 
+// Detect ISO BMFF ftyp brand for AVIF vs HEIF/HEIC containers.
+enum class IsoBmffKind { NONE, AVIF, HEIF };
+static IsoBmffKind detect_isobmff_image_kind(const uint8_t* data, size_t size) {
+    if (!data || size < 12) return IsoBmffKind::NONE;
+    if (std::memcmp(data + 4, "ftyp", 4) != 0) return IsoBmffKind::NONE;
+    const uint32_t box_sz = (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) |
+                            (uint32_t(data[2]) << 8) | uint32_t(data[3]);
+    const size_t limit = (box_sz >= 12) ? std::min<size_t>(size, box_sz) : std::min<size_t>(size, 64);
+    bool saw_heif = false;
+    auto check_brand = [&](const uint8_t* b) -> IsoBmffKind {
+        if (std::memcmp(b, "avif", 4) == 0 || std::memcmp(b, "avis", 4) == 0) {
+            return IsoBmffKind::AVIF;
+        }
+        if (std::memcmp(b, "heic", 4) == 0 || std::memcmp(b, "heix", 4) == 0 ||
+            std::memcmp(b, "hevc", 4) == 0 || std::memcmp(b, "hevx", 4) == 0 ||
+            std::memcmp(b, "mif1", 4) == 0 || std::memcmp(b, "msf1", 4) == 0 ||
+            std::memcmp(b, "heim", 4) == 0 || std::memcmp(b, "heis", 4) == 0 ||
+            std::memcmp(b, "hevm", 4) == 0 || std::memcmp(b, "hevs", 4) == 0) {
+            saw_heif = true;
+        }
+        return IsoBmffKind::NONE;
+    };
+    if (check_brand(data + 8) == IsoBmffKind::AVIF) return IsoBmffKind::AVIF;
+    for (size_t off = 16; off + 4 <= limit; off += 4) {
+        if (check_brand(data + off) == IsoBmffKind::AVIF) return IsoBmffKind::AVIF;
+    }
+    return saw_heif ? IsoBmffKind::HEIF : IsoBmffKind::NONE;
+}
+
+static bool detect_jxl_signature(const uint8_t* data, size_t size) {
+    if (!data) return false;
+    if (size >= 2 && data[0] == 0xFF && data[1] == 0x0A) return true;
+    static constexpr uint8_t JXL_BOX[12] = {0x00,0x00,0x00,0x0C,0x4A,0x58,0x4C,0x20,0x0D,0x0A,0x87,0x0A};
+    return size >= 12 && std::memcmp(data, JXL_BOX, 12) == 0;
+}
+
+#ifdef PICEXPLORE_HAVE_AVIF
+static void apply_avif_transforms(const avifImage* image, std::vector<uint8_t>& rgb, int& w, int& h) {
+    if (!image || w <= 0 || h <= 0) return;
+    // ISO/IEC 23008-12: irot is applied first (angle * 90 deg CCW), then imir (axis 0=vertical flip, 1=horizontal flip).
+    if (image->transformFlags & AVIF_TRANSFORM_IROT) {
+        const uint8_t angle = image->irot.angle & 3;
+        if (angle == 1) orient_rgb(rgb, w, h, 8);      // 90 CCW == EXIF 8 (270 CW)
+        else if (angle == 2) orient_rgb(rgb, w, h, 3); // 180
+        else if (angle == 3) orient_rgb(rgb, w, h, 6); // 270 CCW == EXIF 6 (90 CW)
+    }
+    if (image->transformFlags & AVIF_TRANSFORM_IMIR) {
+        if (image->imir.axis == 0) orient_rgb(rgb, w, h, 4);      // top-to-bottom flip
+        else if (image->imir.axis == 1) orient_rgb(rgb, w, h, 2); // left-to-right flip
+    }
+}
+
+static bool probe_avif_decoder(avifDecoder* dec, int& out_w, int& out_h) {
+    if (!dec) return false;
+    dec->maxThreads = 1;
+    dec->strictFlags = AVIF_STRICT_DISABLED;
+    if (avifDecoderParse(dec) != AVIF_RESULT_OK || !dec->image) return false;
+    int w = static_cast<int>(dec->image->width);
+    int h = static_cast<int>(dec->image->height);
+    if ((dec->image->transformFlags & AVIF_TRANSFORM_IROT) && ((dec->image->irot.angle & 1) != 0)) {
+        std::swap(w, h);
+    }
+    if (w <= 0 || h <= 0 || w > 1000000 || h > 1000000) return false;
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+static bool decode_avif_decoder(avifDecoder* dec, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    if (!dec) return false;
+    dec->maxThreads = 1;
+    dec->strictFlags = AVIF_STRICT_DISABLED;
+    if (avifDecoderParse(dec) != AVIF_RESULT_OK || !dec->image) return false;
+    const uint64_t pixels = static_cast<uint64_t>(dec->image->width) * dec->image->height;
+    if (pixels == 0 || pixels > 64000000ULL) return false;
+    if (avifDecoderNextImage(dec) != AVIF_RESULT_OK) return false;
+
+    avifRGBImage rgb;
+    avifRGBImageSetDefaults(&rgb, dec->image);
+    rgb.format = AVIF_RGB_FORMAT_RGB;
+    rgb.depth = 8;
+    const int w = static_cast<int>(dec->image->width);
+    const int h = static_cast<int>(dec->image->height);
+    rgb_out.resize(static_cast<size_t>(w) * h * 3);
+    rgb.pixels = rgb_out.data();
+    rgb.rowBytes = static_cast<uint32_t>(w * 3);
+    if (avifImageYUVToRGB(dec->image, &rgb) != AVIF_RESULT_OK) {
+        rgb_out.clear();
+        return false;
+    }
+    int fw = w, fh = h;
+    apply_avif_transforms(dec->image, rgb_out, fw, fh);
+    out_w = fw;
+    out_h = fh;
+    return true;
+}
+
+static bool probe_avif_file(const std::string& path, int& out_w, int& out_h) {
+    avifDecoder* dec = avifDecoderCreate();
+    if (!dec) return false;
+    bool ok = (avifDecoderSetIOFile(dec, path.c_str()) == AVIF_RESULT_OK) && probe_avif_decoder(dec, out_w, out_h);
+    avifDecoderDestroy(dec);
+    return ok;
+}
+
+static bool probe_avif_memory(const uint8_t* data, size_t size, int& out_w, int& out_h) {
+    avifDecoder* dec = avifDecoderCreate();
+    if (!dec) return false;
+    bool ok = (avifDecoderSetIOMemory(dec, data, size) == AVIF_RESULT_OK) && probe_avif_decoder(dec, out_w, out_h);
+    avifDecoderDestroy(dec);
+    return ok;
+}
+
+static bool load_avif_file(const std::string& path, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    avifDecoder* dec = avifDecoderCreate();
+    if (!dec) return false;
+    bool ok = (avifDecoderSetIOFile(dec, path.c_str()) == AVIF_RESULT_OK) && decode_avif_decoder(dec, rgb_out, out_w, out_h);
+    avifDecoderDestroy(dec);
+    return ok;
+}
+
+static bool load_avif_memory(const uint8_t* data, size_t size, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    avifDecoder* dec = avifDecoderCreate();
+    if (!dec) return false;
+    bool ok = (avifDecoderSetIOMemory(dec, data, size) == AVIF_RESULT_OK) && decode_avif_decoder(dec, rgb_out, out_w, out_h);
+    avifDecoderDestroy(dec);
+    return ok;
+}
+#endif
+
+#ifdef PICEXPLORE_HAVE_JXL
+static bool probe_jxl_memory(const uint8_t* data, size_t size, int& out_w, int& out_h) {
+    if (!data || size < 2) return false;
+    JxlDecoder* dec = JxlDecoderCreate(nullptr);
+    if (!dec) return false;
+    bool ok = false;
+    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO) == JXL_DEC_SUCCESS) {
+        JxlDecoderSetKeepOrientation(dec, JXL_FALSE);
+        JxlDecoderSetInput(dec, data, size);
+        JxlDecoderCloseInput(dec);
+        if (JxlDecoderProcessInput(dec) == JXL_DEC_BASIC_INFO) {
+            JxlBasicInfo info{};
+            if (JxlDecoderGetBasicInfo(dec, &info) == JXL_DEC_SUCCESS &&
+                info.xsize > 0 && info.ysize > 0 && info.xsize <= 1000000 && info.ysize <= 1000000) {
+                out_w = static_cast<int>(info.xsize);
+                out_h = static_cast<int>(info.ysize);
+                ok = true;
+            }
+        }
+    }
+    JxlDecoderDestroy(dec);
+    return ok;
+}
+
+static bool load_jxl_memory(const uint8_t* data, size_t size,
+                            std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    if (!data || size < 2) return false;
+    JxlDecoder* dec = JxlDecoderCreate(nullptr);
+    if (!dec) return false;
+    bool ok = false;
+    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) == JXL_DEC_SUCCESS) {
+        JxlDecoderSetKeepOrientation(dec, JXL_FALSE);
+        JxlDecoderSetInput(dec, data, size);
+        JxlDecoderCloseInput(dec);
+        JxlBasicInfo info{};
+        const JxlPixelFormat fmt{3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+        while (true) {
+            const JxlDecoderStatus status = JxlDecoderProcessInput(dec);
+            if (status == JXL_DEC_BASIC_INFO) {
+                if (JxlDecoderGetBasicInfo(dec, &info) != JXL_DEC_SUCCESS) break;
+                if (info.xsize == 0 || info.ysize == 0 ||
+                    static_cast<uint64_t>(info.xsize) * info.ysize > 64000000ULL) {
+                    break;
+                }
+            } else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
+                size_t buf_sz = 0;
+                if (JxlDecoderImageOutBufferSize(dec, &fmt, &buf_sz) != JXL_DEC_SUCCESS) break;
+                const size_t expected = static_cast<size_t>(info.xsize) * info.ysize * 3;
+                if (buf_sz != expected) break;
+                rgb_out.resize(buf_sz);
+                if (JxlDecoderSetImageOutBuffer(dec, &fmt, rgb_out.data(), rgb_out.size()) != JXL_DEC_SUCCESS) break;
+            } else if (status == JXL_DEC_FULL_IMAGE) {
+                out_w = static_cast<int>(info.xsize);
+                out_h = static_cast<int>(info.ysize);
+                ok = true;
+                break;
+            } else if (status == JXL_DEC_SUCCESS) {
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+    JxlDecoderDestroy(dec);
+    if (!ok) rgb_out.clear();
+    return ok;
+}
+
+static bool load_jxl_file(const std::string& path, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const std::streampos end_pos = f.tellg();
+    if (end_pos <= 2 || static_cast<uint64_t>(end_pos) > 128ULL * 1024 * 1024) return false;
+    std::vector<uint8_t> data(static_cast<size_t>(end_pos));
+    f.seekg(0, std::ios::beg);
+    if (!f.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()))) return false;
+    return load_jxl_memory(data.data(), data.size(), rgb_out, out_w, out_h);
+}
+#endif
+
+#ifdef PICEXPLORE_HAVE_HEIF
+static bool probe_heif_context(heif_context* ctx, int& out_w, int& out_h) {
+    if (!ctx) return false;
+    heif_image_handle* handle = nullptr;
+    const heif_error err = heif_context_get_primary_image_handle(ctx, &handle);
+    if (err.code != heif_error_Ok || !handle) return false;
+    const int w = heif_image_handle_get_width(handle);
+    const int h = heif_image_handle_get_height(handle);
+    heif_image_handle_release(handle);
+    if (w <= 0 || h <= 0 || w > 1000000 || h > 1000000) return false;
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
+static bool decode_heif_context(heif_context* ctx, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    if (!ctx) return false;
+    heif_image_handle* handle = nullptr;
+    if (heif_context_get_primary_image_handle(ctx, &handle).code != heif_error_Ok || !handle) return false;
+    const int w = heif_image_handle_get_width(handle);
+    const int h = heif_image_handle_get_height(handle);
+    if (w <= 0 || h <= 0 || static_cast<uint64_t>(w) * h > 64000000ULL) {
+        heif_image_handle_release(handle);
+        return false;
+    }
+    heif_image* img = nullptr;
+    const heif_error derr = heif_decode_image(handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGB, nullptr);
+    heif_image_handle_release(handle);
+    if (derr.code != heif_error_Ok || !img) return false;
+
+    const int iw = heif_image_get_width(img, heif_channel_interleaved);
+    const int ih = heif_image_get_height(img, heif_channel_interleaved);
+    size_t stride = 0;
+    const uint8_t* plane = heif_image_get_plane_readonly2(img, heif_channel_interleaved, &stride);
+    bool ok = false;
+    if (plane && iw > 0 && ih > 0 && stride >= static_cast<size_t>(iw) * 3) {
+        rgb_out.resize(static_cast<size_t>(iw) * ih * 3);
+        for (int y = 0; y < ih; ++y) {
+            std::memcpy(rgb_out.data() + static_cast<size_t>(y) * iw * 3,
+                        plane + static_cast<size_t>(y) * stride,
+                        static_cast<size_t>(iw) * 3);
+        }
+        out_w = iw;
+        out_h = ih;
+        ok = true;
+    }
+    heif_image_release(img);
+    return ok;
+}
+
+static bool probe_heif_file(const std::string& path, int& out_w, int& out_h) {
+    heif_context* ctx = heif_context_alloc();
+    if (!ctx) return false;
+    bool ok = (heif_context_read_from_file(ctx, path.c_str(), nullptr).code == heif_error_Ok) &&
+              probe_heif_context(ctx, out_w, out_h);
+    heif_context_free(ctx);
+    return ok;
+}
+
+static bool probe_heif_memory(const uint8_t* data, size_t size, int& out_w, int& out_h) {
+    heif_context* ctx = heif_context_alloc();
+    if (!ctx) return false;
+    bool ok = (heif_context_read_from_memory_without_copy(ctx, data, size, nullptr).code == heif_error_Ok) &&
+              probe_heif_context(ctx, out_w, out_h);
+    heif_context_free(ctx);
+    return ok;
+}
+
+static bool load_heif_file(const std::string& path, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    heif_context* ctx = heif_context_alloc();
+    if (!ctx) return false;
+    bool ok = (heif_context_read_from_file(ctx, path.c_str(), nullptr).code == heif_error_Ok) &&
+              decode_heif_context(ctx, rgb_out, out_w, out_h);
+    heif_context_free(ctx);
+    return ok;
+}
+
+static bool load_heif_memory(const uint8_t* data, size_t size, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    heif_context* ctx = heif_context_alloc();
+    if (!ctx) return false;
+    bool ok = (heif_context_read_from_memory_without_copy(ctx, data, size, nullptr).code == heif_error_Ok) &&
+              decode_heif_context(ctx, rgb_out, out_w, out_h);
+    heif_context_free(ctx);
+    return ok;
+}
+#endif
+
 } // namespace
 
 ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::string& ext_hint) {
@@ -2336,6 +2670,26 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
             opj_stream_destroy(st);
         }
 #endif
+#ifdef PICEXPLORE_HAVE_JXL
+    } else if (detect_jxl_signature(data, size)) {
+        result.format = ImageFormat::JXL;
+        probe_jxl_memory(data, size, result.width, result.height);
+#endif
+    } else if (IsoBmffKind iso = detect_isobmff_image_kind(data, size); iso != IsoBmffKind::NONE) {
+        if (iso == IsoBmffKind::AVIF) {
+#ifdef PICEXPLORE_HAVE_AVIF
+            result.format = ImageFormat::AVIF;
+            probe_avif_memory(data, size, result.width, result.height);
+#elif defined(PICEXPLORE_HAVE_HEIF)
+            result.format = ImageFormat::HEIF;
+            probe_heif_memory(data, size, result.width, result.height);
+#endif
+        } else {
+#ifdef PICEXPLORE_HAVE_HEIF
+            result.format = ImageFormat::HEIF;
+            probe_heif_memory(data, size, result.width, result.height);
+#endif
+        }
     } else {
         result.format = ImageFormat::OTHER;
         UncompressedBmpInfo binfo;
@@ -2347,7 +2701,8 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
     }
 
     if (result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF &&
-        result.format != ImageFormat::JP2) {
+        result.format != ImageFormat::JP2 && result.format != ImageFormat::AVIF &&
+        result.format != ImageFormat::JXL && result.format != ImageFormat::HEIF) {
         if (size <= static_cast<size_t>(INT_MAX)) {
             stbi_info_from_memory(data, static_cast<int>(size), &result.width, &result.height, &channels);
         }
@@ -2373,6 +2728,8 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
     const bool scaled = max_w > 0 && max_h > 0;
     if ((!scaled && pixels > 64000000ULL) ||
         (!scaled && source.format == ImageFormat::TIFF && pixels > 16000000ULL) ||
+        ((source.format == ImageFormat::AVIF || source.format == ImageFormat::JXL ||
+          source.format == ImageFormat::HEIF) && pixels > 64000000ULL) ||
         (source.format == ImageFormat::OTHER && (!scaled || !source.supports_tiles) && pixels > 32000000ULL)) {
         result.status = DecodeStatus::TOO_LARGE;
         result.error = "This embedded image exceeds the decoder memory limit; a smaller copy is required.";
@@ -2411,6 +2768,15 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
         case ImageFormat::TIFF: ok = load_tiff_memory(data, size, tw, th, result.rgb, result.width, result.height, cancelled); break;
 #ifdef PICEXPLORE_HAVE_OPENJPEG
         case ImageFormat::JP2:  ok = load_jp2_memory(data, size, tw, th, result.rgb, result.width, result.height, cancelled); break;
+#endif
+#ifdef PICEXPLORE_HAVE_AVIF
+        case ImageFormat::AVIF: ok = load_avif_memory(data, size, result.rgb, result.width, result.height); break;
+#endif
+#ifdef PICEXPLORE_HAVE_JXL
+        case ImageFormat::JXL:  ok = load_jxl_memory(data, size, result.rgb, result.width, result.height); break;
+#endif
+#ifdef PICEXPLORE_HAVE_HEIF
+        case ImageFormat::HEIF: ok = load_heif_memory(data, size, result.rgb, result.width, result.height); break;
 #endif
         default: {
             if (scaled && source.supports_tiles &&
@@ -2571,6 +2937,36 @@ ImageProbe probe_image(const std::string& path) {
             opj_stream_destroy(st);
         }
 #endif
+#ifdef PICEXPLORE_HAVE_JXL
+    } else if (detect_jxl_signature(header, size)) {
+        result.format = ImageFormat::JXL;
+        probe_jxl_memory(header, size, result.width, result.height);
+#endif
+    } else if (IsoBmffKind iso = detect_isobmff_image_kind(header, size); iso != IsoBmffKind::NONE) {
+        if (iso == IsoBmffKind::AVIF) {
+#ifdef PICEXPLORE_HAVE_AVIF
+            result.format = ImageFormat::AVIF;
+            probe_avif_file(path, result.width, result.height);
+#elif defined(PICEXPLORE_HAVE_HEIF)
+            result.format = ImageFormat::HEIF;
+            probe_heif_file(path, result.width, result.height);
+#endif
+        } else {
+#ifdef PICEXPLORE_HAVE_HEIF
+            result.format = ImageFormat::HEIF;
+            probe_heif_file(path, result.width, result.height);
+#endif
+        }
+    } else if (size >= 10 && (std::memcmp(header, "GIF87a", 6) == 0 || std::memcmp(header, "GIF89a", 6) == 0)) {
+        result.format = ImageFormat::OTHER;
+        result.width = static_cast<int>(uint16_t(header[6]) | (uint16_t(header[7]) << 8));
+        result.height = static_cast<int>(uint16_t(header[8]) | (uint16_t(header[9]) << 8));
+    } else if (size >= 22 && std::memcmp(header, "8BPS", 4) == 0) {
+        result.format = ImageFormat::OTHER;
+        result.height = static_cast<int>((uint32_t(header[14]) << 24) | (uint32_t(header[15]) << 16) |
+                                         (uint32_t(header[16]) << 8) | uint32_t(header[17]));
+        result.width = static_cast<int>((uint32_t(header[18]) << 24) | (uint32_t(header[19]) << 16) |
+                                        (uint32_t(header[20]) << 8) | uint32_t(header[21]));
     } else {
         result.format = ImageFormat::OTHER;
     }
@@ -2578,7 +2974,8 @@ ImageProbe probe_image(const std::string& path) {
     // Fallback to stbi_info only when dimensions weren't found in the initial 64 KB buffer
     if ((result.width <= 0 || result.height <= 0) &&
         result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF &&
-        result.format != ImageFormat::JP2) {
+        result.format != ImageFormat::JP2 && result.format != ImageFormat::AVIF &&
+        result.format != ImageFormat::JXL && result.format != ImageFormat::HEIF) {
         stbi_info(path.c_str(), &result.width, &result.height, &channels);
     }
     if (result.orientation >= 5) std::swap(result.width, result.height);
@@ -2707,6 +3104,8 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     // PNG and TIFF can stream strips/rows and JPEG/WebP support native reduction.
     // Unscaled full-size decodes still enforce bounded RAM limits (use TileManager for deep zoom).
     if ((!scaled && pixels > 64000000) || (!scaled && source.format == ImageFormat::TIFF && pixels > 16000000) ||
+        ((source.format == ImageFormat::AVIF || source.format == ImageFormat::JXL ||
+          source.format == ImageFormat::HEIF) && pixels > 64000000) ||
         (source.format == ImageFormat::OTHER && (!scaled || !source.supports_tiles) && pixels > 32000000)) {
         result.status = DecodeStatus::TOO_LARGE;
         result.error = "This image exceeds the decoder memory limit; a smaller copy is required.";
@@ -2772,6 +3171,15 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
         case ImageFormat::TIFF: ok = load_tiff_file(path, tw, th, result.rgb, result.width, result.height, nullptr, nullptr, cancelled); break;
 #ifdef PICEXPLORE_HAVE_OPENJPEG
         case ImageFormat::JP2:  ok = load_jp2_file(path, tw, th, result.rgb, result.width, result.height, cancelled); break;
+#endif
+#ifdef PICEXPLORE_HAVE_AVIF
+        case ImageFormat::AVIF: ok = load_avif_file(path, result.rgb, result.width, result.height); break;
+#endif
+#ifdef PICEXPLORE_HAVE_JXL
+        case ImageFormat::JXL:  ok = load_jxl_file(path, result.rgb, result.width, result.height); break;
+#endif
+#ifdef PICEXPLORE_HAVE_HEIF
+        case ImageFormat::HEIF: ok = load_heif_file(path, result.rgb, result.width, result.height); break;
 #endif
         default: {
             if (scaled && source.supports_tiles &&

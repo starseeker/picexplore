@@ -5,6 +5,15 @@
 #ifdef PICEXPLORE_HAVE_OPENJPEG
 #include <openjpeg.h>
 #endif
+#ifdef PICEXPLORE_HAVE_AVIF
+#include <avif/avif.h>
+#endif
+#ifdef PICEXPLORE_HAVE_JXL
+#include <jxl/encode.h>
+#endif
+#ifdef PICEXPLORE_HAVE_HEIF
+#include <libheif/heif.h>
+#endif
 #include "gui/full_res_loader.h"
 #include "gui/thumbnail_pipeline.h"
 #include "stb_image_write.h"
@@ -278,6 +287,266 @@ int main() {
         assert(read_and_hash_image_bytes(jp2_path, jbytes, jhash));
         auto jmdec = decode_image_memory(jbytes.data(), jbytes.size(), "", 100, 100);
         assert(jmdec && jmdec.width == 100 && jmdec.height == 75);
+    }
+#endif
+
+    // Zero-dep stb_image formats: GIF, PPM/PGM, PSD, HDR
+    {
+        // Minimal valid 2x2 GIF89a (top row red 230,20,20; bottom row blue 20,20,230)
+        const std::string gif_path = root + "/sample.gif";
+        assert(is_image_file(gif_path));
+        const std::vector<uint8_t> gif_bytes = {
+            'G','I','F','8','9','a',
+            2, 0, 2, 0, 0x80, 0, 0,
+            230, 20, 20, 20, 20, 230,
+            0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0,
+            3, 3, 0x08, 0x10, 0x91, 0x00,
+            0x3B
+        };
+        write(gif_path, gif_bytes);
+        const auto gp = probe_image(gif_path);
+        assert(gp && gp.format == ImageFormat::OTHER && gp.width == 2 && gp.height == 2);
+        auto gd = decode_image(gif_path);
+        assert(gd && gd.width == 2 && gd.height == 2);
+        assert(gd.rgb[0] == 230 && gd.rgb[2] == 20);
+        assert(gd.rgb[2 * 3 + 0] == 20 && gd.rgb[2 * 3 + 2] == 230);
+        auto gmd = decode_image_memory(gif_bytes.data(), gif_bytes.size(), "gif");
+        assert(gmd && gmd.width == 2 && gmd.height == 2 && gmd.rgb[0] == 230);
+
+        // Binary PPM (P6) and PGM (P5)
+        const std::string ppm_path = root + "/sample.ppm";
+        const std::string pgm_path = root + "/sample.pgm";
+        assert(is_image_file(ppm_path) && is_image_file(pgm_path) && is_image_file(root + "/x.pnm"));
+        {
+            std::string hdr = "P6\n16 12\n255\n";
+            std::vector<uint8_t> ppm(hdr.begin(), hdr.end());
+            for (int y = 0; y < 12; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    ppm.push_back(y < 6 ? 210 : 30);
+                    ppm.push_back(50);
+                    ppm.push_back(y < 6 ? 30 : 210);
+                }
+            }
+            write(ppm_path, ppm);
+            const auto pp = probe_image(ppm_path);
+            assert(pp && pp.width == 16 && pp.height == 12);
+            auto pd = decode_image(ppm_path);
+            assert(pd && pd.width == 16 && pd.height == 12);
+            assert(pd.rgb[0] == 210 && pd.rgb[(11 * 16) * 3 + 2] == 210);
+            auto pmd = decode_image_memory(ppm.data(), ppm.size(), "ppm");
+            assert(pmd && pmd.width == 16 && pmd.height == 12);
+        }
+        {
+            std::string hdr = "P5\n16 12\n255\n";
+            std::vector<uint8_t> pgm(hdr.begin(), hdr.end());
+            pgm.insert(pgm.end(), 16 * 12, 180);
+            write(pgm_path, pgm);
+            const auto pp = probe_image(pgm_path);
+            assert(pp && pp.width == 16 && pp.height == 12);
+            auto pd = decode_image(pgm_path);
+            assert(pd && pd.width == 16 && pd.height == 12 && pd.rgb[0] == 180);
+        }
+
+        // Minimal valid 16x12 uncompressed 8-bit RGB PSD (8BPS)
+        const std::string psd_path = root + "/sample.psd";
+        assert(is_image_file(psd_path));
+        {
+            std::vector<uint8_t> psd = {
+                '8','B','P','S',
+                0, 1,                   // version 1
+                0, 0, 0, 0, 0, 0,       // reserved
+                0, 3,                   // 3 channels (RGB)
+                0, 0, 0, 12,            // height = 12
+                0, 0, 0, 16,            // width = 16
+                0, 8,                   // depth = 8
+                0, 3,                   // color mode = RGB
+                0, 0, 0, 0,             // color mode data len
+                0, 0, 0, 0,             // image resources len
+                0, 0, 0, 0,             // layer/mask len
+                0, 0                    // compression = raw
+            };
+            // Planar R, G, B (top half red, bottom half blue)
+            for (int y = 0; y < 12; ++y)
+                for (int x = 0; x < 16; ++x) psd.push_back(y < 6 ? 220 : 25);
+            for (int y = 0; y < 12; ++y)
+                for (int x = 0; x < 16; ++x) psd.push_back(40);
+            for (int y = 0; y < 12; ++y)
+                for (int x = 0; x < 16; ++x) psd.push_back(y < 6 ? 25 : 220);
+            write(psd_path, psd);
+            const auto psdp = probe_image(psd_path);
+            assert(psdp && psdp.width == 16 && psdp.height == 12);
+            auto psdd = decode_image(psd_path);
+            assert(psdd && psdd.width == 16 && psdd.height == 12);
+            assert(psdd.rgb[0] == 220 && psdd.rgb[(11 * 16) * 3 + 2] == 220);
+            auto psdmd = decode_image_memory(psd.data(), psd.size(), "psd");
+            assert(psdmd && psdmd.width == 16 && psdmd.height == 12);
+        }
+
+        // Radiance HDR (.hdr) via stb_image_write
+        const std::string hdr_path = root + "/sample.hdr";
+        assert(is_image_file(hdr_path));
+        {
+            std::vector<float> hdr_px(16 * 12 * 3, 0.5f);
+            assert(stbi_write_hdr(hdr_path.c_str(), 16, 12, 3, hdr_px.data()));
+            const auto hp = probe_image(hdr_path);
+            assert(hp && hp.width == 16 && hp.height == 12);
+            auto hd = decode_image(hdr_path);
+            assert(hd && hd.width == 16 && hd.height == 12 && hd.rgb[0] > 100);
+        }
+    }
+
+#ifdef PICEXPLORE_HAVE_AVIF
+    // Optional AVIF (.avif) recognition, probing, file/memory decode & scaling
+    {
+        const std::string avif_path = root + "/sample.avif";
+        assert(is_image_file(avif_path));
+        if (avifCodecName(AVIF_CODEC_CHOICE_AUTO, AVIF_CODEC_FLAG_CAN_ENCODE) != nullptr) {
+            const uint32_t AW = 64, AH = 48;
+            avifImage* img = avifImageCreate(AW, AH, 8, AVIF_PIXEL_FORMAT_YUV444);
+            assert(img != nullptr);
+            avifRGBImage rgb;
+            avifRGBImageSetDefaults(&rgb, img);
+            rgb.format = AVIF_RGB_FORMAT_RGB;
+            rgb.depth = 8;
+            std::vector<uint8_t> px(AW * AH * 3);
+            for (uint32_t y = 0; y < AH; ++y) {
+                for (uint32_t x = 0; x < AW; ++x) {
+                    const size_t i = (size_t(y) * AW + x) * 3;
+                    px[i + 0] = (y < AH / 2) ? 220 : 30;
+                    px[i + 1] = 40;
+                    px[i + 2] = (y < AH / 2) ? 30 : 220;
+                }
+            }
+            rgb.pixels = px.data();
+            rgb.rowBytes = AW * 3;
+            assert(avifImageRGBToYUV(img, &rgb) == AVIF_RESULT_OK);
+
+            avifEncoder* enc = avifEncoderCreate();
+            assert(enc != nullptr);
+            enc->speed = AVIF_SPEED_FASTEST;
+            avifRWData out = AVIF_DATA_EMPTY;
+            assert(avifEncoderWrite(enc, img, &out) == AVIF_RESULT_OK);
+            avifEncoderDestroy(enc);
+            avifImageDestroy(img);
+
+            write(avif_path, std::vector<uint8_t>(out.data, out.data + out.size));
+            const auto ap = probe_image(avif_path);
+            assert(ap && ap.format == ImageFormat::AVIF && ap.width == int(AW) && ap.height == int(AH));
+            auto ad = decode_image(avif_path);
+            assert(ad && ad.width == int(AW) && ad.height == int(AH));
+            assert(ad.rgb[(8 * AW + 32) * 3 + 0] > 180);
+            assert(ad.rgb[(40 * AW + 32) * 3 + 2] > 180);
+            auto amd = decode_image_memory(out.data, out.size, "avif", 32, 32);
+            assert(amd && amd.width == 32 && amd.height == 24);
+            avifRWDataFree(&out);
+        }
+    }
+#endif
+
+#ifdef PICEXPLORE_HAVE_JXL
+    // Optional JPEG XL (.jxl) recognition, probing, file/memory decode & scaling
+    {
+        const std::string jxl_path = root + "/sample.jxl";
+        assert(is_image_file(jxl_path));
+        const uint32_t JW = 64, JH = 48;
+        std::vector<uint8_t> px(JW * JH * 3);
+        for (uint32_t y = 0; y < JH; ++y) {
+            for (uint32_t x = 0; x < JW; ++x) {
+                const size_t i = (size_t(y) * JW + x) * 3;
+                px[i + 0] = (y < JH / 2) ? 220 : 30;
+                px[i + 1] = 40;
+                px[i + 2] = (y < JH / 2) ? 30 : 220;
+            }
+        }
+        JxlEncoder* enc = JxlEncoderCreate(nullptr);
+        assert(enc != nullptr);
+        JxlBasicInfo info;
+        JxlEncoderInitBasicInfo(&info);
+        info.xsize = JW;
+        info.ysize = JH;
+        info.bits_per_sample = 8;
+        info.uses_original_profile = JXL_TRUE;
+        assert(JxlEncoderSetBasicInfo(enc, &info) == JXL_ENC_SUCCESS);
+        JxlColorEncoding color;
+        JxlColorEncodingSetToSRGB(&color, JXL_FALSE);
+        assert(JxlEncoderSetColorEncoding(enc, &color) == JXL_ENC_SUCCESS);
+        JxlEncoderFrameSettings* fs_opts = JxlEncoderFrameSettingsCreate(enc, nullptr);
+        assert(JxlEncoderSetFrameLossless(fs_opts, JXL_TRUE) == JXL_ENC_SUCCESS);
+        JxlPixelFormat fmt{3, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+        assert(JxlEncoderAddImageFrame(fs_opts, &fmt, px.data(), px.size()) == JXL_ENC_SUCCESS);
+        JxlEncoderCloseInput(enc);
+        std::vector<uint8_t> jxl_bytes(4096);
+        uint8_t* next_out = jxl_bytes.data();
+        size_t avail_out = jxl_bytes.size();
+        JxlEncoderStatus st = JXL_ENC_NEED_MORE_OUTPUT;
+        while (st == JXL_ENC_NEED_MORE_OUTPUT) {
+            st = JxlEncoderProcessOutput(enc, &next_out, &avail_out);
+            if (st == JXL_ENC_NEED_MORE_OUTPUT) {
+                const size_t off = static_cast<size_t>(next_out - jxl_bytes.data());
+                jxl_bytes.resize(jxl_bytes.size() * 2);
+                next_out = jxl_bytes.data() + off;
+                avail_out = jxl_bytes.size() - off;
+            }
+        }
+        assert(st == JXL_ENC_SUCCESS);
+        jxl_bytes.resize(static_cast<size_t>(next_out - jxl_bytes.data()));
+        JxlEncoderDestroy(enc);
+
+        write(jxl_path, jxl_bytes);
+        const auto jp = probe_image(jxl_path);
+        assert(jp && jp.format == ImageFormat::JXL && jp.width == int(JW) && jp.height == int(JH));
+        auto jd = decode_image(jxl_path);
+        assert(jd && jd.width == int(JW) && jd.height == int(JH));
+        assert(jd.rgb[(8 * JW + 32) * 3 + 0] > 200);
+        assert(jd.rgb[(40 * JW + 32) * 3 + 2] > 200);
+        auto jmd = decode_image_memory(jxl_bytes.data(), jxl_bytes.size(), "jxl", 32, 32);
+        assert(jmd && jmd.width == 32 && jmd.height == 24);
+    }
+#endif
+
+#ifdef PICEXPLORE_HAVE_HEIF
+    // Optional shared-libheif (.heic/.heif/.hif) recognition, probing, file/memory decode
+    {
+        const std::string heic_path = root + "/sample.heic";
+        assert(is_image_file(heic_path) && is_image_file(root + "/x.heif") && is_image_file(root + "/x.hif"));
+        heif_context* ctx = heif_context_alloc();
+        heif_encoder* enc = nullptr;
+        heif_error err = heif_context_get_encoder_for_format(ctx, heif_compression_HEVC, &enc);
+        if (err.code == heif_error_Ok && enc != nullptr) {
+            const int HW = 64, HH = 48;
+            heif_image* himg = nullptr;
+            assert(heif_image_create(HW, HH, heif_colorspace_RGB, heif_chroma_interleaved_RGB, &himg).code == heif_error_Ok);
+            assert(heif_image_add_plane(himg, heif_channel_interleaved, HW, HH, 8).code == heif_error_Ok);
+            size_t stride = 0;
+            uint8_t* dst = heif_image_get_plane2(himg, heif_channel_interleaved, &stride);
+            assert(dst != nullptr);
+            for (int y = 0; y < HH; ++y) {
+                uint8_t* row = dst + size_t(y) * stride;
+                for (int x = 0; x < HW; ++x) {
+                    row[x * 3 + 0] = (y < HH / 2) ? 220 : 30;
+                    row[x * 3 + 1] = 40;
+                    row[x * 3 + 2] = (y < HH / 2) ? 30 : 220;
+                }
+            }
+            assert(heif_context_encode_image(ctx, himg, enc, nullptr, nullptr).code == heif_error_Ok);
+            assert(heif_context_write_to_file(ctx, heic_path.c_str()).code == heif_error_Ok);
+            heif_image_release(himg);
+            heif_encoder_release(enc);
+
+            const auto hp = probe_image(heic_path);
+            assert(hp && hp.format == ImageFormat::HEIF && hp.width == HW && hp.height == HH);
+            auto hd = decode_image(heic_path);
+            assert(hd && hd.width == HW && hd.height == HH);
+            assert(hd.rgb[(8 * HW + 32) * 3 + 0] > 180);
+            assert(hd.rgb[(40 * HW + 32) * 3 + 2] > 180);
+
+            std::vector<uint8_t> hbytes;
+            std::string hhash;
+            assert(read_and_hash_image_bytes(heic_path, hbytes, hhash));
+            auto hmd = decode_image_memory(hbytes.data(), hbytes.size(), "heic", 32, 32);
+            assert(hmd && hmd.width == 32 && hmd.height == 24);
+        }
+        heif_context_free(ctx);
     }
 #endif
     moodycamel::ConcurrentQueue<UpdateEvent> queue;
