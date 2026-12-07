@@ -56,6 +56,8 @@ private:
     std::mutex wake_mutex_;
     std::condition_variable wake_cv_;
     std::atomic<uint64_t> current_generation_{0};
+    std::string last_dispatched_path_;
+    std::atomic<bool> rotational_mode_{false};
 
     // Batched LMDB writer thread: coalesces thumbnail writes so workers never block
     // on per-thumbnail fsyncs while keeping LMDB commits ACID-durable.

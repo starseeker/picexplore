@@ -1,3 +1,4 @@
+#include "platform.h"
 #include "utils.h"
 #include "gui/full_res_loader.h"
 #include "gui/thumbnail_pipeline.h"
@@ -111,6 +112,22 @@ int main() {
         }
         tp.stop();
         assert(got_thumb);
+    }
+
+    // Platform storage detection & DeviceReadGuard sanity checks
+    {
+        auto missing_info = platform::query_device_storage(root + "/does_not_exist_xyz");
+        assert(missing_info.device_id == 0 && !missing_info.rotational);
+        assert(!platform::is_device_rotational(0));
+        platform::DeviceReadGuard zero_guard(0);
+        assert(!zero_guard.is_serialized());
+
+        auto tmp_info = platform::query_device_storage(root);
+        assert(tmp_info.device_id != 0);
+        platform::DeviceReadGuard tmp_guard(tmp_info.device_id);
+        assert(tmp_guard.is_serialized() == tmp_info.rotational);
+        tmp_guard.unlock();
+        assert(!tmp_guard.is_serialized());
     }
     moodycamel::ConcurrentQueue<UpdateEvent> queue;
     {

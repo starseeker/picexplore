@@ -2,6 +2,7 @@
 #include <filesystem>
 #include "../third_party/stb/stb_image.h"
 #include "../third_party/stb/stb_image_resize2.h"
+#include "../platform.h"
 #include "../utils.h"
 #include <algorithm>
 #include <cmath>
@@ -196,13 +197,31 @@ void ThumbnailPipeline::worker_thread() {
             std::unique_lock<std::mutex> lock(wake_mutex_);
             auto pick_ready = [&]() {
                 // Prefer urgent items that are not already being decoded by another worker.
-                auto best = requests_.end();
+                // On rotational HDDs, use elevator-style filepath ordering within the same
+                // urgency tier to minimize disk head seeks across directories.
+                const bool use_elevator = rotational_mode_.load(std::memory_order_relaxed);
+                auto best_urgent = requests_.end();
+                auto best_bg = requests_.end();
+                auto better = [&](auto cand, auto cur) -> bool {
+                    if (cur == requests_.end()) return true;
+                    if (!use_elevator) return false;
+                    const std::string& cp = cand->second.filepath;
+                    const std::string& bp = cur->second.filepath;
+                    const bool c_after = (cp >= last_dispatched_path_);
+                    const bool b_after = (bp >= last_dispatched_path_);
+                    if (c_after != b_after) return c_after;
+                    return cp < bp;
+                };
                 for (auto it = requests_.begin(); it != requests_.end(); ++it) {
                     if (in_flight_.count(it->second.image_index)) continue;
-                    if (it->first.second) return it;
-                    if (best == requests_.end()) best = it;
+                    if (it->first.second) {
+                        if (!use_elevator) return it;
+                        if (better(it, best_urgent)) best_urgent = it;
+                    } else if (best_urgent == requests_.end()) {
+                        if (better(it, best_bg)) best_bg = it;
+                    }
                 }
-                return best;
+                return (best_urgent != requests_.end()) ? best_urgent : best_bg;
             };
             wake_cv_.wait(lock, [&] { return stop_requested_ || pick_ready() != requests_.end(); });
             if (stop_requested_) break;
@@ -210,6 +229,7 @@ void ThumbnailPipeline::worker_thread() {
             if (next == requests_.end()) continue;
             urgent = next->first.second;
             req = std::move(next->second);
+            last_dispatched_path_ = req.filepath;
             requests_.erase(next);
             in_flight_.insert(req.image_index);
         }
@@ -235,6 +255,9 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
     try {
         FileStamp before, after;
         if (!read_file_stamp(req.filepath, before)) return false;
+        if (before.device != 0 && platform::is_device_rotational(before.device)) {
+            rotational_mode_.store(true, std::memory_order_relaxed);
+        }
         std::string hash;
         std::vector<uint8_t> prefetched_bytes;
         bool had_valid_record = db_.is_open() && db_.get_valid_hash_for_path(req.filepath, hash);
@@ -371,6 +394,15 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
         const int decode_dim = std::max(tier_dim, want_square ? tier_dim : std::max(req.layout_w, req.layout_h));
         const int clamped_dim = std::clamp(decode_dim, 32, 2048);
         DecodeResult decoded;
+        // On rotational HDDs, if we already had a cached hash (or upgrade pass) and haven't
+        // prefetched bytes yet, read regular files <= 32 MB sequentially under the per-device
+        // I/O guard first so CPU decoding stays parallel without competing disk head seeks.
+        if (prefetched_bytes.empty() && before.device != 0 &&
+            platform::is_device_rotational(before.device) &&
+            !parse_virtual_image_path(req.filepath).is_virtual) {
+            std::string dummy_hash;
+            (void)read_and_hash_image_bytes(req.filepath, prefetched_bytes, dummy_hash, &stop_requested_);
+        }
         if (!prefetched_bytes.empty()) {
             decoded = decode_image_memory(prefetched_bytes.data(), prefetched_bytes.size(), "",
                                           clamped_dim, clamped_dim, &stop_requested_);

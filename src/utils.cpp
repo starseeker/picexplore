@@ -991,8 +991,14 @@ bool read_and_hash_image_bytes(const std::string& filepath, std::vector<uint8_t>
         if (!read_file_stamp(filepath, st) || st.size == 0 || st.size > MAX_SINGLE_READ_BYTES) {
             return false;
         }
+        // On spinning HDDs, serialize disk reads per physical device so concurrent
+        // thumbnail workers don't thrash the disk head; release before hashing/decoding!
+        platform::DeviceReadGuard io_guard(st.device);
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
         FILE* fp = fopen(filepath.c_str(), "rb");
         if (!fp) return false;
+        platform::advise_sequential_read(fp);
         bytes_out.resize(static_cast<size_t>(st.size));
         size_t total = 0;
         while (total < bytes_out.size()) {
@@ -1001,13 +1007,14 @@ bool read_and_hash_image_bytes(const std::string& filepath, std::vector<uint8_t>
                 bytes_out.clear();
                 return false;
             }
-            const size_t chunk = std::min<size_t>(65536, bytes_out.size() - total);
+            const size_t chunk = std::min<size_t>(262144, bytes_out.size() - total);
             const size_t got = fread(bytes_out.data() + total, 1, chunk, fp);
             if (got == 0) break;
             total += got;
         }
         const bool ok = !ferror(fp) && total == bytes_out.size();
         fclose(fp);
+        io_guard.unlock();
         if (!ok) {
             bytes_out.clear();
             return false;
@@ -1043,8 +1050,14 @@ bool compute_file_hash(const std::string& filepath, std::string& hash_out, const
         return true;
     }
 
+    FileStamp st;
+    const uint64_t dev_id = read_file_stamp(filepath, st) ? st.device : 0;
+    platform::DeviceReadGuard io_guard(dev_id);
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
     FILE* fp = fopen(filepath.c_str(), "rb");
     if (!fp) return false;
+    platform::advise_sequential_read(fp);
 
     XXH3_state_t* state = XXH3_createState();
     if (!state) {
@@ -1053,13 +1066,14 @@ bool compute_file_hash(const std::string& filepath, std::string& hash_out, const
     }
     XXH3_128bits_reset(state);
 
-    char buf[65536];
+    char buf[262144];
     size_t bytes_read = 0;
     while (!(cancelled && cancelled->load()) && (bytes_read = fread(buf, 1, sizeof(buf), fp)) > 0) {
         XXH3_128bits_update(state, buf, bytes_read);
     }
     const bool complete = !ferror(fp) && !(cancelled && cancelled->load());
     fclose(fp);
+    io_guard.unlock();
     if (!complete) { XXH3_freeState(state); return false; }
 
     XXH128_hash_t hash = XXH3_128bits_digest(state);

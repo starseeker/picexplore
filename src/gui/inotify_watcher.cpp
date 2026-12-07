@@ -1,4 +1,5 @@
 #include "inotify_watcher.h"
+#include "platform.h"
 #include "utils.h"
 #include <unistd.h>
 #include <poll.h>
@@ -73,11 +74,20 @@ void InotifyWatcher::add_watch_recursive(const std::string& root_path) {
 
     if (!add(root_path) || !recursive_) return;
 
+    // On spinning HDDs, yield briefly every 128 watched directories so initial watch
+    // registration does not starve ScanCoordinator / ThumbnailPipeline for head seeks.
+    const bool slow_rotational = platform::query_device_storage(root_path).rotational;
+    size_t dirs_walked = 0;
+
     // Iterative POSIX opendir/readdir walker: skips unreadable subdirs without aborting sibling watches.
     std::vector<std::string> stack;
     stack.push_back(root_path);
 
     while (!stack.empty() && !stop_requested_) {
+        if (slow_rotational && (++dirs_walked & 127) == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (stop_requested_) break;
+        }
         std::string cur = std::move(stack.back());
         stack.pop_back();
 
