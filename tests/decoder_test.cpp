@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "utils.h"
+#include <tiffio.h>
 #include "gui/full_res_loader.h"
 #include "gui/thumbnail_pipeline.h"
 #include "stb_image_write.h"
@@ -128,6 +129,43 @@ int main() {
         assert(tmp_guard.is_serialized() == tmp_info.rotational);
         tmp_guard.unlock();
         assert(!tmp_guard.is_serialized());
+    }
+
+    // Streaming bounded-memory thumbnail decode for >16MP TIFF (e.g. 4200x4200 = 17.64MP)
+    {
+        const std::string big_tif = root + "/huge_scan.tif";
+        TIFF* tif = TIFFOpen(big_tif.c_str(), "w");
+        assert(tif != nullptr);
+        const uint32_t W = 4200, H = 4200;
+        TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, W);
+        TIFFSetField(tif, TIFFTAG_IMAGELENGTH, H);
+        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
+        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 8);
+        TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+        TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_DEFLATE);
+        TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 64);
+        std::vector<uint8_t> top_row(W * 3);
+        std::vector<uint8_t> bot_row(W * 3);
+        for (uint32_t x = 0; x < W; ++x) {
+            top_row[x * 3 + 0] = 220; top_row[x * 3 + 1] = 30; top_row[x * 3 + 2] = 40;
+            bot_row[x * 3 + 0] = 30;  bot_row[x * 3 + 1] = 40; bot_row[x * 3 + 2] = 220;
+        }
+        for (uint32_t y = 0; y < H; ++y) {
+            assert(TIFFWriteScanline(tif, (y < H / 2 ? top_row.data() : bot_row.data()), y, 0) >= 0);
+        }
+        TIFFClose(tif);
+
+        // Unscaled decode still rejects >16MP (TileManager handles deep zoom)
+        auto full_dec = decode_image(big_tif, 0, 0);
+        assert(full_dec.status == DecodeStatus::TOO_LARGE);
+
+        // Scaled thumbnail decode streams strips cleanly in bounded RAM
+        auto thumb_dec = decode_image(big_tif, 128, 128);
+        assert(thumb_dec && thumb_dec.width == 128 && thumb_dec.height == 128);
+        assert(thumb_dec.rgb[(16 * 128 + 64) * 3 + 0] > 200);  // top half red
+        assert(thumb_dec.rgb[(112 * 128 + 64) * 3 + 2] > 200); // bottom half blue
     }
     moodycamel::ConcurrentQueue<UpdateEvent> queue;
     {

@@ -728,8 +728,140 @@ bool load_webp_file(const std::string& filepath, int target_w, int target_h, std
     return false;
 }
 
-bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w, int* orig_h) {
+// Bounded-memory streaming downscale for arbitrarily large TIFFs (tiled, strip-based,
+// or 8-bit contiguous scanline) so >16MP/100MB scans generate thumbnails cleanly without
+// allocating a full-resolution W*H*4 RGBA buffer.
+static bool load_tiff_scaled_streaming(TIFF* tif, uint32_t w, uint32_t h,
+                                       int target_w, int target_h,
+                                       std::vector<uint8_t>& rgb_out,
+                                       int& out_w, int& out_h,
+                                       const std::atomic<bool>* cancelled) {
+    if (!tif || w == 0 || h == 0 || target_w <= 0 || target_h <= 0) return false;
+    if (w <= static_cast<uint32_t>(target_w) && h <= static_cast<uint32_t>(target_h)) return false;
 
+    uint16_t orientation = ORIENTATION_TOPLEFT;
+    TIFFGetFieldDefaulted(tif, TIFFTAG_ORIENTATION, &orientation);
+    if (orientation != ORIENTATION_TOPLEFT) return false;
+
+    const double scale = std::min(static_cast<double>(target_w) / w, static_cast<double>(target_h) / h);
+    const int dw = std::max(1, static_cast<int>(std::llround(w * scale)));
+    const int dh = std::max(1, static_cast<int>(std::llround(h * scale)));
+    if (static_cast<uint64_t>(dw) * dh > 16000000ULL) return false;
+
+    std::vector<uint32_t> acc(static_cast<size_t>(dw) * dh * 4, 0);
+    auto accum_rgba_row = [&](uint32_t src_y, uint32_t src_x0, uint32_t count, const uint32_t* rgba) {
+        const int ty = std::min(dh - 1, static_cast<int>((static_cast<uint64_t>(src_y) * dh) / h));
+        uint32_t* dst_row = acc.data() + static_cast<size_t>(ty) * dw * 4;
+        for (uint32_t i = 0; i < count; ++i) {
+            const int tx = std::min(dw - 1, static_cast<int>((static_cast<uint64_t>(src_x0 + i) * dw) / w));
+            const uint32_t px = rgba[i];
+            uint32_t* s = dst_row + static_cast<size_t>(tx) * 4;
+            s[0] += TIFFGetR(px);
+            s[1] += TIFFGetG(px);
+            s[2] += TIFFGetB(px);
+            s[3] += 1;
+        }
+    };
+
+    bool streamed = false;
+    if (TIFFIsTiled(tif)) {
+        uint32_t tw = 0, th = 0;
+        TIFFGetField(tif, TIFFTAG_TILEWIDTH, &tw);
+        TIFFGetField(tif, TIFFTAG_TILELENGTH, &th);
+        if (tw > 0 && th > 0 && static_cast<uint64_t>(tw) * th <= 8000000ULL) {
+            std::vector<uint32_t> tile(static_cast<size_t>(tw) * th);
+            bool ok = true;
+            for (uint32_t y0 = 0; y0 < h && ok; y0 += th) {
+                const uint32_t rows = std::min(th, h - y0);
+                for (uint32_t x0 = 0; x0 < w; x0 += tw) {
+                    if (cancelled && cancelled->load(std::memory_order_relaxed)) { ok = false; break; }
+                    if (!TIFFReadRGBATile(tif, x0, y0, tile.data())) { ok = false; break; }
+                    const uint32_t cols = std::min(tw, w - x0);
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        const uint32_t* src_row = tile.data() + static_cast<size_t>(th - 1 - r) * tw;
+                        accum_rgba_row(y0 + r, x0, cols, src_row);
+                    }
+                }
+            }
+            streamed = ok;
+        }
+    } else {
+        uint32_t rps = h;
+        TIFFGetFieldDefaulted(tif, TIFFTAG_ROWSPERSTRIP, &rps);
+        if (rps == 0 || rps > h) rps = h;
+        if (static_cast<uint64_t>(w) * rps <= 8000000ULL) {
+            std::vector<uint32_t> strip(static_cast<size_t>(w) * rps);
+            bool ok = true;
+            for (uint32_t y0 = 0; y0 < h; y0 += rps) {
+                if (cancelled && cancelled->load(std::memory_order_relaxed)) { ok = false; break; }
+                const uint32_t rows = std::min(rps, h - y0);
+                if (!TIFFReadRGBAStrip(tif, y0, strip.data())) { ok = false; break; }
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const uint32_t* src_row = strip.data() + static_cast<size_t>(rows - 1 - r) * w;
+                    accum_rgba_row(y0 + r, 0, w, src_row);
+                }
+            }
+            streamed = ok;
+        } else {
+            uint16_t bps = 8, spp = 1, planar = PLANARCONFIG_CONTIG, photo = PHOTOMETRIC_RGB;
+            TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps);
+            TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+            TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
+            TIFFGetFieldDefaulted(tif, TIFFTAG_PHOTOMETRIC, &photo);
+            const tmsize_t sl_sz = TIFFScanlineSize(tif);
+            if (sl_sz > 0 && bps == 8 && planar == PLANARCONFIG_CONTIG &&
+                ((spp >= 3 && photo == PHOTOMETRIC_RGB) ||
+                 (spp >= 1 && (photo == PHOTOMETRIC_MINISBLACK || photo == PHOTOMETRIC_MINISWHITE)))) {
+                std::vector<uint8_t> row_buf(static_cast<size_t>(sl_sz));
+                bool ok = true;
+                for (uint32_t y = 0; y < h; ++y) {
+                    if ((y & 63) == 0 && cancelled && cancelled->load(std::memory_order_relaxed)) { ok = false; break; }
+                    if (TIFFReadScanline(tif, row_buf.data(), y) < 0) { ok = false; break; }
+                    const int ty = std::min(dh - 1, static_cast<int>((static_cast<uint64_t>(y) * dh) / h));
+                    uint32_t* dst_row = acc.data() + static_cast<size_t>(ty) * dw * 4;
+                    for (uint32_t x = 0; x < w; ++x) {
+                        const int tx = std::min(dw - 1, static_cast<int>((static_cast<uint64_t>(x) * dw) / w));
+                        uint32_t* s = dst_row + static_cast<size_t>(tx) * 4;
+                        if (photo == PHOTOMETRIC_RGB) {
+                            s[0] += row_buf[static_cast<size_t>(x) * spp + 0];
+                            s[1] += row_buf[static_cast<size_t>(x) * spp + 1];
+                            s[2] += row_buf[static_cast<size_t>(x) * spp + 2];
+                        } else {
+                            uint8_t v = row_buf[static_cast<size_t>(x) * spp];
+                            if (photo == PHOTOMETRIC_MINISWHITE) v = static_cast<uint8_t>(255 - v);
+                            s[0] += v; s[1] += v; s[2] += v;
+                        }
+                        s[3] += 1;
+                    }
+                }
+                streamed = ok;
+            }
+        }
+    }
+
+    if (!streamed) return false;
+    rgb_out.resize(static_cast<size_t>(dw) * dh * 3);
+    for (size_t i = 0; i < static_cast<size_t>(dw) * dh; ++i) {
+        const uint32_t c = acc[i * 4 + 3];
+        if (c > 0) {
+            rgb_out[i * 3 + 0] = static_cast<uint8_t>((acc[i * 4 + 0] + c / 2) / c);
+            rgb_out[i * 3 + 1] = static_cast<uint8_t>((acc[i * 4 + 1] + c / 2) / c);
+            rgb_out[i * 3 + 2] = static_cast<uint8_t>((acc[i * 4 + 2] + c / 2) / c);
+        } else {
+            rgb_out[i * 3 + 0] = rgb_out[i * 3 + 1] = rgb_out[i * 3 + 2] = 0;
+        }
+    }
+    out_w = dw;
+    out_h = dh;
+    return true;
+}
+
+bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w, int* orig_h, const std::atomic<bool>* cancelled) {
+    static std::once_flag tiff_silent_once;
+    std::call_once(tiff_silent_once, [] {
+        TIFFSetWarningHandler(nullptr);
+        TIFFSetErrorHandler(nullptr);
+    });
     TIFF* tif = TIFFOpen(filepath.c_str(), "r");
     if (!tif) return false;
 
@@ -740,8 +872,24 @@ bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std
     if (orig_w) *orig_w = static_cast<int>(w);
     if (orig_h) *orig_h = static_cast<int>(h);
 
-    // The RGBA and floating-point TIFF paths require whole-image work buffers.
-    if (w == 0 || h == 0 || uint64_t(w) * h > 16000000) {
+    if (w == 0 || h == 0) {
+        TIFFClose(tif);
+        return false;
+    }
+
+    if (target_w > 0 && target_h > 0 && (w > static_cast<uint32_t>(target_w) || h > static_cast<uint32_t>(target_h))) {
+        if (load_tiff_scaled_streaming(tif, w, h, target_w, target_h, rgb_out, out_w, out_h, cancelled)) {
+            TIFFClose(tif);
+            return true;
+        }
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+            TIFFClose(tif);
+            return false;
+        }
+    }
+
+    // The whole-image RGBA and floating-point TIFF fallbacks require full-image work buffers.
+    if (uint64_t(w) * h > 16000000) {
         TIFFClose(tif);
         return false;
     }
@@ -1579,18 +1727,32 @@ bool load_webp_memory(const uint8_t* data, size_t size, int target_w, int target
     return true;
 }
 
-bool load_tiff_memory(const uint8_t* data, size_t size,
-                      std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+bool load_tiff_memory(const uint8_t* data, size_t size, int target_w, int target_h,
+                      std::vector<uint8_t>& rgb_out, int& out_w, int& out_h,
+                      const std::atomic<bool>* cancelled) {
     TiffMemReadBuf buf{data, size, 0};
-    TIFFSetWarningHandler(nullptr);
-    TIFFSetErrorHandler(nullptr);
+    silence_libtiff_once();
     TIFF* tif = TIFFClientOpen("mem_tif", "rm", &buf, tiff_mem_read, tiff_mem_write,
                                tiff_mem_seek, tiff_mem_close, tiff_mem_size, nullptr, nullptr);
     if (!tif) return false;
     uint32_t w = 0, h = 0;
     TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
     TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
-    if (w == 0 || h == 0 || uint64_t(w) * h > 32000000ULL) {
+    if (w == 0 || h == 0) {
+        TIFFClose(tif);
+        return false;
+    }
+    if (target_w > 0 && target_h > 0 && (w > static_cast<uint32_t>(target_w) || h > static_cast<uint32_t>(target_h))) {
+        if (load_tiff_scaled_streaming(tif, w, h, target_w, target_h, rgb_out, out_w, out_h, cancelled)) {
+            TIFFClose(tif);
+            return true;
+        }
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+            TIFFClose(tif);
+            return false;
+        }
+    }
+    if (uint64_t(w) * h > 32000000ULL) {
         TIFFClose(tif);
         return false;
     }
@@ -1684,7 +1846,7 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
     const uint64_t pixels = uint64_t(source.width) * source.height;
     const bool scaled = max_w > 0 && max_h > 0;
     if ((!scaled && pixels > 64000000ULL) ||
-        (source.format == ImageFormat::TIFF && pixels > 16000000ULL) ||
+        (!scaled && source.format == ImageFormat::TIFF && pixels > 16000000ULL) ||
         (source.format == ImageFormat::OTHER && pixels > 32000000ULL)) {
         result.status = DecodeStatus::TOO_LARGE;
         result.error = "This embedded image exceeds the decoder memory limit; a smaller copy is required.";
@@ -1696,10 +1858,11 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
         while (scale < 8 && source.width / (scale * 2) >= unsigned(max_w) &&
                source.height / (scale * 2) >= unsigned(max_h)) scale *= 2;
         estimate = pixels / (scale * scale) * 6 + size + 1024 * 1024;
-    } else if (source.format == ImageFormat::PNG && source.supports_tiles && scaled) {
+    } else if ((source.format == ImageFormat::PNG || source.format == ImageFormat::TIFF) &&
+               source.supports_tiles && scaled) {
         const double sc = std::min({1.0, double(max_w) / source.width, double(max_h) / source.height});
         estimate = uint64_t(std::max(1, int(source.width * sc))) *
-                   uint64_t(std::max(1, int(source.height * sc))) * 6 + size + 1024 * 1024;
+                   uint64_t(std::max(1, int(source.height * sc))) * 20 + size + 4 * 1024 * 1024;
     }
     WorkPermit work(cancelled);
     if (!work) { result.status = DecodeStatus::CANCELLED; return result; }
@@ -1717,7 +1880,7 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
         case ImageFormat::JPEG: ok = load_jpeg_memory_scaled(data, size, tw, th, result.rgb, result.width, result.height); break;
         case ImageFormat::PNG:  ok = load_png_memory(data, size, tw, th, result.rgb, result.width, result.height, cancelled); break;
         case ImageFormat::WEBP: ok = load_webp_memory(data, size, tw, th, result.rgb, result.width, result.height); break;
-        case ImageFormat::TIFF: ok = load_tiff_memory(data, size, result.rgb, result.width, result.height); break;
+        case ImageFormat::TIFF: ok = load_tiff_memory(data, size, tw, th, result.rgb, result.width, result.height, cancelled); break;
         default: {
             if (size <= static_cast<size_t>(INT_MAX)) {
                 int ch = 0;
@@ -1984,9 +2147,9 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
 
     const uint64_t pixels = uint64_t(source.width) * source.height;
     const bool scaled = max_w > 0 && max_h > 0;
-    // PNG can stream rows and JPEG/WebP support native reduction. Other decoders
-    // require full-size work buffers and must reject unreasonable allocations.
-    if ((!scaled && pixels > 64000000) || (source.format == ImageFormat::TIFF && pixels > 16000000) ||
+    // PNG and TIFF can stream strips/rows and JPEG/WebP support native reduction.
+    // Unscaled full-size decodes still enforce bounded RAM limits (use TileManager for deep zoom).
+    if ((!scaled && pixels > 64000000) || (!scaled && source.format == ImageFormat::TIFF && pixels > 16000000) ||
         (source.format == ImageFormat::OTHER && pixels > 32000000)) {
         result.status = DecodeStatus::TOO_LARGE;
         result.error = "This image exceeds the decoder memory limit; a smaller copy is required.";
@@ -2000,7 +2163,16 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     } else if (source.format == ImageFormat::PNG && source.supports_tiles) {
         const double scale = scaled ? std::min({1.0, double(max_w) / source.width, double(max_h) / source.height}) : 1;
         estimate = uint64_t(std::max(1, int(source.width * scale))) * std::max(1, int(source.height * scale)) * 6 + uint64_t(source.width) * 40 + 1024 * 1024;
-    } else if (source.format == ImageFormat::TIFF) estimate = pixels * 16 + 1024 * 1024;
+    } else if (source.format == ImageFormat::TIFF) {
+        if (scaled) {
+            const double sc = std::min({1.0, double(max_w) / source.width, double(max_h) / source.height});
+            estimate = uint64_t(std::max(1, int(source.width * sc))) *
+                       uint64_t(std::max(1, int(source.height * sc))) * 20 +
+                       uint64_t(source.width) * 512 + 4 * 1024 * 1024;
+        } else {
+            estimate = pixels * 16 + 1024 * 1024;
+        }
+    }
     else if (source.format == ImageFormat::WEBP) estimate += before.size;
     WorkPermit work(cancelled);
     if (!work) { result.status = DecodeStatus::CANCELLED; return result; }
@@ -2018,7 +2190,7 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
         case ImageFormat::JPEG: ok = load_jpeg_scaled(path, tw, th, result.rgb, result.width, result.height); break;
         case ImageFormat::PNG: ok = load_png_file(path, tw, th, result.rgb, result.width, result.height, nullptr, nullptr, cancelled); break;
         case ImageFormat::WEBP: ok = load_webp_file(path, tw, th, result.rgb, result.width, result.height); break;
-        case ImageFormat::TIFF: ok = load_tiff_file(path, tw, th, result.rgb, result.width, result.height); break;
+        case ImageFormat::TIFF: ok = load_tiff_file(path, tw, th, result.rgb, result.width, result.height, nullptr, nullptr, cancelled); break;
         default: {
             int channels;
             auto* data = stbi_load(path.c_str(), &result.width, &result.height, &channels, 3);
