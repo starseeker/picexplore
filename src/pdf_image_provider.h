@@ -56,7 +56,8 @@ public:
     virtual bool list_images(const std::string& pdf_path,
                              std::vector<PdfImageDescriptor>& out_images,
                              int min_dim = DEFAULT_MIN_DIM,
-                             std::string* error_out = nullptr) const = 0;
+                             std::string* error_out = nullptr,
+                             const std::atomic<bool>* cancelled = nullptr) const = 0;
 
     // Look up metadata for a single image object inside a PDF.
     virtual bool probe_image(const std::string& pdf_path,

@@ -2043,7 +2043,13 @@ class PdfDocumentReader {
 public:
     using XRefEntry = PdfXRefEntry;
 
-    bool open(const std::string& path, std::string* error_out = nullptr) {
+    bool open(const std::string& path, std::string* error_out = nullptr,
+              const std::atomic<bool>* cancelled = nullptr) {
+        cancelled_ = cancelled;
+        if (is_cancelled()) {
+            if (error_out) *error_out = "Cancelled";
+            return false;
+        }
         FileStamp stamp;
         read_file_stamp(path, stamp);
 
@@ -2116,7 +2122,12 @@ public:
         }
 
         if (!load_xref_chain(startxref)) {
-            if (error_out) *error_out = "Failed to parse PDF xref table";
+            if (error_out) *error_out = is_cancelled() ? "Cancelled" : "Failed to parse PDF xref table";
+            return false;
+        }
+
+        if (is_cancelled()) {
+            if (error_out) *error_out = "Cancelled";
             return false;
         }
 
@@ -2126,7 +2137,10 @@ public:
             }
         }
 
-        if (root_ref_.is_null()) return false;
+        if (root_ref_.is_null() || is_cancelled()) {
+            if (is_cancelled() && error_out) *error_out = "Cancelled";
+            return false;
+        }
         index_->security = security_;
         index_->root_ref = root_ref_;
         if (stamp.valid) {
@@ -2135,10 +2149,20 @@ public:
         return true;
     }
 
-    bool list_images(std::vector<PdfImageDescriptor>& out, int min_dim) {
+    bool list_images(std::vector<PdfImageDescriptor>& out, int min_dim,
+                     const std::atomic<bool>* cancelled = nullptr,
+                     std::string* error_out = nullptr) {
+        cancelled_ = cancelled;
         out.clear();
+        if (is_cancelled()) {
+            if (error_out) *error_out = "Cancelled";
+            return false;
+        }
         PdfValue catalog;
-        if (!resolve(root_ref_, catalog) || !catalog.is_dict()) return false;
+        if (!resolve(root_ref_, catalog) || !catalog.is_dict()) {
+            if (is_cancelled() && error_out) *error_out = "Cancelled";
+            return false;
+        }
         const PdfValue* pages_ref = catalog.dict_get("Pages");
         if (!pages_ref) return false;
 
@@ -2151,6 +2175,11 @@ public:
         empty_res.type = PdfValue::Type::Dict;
         walk_page_tree(*pages_ref, empty_res, page_counter, 0,
                        visited_pages, seen_images, smask_objs, min_dim, out);
+        if (is_cancelled()) {
+            out.clear();
+            if (error_out) *error_out = "Cancelled";
+            return false;
+        }
 
         // Remove any image that is referenced as an /SMask of another image.
         if (!smask_objs.empty()) {
@@ -2513,6 +2542,7 @@ private:
 
         int steps = 0;
         while (!queue.empty() && steps < MAX_XREF_CHAIN) {
+            if (is_cancelled()) return false;
             uint64_t cur = queue.back();
             queue.pop_back();
             uint64_t abs_off = pdf_base_offset_ + cur;
@@ -2543,6 +2573,7 @@ private:
         if (p.read_token() != "xref") return false;
 
         while (!p.eof()) {
+            if (is_cancelled()) return false;
             size_t saved = p.pos();
             std::string tok = p.read_token();
             if (tok == "trailer") {
@@ -2587,6 +2618,7 @@ private:
             if (first_obj < 0 || count < 0 || count > 2000000) return false;
 
             for (int64_t i = 0; i < count; ++i) {
+                if ((i & 1023) == 0 && is_cancelled()) return false;
                 std::string off_s = p.read_token();
                 std::string gen_s = p.read_token();
                 std::string flag_s = p.read_token();
@@ -2653,6 +2685,7 @@ private:
         size_t pos = 0;
         for (const auto& [first_obj, count] : ranges) {
             for (int64_t i = 0; i < count; ++i) {
+                if ((i & 1023) == 0 && is_cancelled()) return false;
                 if (pos + static_cast<size_t>(entry_sz) > raw.size()) break;
                 const uint8_t* ep = raw.data() + pos;
                 pos += static_cast<size_t>(entry_sz);
@@ -2791,7 +2824,9 @@ private:
         }
 
         std::unordered_map<int, PdfValue> parsed;
+        size_t parsed_idx = 0;
         for (const auto& [oid, rel_off] : index_pairs) {
+            if ((parsed_idx++ & 255) == 0 && is_cancelled()) return false;
             if (first + rel_off >= raw.size()) continue;
             PdfBufferParser op(raw.data(), raw.size(), first + rel_off);
             PdfValue v;
@@ -3066,6 +3101,7 @@ private:
         if (!resolve(*xobj_ref, xobjs) || !xobjs.is_dict()) return;
 
         for (const auto& [name, val] : xobjs.dict_val) {
+            if (is_cancelled()) return;
             const int obj_num = val.is_ref() ? val.ref_obj : 0;
             PdfValue obj;
             if (!resolve(val, obj) || !obj.is_stream()) continue;
@@ -3106,7 +3142,7 @@ private:
                         std::unordered_set<int>& smask_objs,
                         int min_dim,
                         std::vector<PdfImageDescriptor>& out) {
-        if (depth > MAX_PAGE_TREE_DEPTH) return;
+        if (is_cancelled() || depth > MAX_PAGE_TREE_DEPTH) return;
         if (node_ref.is_ref() && !visited_nodes.insert(node_ref.ref_obj).second) return;
 
         PdfValue node;
@@ -3129,6 +3165,7 @@ private:
             PdfValue kids;
             if (!resolve(*kids_ref, kids) || !kids.is_array()) return;
             for (const auto& kid : kids.array_val) {
+                if (is_cancelled()) return;
                 walk_page_tree(kid, cur_res, page_counter, depth + 1,
                                visited_nodes, seen_images, smask_objs, min_dim, out);
             }
@@ -3610,6 +3647,10 @@ private:
         return true;
     }
 
+    bool is_cancelled() const {
+        return cancelled_ && cancelled_->load(std::memory_order_relaxed);
+    }
+
     std::ifstream file_;
     uint64_t file_size_ = 0;
     uint64_t pdf_base_offset_ = 0;
@@ -3619,6 +3660,7 @@ private:
     PdfSecurityHandler security_;
     PdfValue root_ref_;
     std::shared_ptr<PdfParsedIndex> index_;
+    const std::atomic<bool>* cancelled_ = nullptr;
 };
 
 // -----------------------------------------------------------------------------
@@ -3630,10 +3672,16 @@ public:
     bool list_images(const std::string& pdf_path,
                      std::vector<PdfImageDescriptor>& out_images,
                      int min_dim,
-                     std::string* error_out) const override {
+                     std::string* error_out,
+                     const std::atomic<bool>* cancelled) const override {
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+            out_images.clear();
+            if (error_out) *error_out = "Cancelled";
+            return false;
+        }
         PdfDocumentReader reader;
-        if (!reader.open(pdf_path, error_out)) return false;
-        return reader.list_images(out_images, min_dim);
+        if (!reader.open(pdf_path, error_out, cancelled)) return false;
+        return reader.list_images(out_images, min_dim, cancelled, error_out);
     }
 
     bool probe_image(const std::string& pdf_path,
@@ -3651,7 +3699,7 @@ public:
                                  const std::atomic<bool>* cancelled) const override {
         PdfDecodedImage result;
         PdfDocumentReader reader;
-        if (!reader.open(pdf_path, &result.error)) return result;
+        if (!reader.open(pdf_path, &result.error, cancelled)) return result;
         return reader.decode_image_obj(obj_num, target_w, target_h, cancelled);
     }
 
@@ -3660,7 +3708,7 @@ public:
                                     const std::atomic<bool>* cancelled) const override {
         PdfExtractedImage out;
         PdfDocumentReader reader;
-        if (!reader.open(pdf_path, &out.error)) return out;
+        if (!reader.open(pdf_path, &out.error, cancelled)) return out;
 
         if (reader.get_native_image_stream(obj_num, out.bytes, out.ext, out.width, out.height)) {
             out.is_native = true;
@@ -3689,7 +3737,7 @@ public:
                             const std::atomic<bool>* cancelled) const override {
         if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
         PdfDocumentReader reader;
-        if (!reader.open(pdf_path)) return false;
+        if (!reader.open(pdf_path, nullptr, cancelled)) return false;
         return reader.compute_fast_image_hash(obj_num, hash_out, cancelled);
     }
 
@@ -3701,7 +3749,7 @@ public:
                            const std::atomic<bool>* cancelled) const override {
         if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
         PdfDocumentReader reader;
-        if (!reader.open(pdf_path)) return false;
+        if (!reader.open(pdf_path, nullptr, cancelled)) return false;
         return reader.stream_image_rows_obj(obj_num, out_width, out_height, row_cb, cancelled);
     }
 };

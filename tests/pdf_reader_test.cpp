@@ -1248,6 +1248,43 @@ void test_streaming_large_ccitt_and_jbig2(const std::string& base) {
     }
 #endif
 
+    // Cancellation token stops list_images() cleanly without poisoning subsequent calls
+    {
+        const std::string cancel_pdf = normalize_path(base + "/cancel_list.pdf");
+        SimplePdfBuilder b;
+        std::string kids;
+        int next_obj = 3;
+        std::vector<uint8_t> raw_img(64 * 64 * 3, 180);
+        for (int p = 0; p < 50; ++p) {
+            const int page_obj = next_obj++;
+            const int img_obj = next_obj++;
+            kids += std::to_string(page_obj) + " 0 R ";
+            b.add_obj(page_obj,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] "
+                "/Resources << /XObject << /Im0 " + std::to_string(img_obj) + " 0 R >> >> >>");
+            b.add_stream_obj(img_obj,
+                "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                raw_img);
+        }
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [ " + kids + "] /Count 50 >>");
+        write_bytes(cancel_pdf, b.build(1));
+
+        std::atomic<bool> cancel_now{true};
+        std::vector<PdfImageDescriptor> cancelled_list;
+        std::string err;
+        assert(!provider.list_images(cancel_pdf, cancelled_list, 64, &err, &cancel_now));
+        assert(cancelled_list.empty());
+        assert(err == "Cancelled");
+
+        // Subsequent non-cancelled call on the same PDF still succeeds completely.
+        std::atomic<bool> cancel_off{false};
+        std::vector<PdfImageDescriptor> full_list;
+        err.clear();
+        assert(provider.list_images(cancel_pdf, full_list, 64, &err, &cancel_off));
+        assert(full_list.size() == 50);
+    }
+
     std::cout << "[PASS] streaming >32MP CCITT PDF thumbnail + streaming rows + JBIG2Decode\n";
 }
 

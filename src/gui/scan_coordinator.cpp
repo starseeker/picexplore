@@ -293,7 +293,8 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             } else {
                 std::vector<PdfImageDescriptor> descs;
                 std::string pdf_err;
-                bool ok = default_pdf_image_provider().list_images(pdf_path, descs, 64, &pdf_err);
+                bool ok = default_pdf_image_provider().list_images(pdf_path, descs, 64, &pdf_err, &stop_requested_);
+                if (stop_requested_) return false;
                 FileStamp after;
                 if (!read_file_stamp(pdf_path, after) || after != before) {
                     retry = true;
