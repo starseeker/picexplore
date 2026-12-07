@@ -46,6 +46,8 @@ ColorRGB get_color_rgb(const std::string& filepath) {
         return {142, 68, 173};   // Orchid Purple
     } else if (ext == ".tif" || ext == ".tiff") {
         return {74, 105, 189};   // Royal Indigo / Slate
+    } else if (ext == ".jp2" || ext == ".j2k" || ext == ".j2c" || ext == ".jpx") {
+        return {211, 84, 0};     // Burnt Orange (JPEG 2000)
     } else if (ext == ".bmp") {
         return {87, 96, 111};    // Steel Blue
     } else if (ext == ".tga") {
@@ -89,6 +91,7 @@ std::vector<LegendEntry> get_legend_entries() {
         {"WEBP", {39, 174, 96}},
         {"GIF", {142, 68, 173}},
         {"TIFF", {74, 105, 189}},
+        {"JP2", {211, 84, 0}},
         {"BMP", {87, 96, 111}},
         {"PDF", {231, 76, 60}},
         {"SVG", {22, 160, 133}},

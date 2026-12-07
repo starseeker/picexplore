@@ -2,6 +2,9 @@
 #include "utils.h"
 #include <tiffio.h>
 #include <webp/encode.h>
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+#include <openjpeg.h>
+#endif
 #include "gui/full_res_loader.h"
 #include "gui/thumbnail_pipeline.h"
 #include "stb_image_write.h"
@@ -228,6 +231,55 @@ int main() {
         auto wdec = decode_image(webp_path, 64, 64);
         assert(wdec && wdec.width == 64 && wdec.height == 48);
     }
+
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+    // Standalone JPEG 2000 (.jp2) recognition, probing, wavelet-reduced thumbnail & memory decode
+    {
+        const std::string jp2_path = root + "/sample.jp2";
+        assert(is_image_file(jp2_path));
+        const int JW = 400, JH = 300;
+        opj_image_cmptparm_t cmpt[3]{};
+        for (int c = 0; c < 3; ++c) {
+            cmpt[c].dx = 1; cmpt[c].dy = 1; cmpt[c].w = JW; cmpt[c].h = JH; cmpt[c].prec = 8; cmpt[c].sgnd = 0;
+        }
+        opj_image_t* jimg = opj_image_create(3, cmpt, OPJ_CLRSPC_SRGB);
+        assert(jimg != nullptr);
+        jimg->x0 = 0; jimg->y0 = 0; jimg->x1 = JW; jimg->y1 = JH;
+        for (int y = 0; y < JH; ++y) {
+            for (int x = 0; x < JW; ++x) {
+                const size_t idx = static_cast<size_t>(y) * JW + x;
+                jimg->comps[0].data[idx] = (y < JH / 2) ? 210 : 30;
+                jimg->comps[1].data[idx] = 60;
+                jimg->comps[2].data[idx] = (y < JH / 2) ? 40 : 210;
+            }
+        }
+        opj_stream_t* st = opj_stream_create_default_file_stream(jp2_path.c_str(), OPJ_FALSE);
+        opj_codec_t* enc = opj_create_compress(OPJ_CODEC_JP2);
+        opj_cparameters_t cp{};
+        opj_set_default_encoder_parameters(&cp);
+        cp.numresolution = 4;
+        assert(opj_setup_encoder(enc, &cp, jimg));
+        assert(opj_start_compress(enc, jimg, st));
+        assert(opj_encode(enc, st));
+        assert(opj_end_compress(enc, st));
+        opj_destroy_codec(enc);
+        opj_stream_destroy(st);
+        opj_image_destroy(jimg);
+
+        const auto jp = probe_image(jp2_path);
+        assert(jp && jp.format == ImageFormat::JP2 && jp.width == JW && jp.height == JH && jp.supports_tiles);
+        auto jdec = decode_image(jp2_path, 100, 100);
+        assert(jdec && jdec.width == 100 && jdec.height == 75);
+        assert(jdec.rgb[(10 * 100 + 50) * 3 + 0] > 180);
+        assert(jdec.rgb[(65 * 100 + 50) * 3 + 2] > 180);
+
+        std::vector<uint8_t> jbytes;
+        std::string jhash;
+        assert(read_and_hash_image_bytes(jp2_path, jbytes, jhash));
+        auto jmdec = decode_image_memory(jbytes.data(), jbytes.size(), "", 100, 100);
+        assert(jmdec && jmdec.width == 100 && jmdec.height == 75);
+    }
+#endif
     moodycamel::ConcurrentQueue<UpdateEvent> queue;
     {
         FullResLoader loader(queue, 4);

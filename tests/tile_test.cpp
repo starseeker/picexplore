@@ -3,6 +3,9 @@
 #include "stb_image_write.h"
 #include <tiffio.h>
 #include <webp/encode.h>
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+#include <openjpeg.h>
+#endif
 #include <zlib.h>
 #include <cassert>
 #include <cmath>
@@ -349,6 +352,42 @@ int main() {
         until([&] { bt = tiles.get_tile(h_bmp, 0, 0, 1); return bool(bt); });
         assert(bt->width == 300 && bt->height == 270);
         assert(std::abs(int(bt->rgb[0]) - 40) <= 6 && std::abs(int(bt->rgb[1]) - 170) <= 6 && std::abs(int(bt->rgb[2]) - 220) <= 6);
+
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+        // Standalone JP2 banded streaming pyramid
+        const std::string jp2_path = root + "/tiled.jp2";
+        opj_image_cmptparm_t cmpt[3]{};
+        for (int c = 0; c < 3; ++c) {
+            cmpt[c].dx = 1; cmpt[c].dy = 1; cmpt[c].w = W; cmpt[c].h = H; cmpt[c].prec = 8; cmpt[c].sgnd = 0;
+        }
+        opj_image_t* jimg = opj_image_create(3, cmpt, OPJ_CLRSPC_SRGB);
+        jimg->x0 = 0; jimg->y0 = 0; jimg->x1 = W; jimg->y1 = H;
+        for (int i = 0; i < W * H; ++i) {
+            jimg->comps[0].data[i] = 40;
+            jimg->comps[1].data[i] = 170;
+            jimg->comps[2].data[i] = 220;
+        }
+        opj_stream_t* jst = opj_stream_create_default_file_stream(jp2_path.c_str(), OPJ_FALSE);
+        opj_codec_t* jenc = opj_create_compress(OPJ_CODEC_JP2);
+        opj_cparameters_t jcp{};
+        opj_set_default_encoder_parameters(&jcp);
+        assert(opj_setup_encoder(jenc, &jcp, jimg));
+        assert(opj_start_compress(jenc, jimg, jst));
+        assert(opj_encode(jenc, jst));
+        assert(opj_end_compress(jenc, jst));
+        opj_destroy_codec(jenc);
+        opj_stream_destroy(jst);
+        opj_image_destroy(jimg);
+
+        std::string h_jp2;
+        assert(compute_file_hash(jp2_path, h_jp2));
+        tiles.request_tiles(13, jp2_path, h_jp2, 1, 3);
+        until([&] { return tiles.are_tiles_ready(h_jp2); });
+        std::shared_ptr<const TileManager::Tile> jt;
+        until([&] { jt = tiles.get_tile(h_jp2, 0, 0, 1); return bool(jt); });
+        assert(jt->width == 300 && jt->height == 270);
+        assert(std::abs(int(jt->rgb[0]) - 40) <= 8 && std::abs(int(jt->rgb[1]) - 170) <= 8 && std::abs(int(jt->rgb[2]) - 220) <= 8);
+#endif
     }
 
     // 6. A failed destination must not leave a successful completion marker.

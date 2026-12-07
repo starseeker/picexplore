@@ -7,6 +7,9 @@
 #include <jpeglib.h>
 #include <tiffio.h>
 #include <webp/decode.h>
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+#include <openjpeg.h>
+#endif
 #include <setjmp.h>
 #include <algorithm>
 #include <cstring>
@@ -559,6 +562,141 @@ bool stream_bmp_to_pyramid(const std::string& path,
     return builder.finish();
 }
 
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+bool stream_jp2_to_pyramid(const std::string& path,
+                           StreamingPyramidBuilder& builder,
+                           const std::function<bool()>& keep_going,
+                           const std::function<void(int, int)>& on_progress) {
+    uint8_t sig[12]{};
+    {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        f.read(reinterpret_cast<char*>(sig), sizeof(sig));
+        if (f.gcount() < 4) return false;
+    }
+    static constexpr uint8_t JP2_SIG[12] = {0x00,0x00,0x00,0x0C,0x6A,0x50,0x20,0x20,0x0D,0x0A,0x87,0x0A};
+    OPJ_CODEC_FORMAT fmt = OPJ_CODEC_JP2;
+    if (std::memcmp(sig, JP2_SIG, 12) == 0) fmt = OPJ_CODEC_JP2;
+    else if (sig[0] == 0xFF && sig[1] == 0x4F && sig[2] == 0xFF && sig[3] == 0x51) fmt = OPJ_CODEC_J2K;
+    else return false;
+
+    auto open_hdr = [&](opj_stream_t*& st, opj_codec_t*& codec, opj_image_t*& img) -> bool {
+        st = opj_stream_create_default_file_stream(path.c_str(), OPJ_TRUE);
+        if (!st) return false;
+        codec = opj_create_decompress(fmt);
+        if (!codec) { opj_stream_destroy(st); st = nullptr; return false; }
+        opj_set_info_handler(codec, nullptr, nullptr);
+        opj_set_warning_handler(codec, nullptr, nullptr);
+        opj_set_error_handler(codec, nullptr, nullptr);
+        opj_dparameters_t params;
+        opj_set_default_decoder_parameters(&params);
+        if (!opj_setup_decoder(codec, &params) || !opj_read_header(st, codec, &img) || !img || img->numcomps < 1) {
+            if (img) { opj_image_destroy(img); img = nullptr; }
+            opj_destroy_codec(codec); codec = nullptr;
+            opj_stream_destroy(st); st = nullptr;
+            return false;
+        }
+        return true;
+    };
+
+    opj_stream_t* st = nullptr;
+    opj_codec_t* codec = nullptr;
+    opj_image_t* hdr = nullptr;
+    if (!open_hdr(st, codec, hdr)) return false;
+    const OPJ_INT32 x0 = static_cast<OPJ_INT32>(hdr->x0);
+    const OPJ_INT32 y0 = static_cast<OPJ_INT32>(hdr->y0);
+    const OPJ_INT32 x1 = static_cast<OPJ_INT32>(hdr->x1);
+    const OPJ_INT32 y1 = static_cast<OPJ_INT32>(hdr->y1);
+    const int full_w = static_cast<int>(x1 - x0);
+    const int full_h = static_cast<int>(y1 - y0);
+    opj_image_destroy(hdr);
+    opj_destroy_codec(codec);
+    opj_stream_destroy(st);
+    if (full_w <= 0 || full_h <= 0) return false;
+
+    const int total_stripes = (full_h + TileManager::TILE_SIZE - 1) / TileManager::TILE_SIZE;
+    std::vector<uint8_t> rgb_row(static_cast<size_t>(full_w) * 3);
+
+    for (int by = 0; by < full_h; by += TileManager::TILE_SIZE) {
+        if (!keep_going()) return false;
+        const int bh = std::min(TileManager::TILE_SIZE, full_h - by);
+        opj_stream_t* bst = nullptr;
+        opj_codec_t* bc = nullptr;
+        opj_image_t* bi = nullptr;
+        if (!open_hdr(bst, bc, bi)) return false;
+        const bool ok = opj_set_decode_area(bc, bi, x0, y0 + by, x1, y0 + by + bh) &&
+                        opj_decode(bc, bst, bi) && opj_end_decompress(bc, bst);
+        opj_destroy_codec(bc);
+        opj_stream_destroy(bst);
+        if (!ok || !bi || bi->numcomps < 1 ||
+            static_cast<int>(bi->comps[0].w) != full_w || static_cast<int>(bi->comps[0].h) != bh) {
+            if (bi) opj_image_destroy(bi);
+            return false;
+        }
+
+        auto comp_u8 = [&](int comp_idx, int x, int y) -> uint8_t {
+            const auto& c = bi->comps[comp_idx];
+            const int cx = (c.dx > 1) ? (x / static_cast<int>(c.dx)) : x;
+            const int cy = (c.dy > 1) ? (y / static_cast<int>(c.dy)) : y;
+            const int sx = std::clamp(cx, 0, static_cast<int>(c.w) - 1);
+            const int sy = std::clamp(cy, 0, static_cast<int>(c.h) - 1);
+            int32_t v = c.data[static_cast<size_t>(sy) * c.w + sx];
+            if (c.sgnd) v += (1 << (c.prec - 1));
+            if (c.prec > 8) v >>= (c.prec - 8);
+            else if (c.prec < 8 && c.prec > 0) v = (v * 255) / ((1 << c.prec) - 1);
+            return static_cast<uint8_t>(std::clamp(v, 0, 255));
+        };
+
+        for (int r = 0; r < bh; ++r) {
+            if (bi->numcomps == 1) {
+                for (int x = 0; x < full_w; ++x) {
+                    uint8_t g = comp_u8(0, x, r);
+                    rgb_row[static_cast<size_t>(x) * 3 + 0] = g;
+                    rgb_row[static_cast<size_t>(x) * 3 + 1] = g;
+                    rgb_row[static_cast<size_t>(x) * 3 + 2] = g;
+                }
+            } else if (bi->numcomps == 2) {
+                for (int x = 0; x < full_w; ++x) {
+                    uint8_t g = comp_u8(0, x, r), a = comp_u8(1, x, r);
+                    uint8_t bl = static_cast<uint8_t>((int(g) * a + 255 * (255 - a)) / 255);
+                    rgb_row[static_cast<size_t>(x) * 3 + 0] = bl;
+                    rgb_row[static_cast<size_t>(x) * 3 + 1] = bl;
+                    rgb_row[static_cast<size_t>(x) * 3 + 2] = bl;
+                }
+            } else if (bi->numcomps == 4 && bi->color_space == OPJ_CLRSPC_CMYK) {
+                for (int x = 0; x < full_w; ++x) {
+                    int c = comp_u8(0, x, r), m = comp_u8(1, x, r), yv = comp_u8(2, x, r), k = comp_u8(3, x, r);
+                    rgb_row[static_cast<size_t>(x) * 3 + 0] = static_cast<uint8_t>(((255 - c) * (255 - k)) / 255);
+                    rgb_row[static_cast<size_t>(x) * 3 + 1] = static_cast<uint8_t>(((255 - m) * (255 - k)) / 255);
+                    rgb_row[static_cast<size_t>(x) * 3 + 2] = static_cast<uint8_t>(((255 - yv) * (255 - k)) / 255);
+                }
+            } else {
+                const bool has_alpha = (bi->numcomps == 4);
+                for (int x = 0; x < full_w; ++x) {
+                    uint8_t R = comp_u8(0, x, r), G = comp_u8(1, x, r), B = comp_u8(2, x, r);
+                    if (has_alpha) {
+                        uint8_t a = comp_u8(3, x, r);
+                        R = static_cast<uint8_t>((int(R) * a + 255 * (255 - a)) / 255);
+                        G = static_cast<uint8_t>((int(G) * a + 255 * (255 - a)) / 255);
+                        B = static_cast<uint8_t>((int(B) * a + 255 * (255 - a)) / 255);
+                    }
+                    rgb_row[static_cast<size_t>(x) * 3 + 0] = R;
+                    rgb_row[static_cast<size_t>(x) * 3 + 1] = G;
+                    rgb_row[static_cast<size_t>(x) * 3 + 2] = B;
+                }
+            }
+            if (!builder.push_row(rgb_row.data())) {
+                opj_image_destroy(bi);
+                return false;
+            }
+        }
+        opj_image_destroy(bi);
+        on_progress((by / TileManager::TILE_SIZE) + 1, total_stripes);
+    }
+    return builder.finish();
+}
+#endif
+
 } // namespace
 
 TileManager::TileManager(moodycamel::ConcurrentQueue<UpdateEvent>& queue, uint64_t session)
@@ -908,6 +1046,11 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
             case ImageFormat::WEBP:
                 built = stream_webp_to_pyramid(stream_path, builder, keep_going, on_progress);
                 break;
+#ifdef PICEXPLORE_HAVE_OPENJPEG
+            case ImageFormat::JP2:
+                built = stream_jp2_to_pyramid(stream_path, builder, keep_going, on_progress);
+                break;
+#endif
             case ImageFormat::OTHER:
                 built = stream_bmp_to_pyramid(stream_path, builder, keep_going, on_progress);
                 break;
