@@ -2,6 +2,7 @@
 #include "utils.h"
 #include "stb_image_write.h"
 #include <tiffio.h>
+#include <webp/encode.h>
 #include <zlib.h>
 #include <cassert>
 #include <cmath>
@@ -303,6 +304,51 @@ int main() {
         assert(std::abs(int(pdf_flate_z1->rgb[0]) - 30) <= 6);
         assert(std::abs(int(pdf_flate_z1->rgb[1]) - 110) <= 6);
         assert(std::abs(int(pdf_flate_z1->rgb[2]) - 210) <= 6);
+    }
+
+    // 5b. Streaming WebP (band cropping) and uncompressed BMP (row streaming) pyramids.
+    {
+        const int W = 600, H = 540;
+        std::vector<uint8_t> rgb_w(static_cast<size_t>(W) * H * 3);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                size_t off = (static_cast<size_t>(y) * W + x) * 3;
+                rgb_w[off + 0] = 40;
+                rgb_w[off + 1] = 170;
+                rgb_w[off + 2] = 220;
+            }
+        }
+        const std::string webp_path = root + "/tiled.webp";
+        uint8_t* enc = nullptr;
+        size_t enc_sz = WebPEncodeLosslessRGB(rgb_w.data(), W, H, W * 3, &enc);
+        assert(enc && enc_sz > 0);
+        std::ofstream wf(webp_path, std::ios::binary);
+        wf.write(reinterpret_cast<const char*>(enc), static_cast<std::streamsize>(enc_sz));
+        wf.close();
+        WebPFree(enc);
+
+        const std::string bmp_path = root + "/tiled.bmp";
+        assert(stbi_write_bmp(bmp_path.c_str(), W, H, 3, rgb_w.data()));
+
+        std::string h_webp, h_bmp;
+        assert(compute_file_hash(webp_path, h_webp));
+        assert(compute_file_hash(bmp_path, h_bmp));
+
+        TileManager tiles(queue, 8);
+        tiles.init(root + "/wb_tiles");
+        tiles.request_tiles(11, webp_path, h_webp, 1, 1);
+        until([&] { return tiles.are_tiles_ready(h_webp); });
+        std::shared_ptr<const TileManager::Tile> wt;
+        until([&] { wt = tiles.get_tile(h_webp, 0, 0, 1); return bool(wt); });
+        assert(wt->width == 300 && wt->height == 270);
+        assert(std::abs(int(wt->rgb[0]) - 40) <= 6 && std::abs(int(wt->rgb[1]) - 170) <= 6 && std::abs(int(wt->rgb[2]) - 220) <= 6);
+
+        tiles.request_tiles(12, bmp_path, h_bmp, 1, 2);
+        until([&] { return tiles.are_tiles_ready(h_bmp); });
+        std::shared_ptr<const TileManager::Tile> bt;
+        until([&] { bt = tiles.get_tile(h_bmp, 0, 0, 1); return bool(bt); });
+        assert(bt->width == 300 && bt->height == 270);
+        assert(std::abs(int(bt->rgb[0]) - 40) <= 6 && std::abs(int(bt->rgb[1]) - 170) <= 6 && std::abs(int(bt->rgb[2]) - 220) <= 6);
     }
 
     // 6. A failed destination must not leave a successful completion marker.

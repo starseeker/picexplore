@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "utils.h"
 #include <tiffio.h>
+#include <webp/encode.h>
 #include "gui/full_res_loader.h"
 #include "gui/thumbnail_pipeline.h"
 #include "stb_image_write.h"
@@ -166,6 +167,66 @@ int main() {
         assert(thumb_dec && thumb_dec.width == 128 && thumb_dec.height == 128);
         assert(thumb_dec.rgb[(16 * 128 + 64) * 3 + 0] > 200);  // top half red
         assert(thumb_dec.rgb[(112 * 128 + 64) * 3 + 2] > 200); // bottom half blue
+    }
+
+    // Streaming bounded-memory thumbnail decode for >32MP uncompressed 24-bit BMP (6000x5500 = 33MP)
+    {
+        const std::string big_bmp = root + "/huge_raw.bmp";
+        const uint32_t W = 6000, H = 5500;
+        const uint32_t row_bytes = W * 3;
+        const uint32_t img_bytes = row_bytes * H;
+        const uint32_t file_bytes = 54 + img_bytes;
+        uint8_t hdr[54]{};
+        hdr[0] = 'B'; hdr[1] = 'M';
+        auto put32 = [&](size_t o, uint32_t v) {
+            hdr[o] = uint8_t(v); hdr[o+1] = uint8_t(v>>8); hdr[o+2] = uint8_t(v>>16); hdr[o+3] = uint8_t(v>>24);
+        };
+        put32(2, file_bytes);
+        put32(10, 54);
+        put32(14, 40);
+        put32(18, W);
+        put32(22, H); // bottom-up
+        hdr[26] = 1;  // planes
+        hdr[28] = 24; // bpp
+        put32(34, img_bytes);
+        std::ofstream bf(big_bmp, std::ios::binary);
+        bf.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        std::vector<uint8_t> bot_bgr(row_bytes), top_bgr(row_bytes);
+        for (uint32_t x = 0; x < W; ++x) {
+            bot_bgr[x * 3 + 0] = 220; bot_bgr[x * 3 + 1] = 30;  bot_bgr[x * 3 + 2] = 20;  // BGR = Blue
+            top_bgr[x * 3 + 0] = 20;  top_bgr[x * 3 + 1] = 210; top_bgr[x * 3 + 2] = 30;  // BGR = Green
+        }
+        // Bottom-up BMP: first H/2 rows written are bottom half, last H/2 are top half
+        for (uint32_t y = 0; y < H; ++y) {
+            const auto& r = (y < H / 2) ? bot_bgr : top_bgr;
+            bf.write(reinterpret_cast<const char*>(r.data()), r.size());
+        }
+        bf.close();
+
+        const auto bp = probe_image(big_bmp);
+        assert(bp && bp.width == int(W) && bp.height == int(H) && bp.supports_tiles);
+        assert(decode_image(big_bmp, 0, 0).status == DecodeStatus::TOO_LARGE);
+        auto bthumb = decode_image(big_bmp, 128, 128);
+        assert(bthumb && bthumb.width <= 128 && bthumb.height <= 128);
+        assert(bthumb.rgb[(10 * bthumb.width + bthumb.width / 2) * 3 + 1] > 190); // top = Green
+        assert(bthumb.rgb[((bthumb.height - 10) * bthumb.width + bthumb.width / 2) * 3 + 2] > 190); // bottom = Blue
+    }
+
+    // WebP probe reports supports_tiles=true and scales cleanly
+    {
+        const std::string webp_path = root + "/sample.webp";
+        std::vector<uint8_t> px(320 * 240 * 3, 150);
+        uint8_t* enc = nullptr;
+        size_t enc_sz = WebPEncodeLosslessRGB(px.data(), 320, 240, 320 * 3, &enc);
+        assert(enc && enc_sz > 0);
+        std::ofstream wf(webp_path, std::ios::binary);
+        wf.write(reinterpret_cast<const char*>(enc), static_cast<std::streamsize>(enc_sz));
+        wf.close();
+        WebPFree(enc);
+        const auto wp = probe_image(webp_path);
+        assert(wp && wp.format == ImageFormat::WEBP && wp.width == 320 && wp.height == 240 && wp.supports_tiles);
+        auto wdec = decode_image(webp_path, 64, 64);
+        assert(wdec && wdec.width == 64 && wdec.height == 48);
     }
     moodycamel::ConcurrentQueue<UpdateEvent> queue;
     {

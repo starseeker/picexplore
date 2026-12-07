@@ -1773,6 +1773,161 @@ bool load_tiff_memory(const uint8_t* data, size_t size, int target_w, int target
     return true;
 }
 
+struct UncompressedBmpInfo {
+    uint32_t data_offset = 0;
+    int width = 0;
+    int height = 0;
+    bool top_down = false;
+    uint16_t bpp = 0;
+    size_t row_stride = 0;
+};
+
+bool parse_uncompressed_bmp_header(const uint8_t* h, size_t sz, UncompressedBmpInfo& out) {
+    if (!h || sz < 54 || h[0] != 'B' || h[1] != 'M') return false;
+    auto rd16 = [&](size_t o) -> uint16_t { return static_cast<uint16_t>(h[o]) | (static_cast<uint16_t>(h[o + 1]) << 8); };
+    auto rd32 = [&](size_t o) -> uint32_t {
+        return static_cast<uint32_t>(h[o]) | (static_cast<uint32_t>(h[o + 1]) << 8) |
+               (static_cast<uint32_t>(h[o + 2]) << 16) | (static_cast<uint32_t>(h[o + 3]) << 24);
+    };
+    const uint32_t data_off = rd32(10);
+    const uint32_t dib_sz = rd32(14);
+    if (dib_sz < 40 || data_off < 54) return false;
+    const int32_t bw = static_cast<int32_t>(rd32(18));
+    const int32_t bh = static_cast<int32_t>(rd32(22));
+    const uint16_t planes = rd16(26);
+    const uint16_t bpp = rd16(28);
+    const uint32_t comp = rd32(30);
+    if (bw <= 0 || bh == 0 || bh == INT32_MIN || planes != 1 || comp != 0) return false;
+    if (bpp != 24 && bpp != 32) return false;
+    const int abs_h = std::abs(bh);
+    if (bw > 1000000 || abs_h > 1000000) return false;
+    const size_t bytes_pp = bpp / 8;
+    const size_t row_stride = ((static_cast<size_t>(bw) * bytes_pp) + 3u) & ~size_t(3);
+    out.data_offset = data_off;
+    out.width = bw;
+    out.height = abs_h;
+    out.top_down = (bh < 0);
+    out.bpp = bpp;
+    out.row_stride = row_stride;
+    return true;
+}
+
+bool load_bmp_scaled_streaming_file(const std::string& path, int target_w, int target_h,
+                                    std::vector<uint8_t>& rgb_out, int& out_w, int& out_h,
+                                    const std::atomic<bool>* cancelled) {
+    if (target_w <= 0 || target_h <= 0) return false;
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    platform::advise_sequential_read(fp);
+    uint8_t hdr[54];
+    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) { fclose(fp); return false; }
+    UncompressedBmpInfo info;
+    if (!parse_uncompressed_bmp_header(hdr, sizeof(hdr), info)) { fclose(fp); return false; }
+    if (info.width <= target_w && info.height <= target_h) { fclose(fp); return false; }
+
+    const double sc = std::min(static_cast<double>(target_w) / info.width,
+                               static_cast<double>(target_h) / info.height);
+    const int dw = std::max(1, static_cast<int>(std::llround(info.width * sc)));
+    const int dh = std::max(1, static_cast<int>(std::llround(info.height * sc)));
+    if (static_cast<uint64_t>(dw) * dh > 16000000ULL) { fclose(fp); return false; }
+
+    if (fseeko(fp, static_cast<off_t>(info.data_offset), SEEK_SET) != 0) { fclose(fp); return false; }
+    std::vector<uint32_t> acc(static_cast<size_t>(dw) * dh * 4, 0);
+    std::vector<uint8_t> row(info.row_stride);
+    const int step = info.bpp / 8;
+
+    for (int fy = 0; fy < info.height; ++fy) {
+        if ((fy & 63) == 0 && cancelled && cancelled->load(std::memory_order_relaxed)) {
+            fclose(fp);
+            return false;
+        }
+        if (fread(row.data(), 1, info.row_stride, fp) != info.row_stride) {
+            fclose(fp);
+            return false;
+        }
+        const int src_y = info.top_down ? fy : (info.height - 1 - fy);
+        const int ty = std::min(dh - 1, static_cast<int>((static_cast<uint64_t>(src_y) * dh) / info.height));
+        uint32_t* drow = acc.data() + static_cast<size_t>(ty) * dw * 4;
+        for (int x = 0; x < info.width; ++x) {
+            const int tx = std::min(dw - 1, static_cast<int>((static_cast<uint64_t>(x) * dw) / info.width));
+            uint32_t* s = drow + static_cast<size_t>(tx) * 4;
+            const uint8_t* p = row.data() + static_cast<size_t>(x) * step;
+            s[0] += p[2]; // R
+            s[1] += p[1]; // G
+            s[2] += p[0]; // B
+            s[3] += 1;
+        }
+    }
+    fclose(fp);
+
+    rgb_out.resize(static_cast<size_t>(dw) * dh * 3);
+    for (size_t i = 0; i < static_cast<size_t>(dw) * dh; ++i) {
+        const uint32_t c = acc[i * 4 + 3];
+        if (c > 0) {
+            rgb_out[i * 3 + 0] = static_cast<uint8_t>((acc[i * 4 + 0] + c / 2) / c);
+            rgb_out[i * 3 + 1] = static_cast<uint8_t>((acc[i * 4 + 1] + c / 2) / c);
+            rgb_out[i * 3 + 2] = static_cast<uint8_t>((acc[i * 4 + 2] + c / 2) / c);
+        } else {
+            rgb_out[i * 3 + 0] = rgb_out[i * 3 + 1] = rgb_out[i * 3 + 2] = 0;
+        }
+    }
+    out_w = dw;
+    out_h = dh;
+    return true;
+}
+
+bool load_bmp_scaled_streaming_memory(const uint8_t* data, size_t size, int target_w, int target_h,
+                                      std::vector<uint8_t>& rgb_out, int& out_w, int& out_h,
+                                      const std::atomic<bool>* cancelled) {
+    if (!data || target_w <= 0 || target_h <= 0) return false;
+    UncompressedBmpInfo info;
+    if (!parse_uncompressed_bmp_header(data, size, info)) return false;
+    if (info.width <= target_w && info.height <= target_h) return false;
+    if (static_cast<uint64_t>(info.data_offset) + static_cast<uint64_t>(info.height) * info.row_stride > size) {
+        return false;
+    }
+
+    const double sc = std::min(static_cast<double>(target_w) / info.width,
+                               static_cast<double>(target_h) / info.height);
+    const int dw = std::max(1, static_cast<int>(std::llround(info.width * sc)));
+    const int dh = std::max(1, static_cast<int>(std::llround(info.height * sc)));
+    if (static_cast<uint64_t>(dw) * dh > 16000000ULL) return false;
+
+    std::vector<uint32_t> acc(static_cast<size_t>(dw) * dh * 4, 0);
+    const int step = info.bpp / 8;
+    for (int fy = 0; fy < info.height; ++fy) {
+        if ((fy & 63) == 0 && cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+        const uint8_t* row = data + info.data_offset + static_cast<size_t>(fy) * info.row_stride;
+        const int src_y = info.top_down ? fy : (info.height - 1 - fy);
+        const int ty = std::min(dh - 1, static_cast<int>((static_cast<uint64_t>(src_y) * dh) / info.height));
+        uint32_t* drow = acc.data() + static_cast<size_t>(ty) * dw * 4;
+        for (int x = 0; x < info.width; ++x) {
+            const int tx = std::min(dw - 1, static_cast<int>((static_cast<uint64_t>(x) * dw) / info.width));
+            uint32_t* s = drow + static_cast<size_t>(tx) * 4;
+            const uint8_t* p = row + static_cast<size_t>(x) * step;
+            s[0] += p[2];
+            s[1] += p[1];
+            s[2] += p[0];
+            s[3] += 1;
+        }
+    }
+
+    rgb_out.resize(static_cast<size_t>(dw) * dh * 3);
+    for (size_t i = 0; i < static_cast<size_t>(dw) * dh; ++i) {
+        const uint32_t c = acc[i * 4 + 3];
+        if (c > 0) {
+            rgb_out[i * 3 + 0] = static_cast<uint8_t>((acc[i * 4 + 0] + c / 2) / c);
+            rgb_out[i * 3 + 1] = static_cast<uint8_t>((acc[i * 4 + 1] + c / 2) / c);
+            rgb_out[i * 3 + 2] = static_cast<uint8_t>((acc[i * 4 + 2] + c / 2) / c);
+        } else {
+            rgb_out[i * 3 + 0] = rgb_out[i * 3 + 1] = rgb_out[i * 3 + 2] = 0;
+        }
+    }
+    out_w = dw;
+    out_h = dh;
+    return true;
+}
+
 } // namespace
 
 ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::string& ext_hint) {
@@ -1795,7 +1950,9 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
         if (exif.Orientation >= 1 && exif.Orientation <= 8) result.orientation = exif.Orientation;
     } else if (size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
         result.format = ImageFormat::WEBP;
-        WebPGetInfo(data, size, &result.width, &result.height);
+        if (WebPGetInfo(data, size, &result.width, &result.height)) {
+            result.supports_tiles = true;
+        }
     } else if (size >= 4 && ((!memcmp(data, "II", 2) && (data[2] == 42 || data[2] == 43)) ||
                              (!memcmp(data, "MM", 2) && (data[3] == 42 || data[3] == 43)))) {
         result.format = ImageFormat::TIFF;
@@ -1819,6 +1976,12 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
         }
     } else {
         result.format = ImageFormat::OTHER;
+        UncompressedBmpInfo binfo;
+        if (parse_uncompressed_bmp_header(data, size, binfo)) {
+            result.width = binfo.width;
+            result.height = binfo.height;
+            result.supports_tiles = true;
+        }
     }
 
     if (result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF) {
@@ -1847,7 +2010,7 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
     const bool scaled = max_w > 0 && max_h > 0;
     if ((!scaled && pixels > 64000000ULL) ||
         (!scaled && source.format == ImageFormat::TIFF && pixels > 16000000ULL) ||
-        (source.format == ImageFormat::OTHER && pixels > 32000000ULL)) {
+        (source.format == ImageFormat::OTHER && (!scaled || !source.supports_tiles) && pixels > 32000000ULL)) {
         result.status = DecodeStatus::TOO_LARGE;
         result.error = "This embedded image exceeds the decoder memory limit; a smaller copy is required.";
         return result;
@@ -1858,7 +2021,8 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
         while (scale < 8 && source.width / (scale * 2) >= unsigned(max_w) &&
                source.height / (scale * 2) >= unsigned(max_h)) scale *= 2;
         estimate = pixels / (scale * scale) * 6 + size + 1024 * 1024;
-    } else if ((source.format == ImageFormat::PNG || source.format == ImageFormat::TIFF) &&
+    } else if ((source.format == ImageFormat::PNG || source.format == ImageFormat::TIFF ||
+                source.format == ImageFormat::WEBP || source.format == ImageFormat::OTHER) &&
                source.supports_tiles && scaled) {
         const double sc = std::min({1.0, double(max_w) / source.width, double(max_h) / source.height});
         estimate = uint64_t(std::max(1, int(source.width * sc))) *
@@ -1882,7 +2046,10 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
         case ImageFormat::WEBP: ok = load_webp_memory(data, size, tw, th, result.rgb, result.width, result.height); break;
         case ImageFormat::TIFF: ok = load_tiff_memory(data, size, tw, th, result.rgb, result.width, result.height, cancelled); break;
         default: {
-            if (size <= static_cast<size_t>(INT_MAX)) {
+            if (scaled && source.supports_tiles &&
+                load_bmp_scaled_streaming_memory(data, size, tw, th, result.rgb, result.width, result.height, cancelled)) {
+                ok = true;
+            } else if (pixels <= 32000000ULL && size <= static_cast<size_t>(INT_MAX)) {
                 int ch = 0;
                 auto* pix = stbi_load_from_memory(data, static_cast<int>(size), &result.width, &result.height, &ch, 3);
                 if (pix) {
@@ -1982,7 +2149,9 @@ ImageProbe probe_image(const std::string& path) {
         parse_jpeg_sof_dimensions(header, size, result.width, result.height);
     } else if (size >= 12 && !memcmp(header, "RIFF", 4) && !memcmp(header + 8, "WEBP", 4)) {
         result.format = ImageFormat::WEBP;
-        WebPGetInfo(header, size, &result.width, &result.height);
+        if (WebPGetInfo(header, size, &result.width, &result.height)) {
+            result.supports_tiles = true;
+        }
     } else if (size >= 4 && ((!memcmp(header, "II", 2) && (header[2] == 42 || header[2] == 43)) ||
                              (!memcmp(header, "MM", 2) && (header[3] == 42 || header[3] == 43)))) {
         result.format = ImageFormat::TIFF;
@@ -2003,16 +2172,23 @@ ImageProbe probe_image(const std::string& path) {
         }
     } else if (size >= 26 && header[0] == 'B' && header[1] == 'M') {
         result.format = ImageFormat::OTHER;
-        const uint32_t dib_sz = uint32_t(header[14]) | (uint32_t(header[15]) << 8) |
-                                (uint32_t(header[16]) << 16) | (uint32_t(header[17]) << 24);
-        if (dib_sz >= 40) {
-            const int32_t bw = static_cast<int32_t>(uint32_t(header[18]) | (uint32_t(header[19]) << 8) |
-                                                    (uint32_t(header[20]) << 16) | (uint32_t(header[21]) << 24));
-            const int32_t bh = static_cast<int32_t>(uint32_t(header[22]) | (uint32_t(header[23]) << 8) |
-                                                    (uint32_t(header[24]) << 16) | (uint32_t(header[25]) << 24));
-            if (bw > 0 && bh != 0 && bh != INT32_MIN) {
-                result.width = bw;
-                result.height = std::abs(bh);
+        UncompressedBmpInfo binfo;
+        if (parse_uncompressed_bmp_header(header, size, binfo)) {
+            result.width = binfo.width;
+            result.height = binfo.height;
+            result.supports_tiles = true;
+        } else {
+            const uint32_t dib_sz = uint32_t(header[14]) | (uint32_t(header[15]) << 8) |
+                                    (uint32_t(header[16]) << 16) | (uint32_t(header[17]) << 24);
+            if (dib_sz >= 40) {
+                const int32_t bw = static_cast<int32_t>(uint32_t(header[18]) | (uint32_t(header[19]) << 8) |
+                                                        (uint32_t(header[20]) << 16) | (uint32_t(header[21]) << 24));
+                const int32_t bh = static_cast<int32_t>(uint32_t(header[22]) | (uint32_t(header[23]) << 8) |
+                                                        (uint32_t(header[24]) << 16) | (uint32_t(header[25]) << 24));
+                if (bw > 0 && bh != 0 && bh != INT32_MIN) {
+                    result.width = bw;
+                    result.height = std::abs(bh);
+                }
             }
         }
     } else {
@@ -2150,7 +2326,7 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     // PNG and TIFF can stream strips/rows and JPEG/WebP support native reduction.
     // Unscaled full-size decodes still enforce bounded RAM limits (use TileManager for deep zoom).
     if ((!scaled && pixels > 64000000) || (!scaled && source.format == ImageFormat::TIFF && pixels > 16000000) ||
-        (source.format == ImageFormat::OTHER && pixels > 32000000)) {
+        (source.format == ImageFormat::OTHER && (!scaled || !source.supports_tiles) && pixels > 32000000)) {
         result.status = DecodeStatus::TOO_LARGE;
         result.error = "This image exceeds the decoder memory limit; a smaller copy is required.";
         return result;
@@ -2172,8 +2348,21 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
         } else {
             estimate = pixels * 16 + 1024 * 1024;
         }
+    } else if (source.format == ImageFormat::WEBP) {
+        if (scaled) {
+            const double sc = std::min({1.0, double(max_w) / source.width, double(max_h) / source.height});
+            estimate = uint64_t(std::max(1, int(source.width * sc))) *
+                       uint64_t(std::max(1, int(source.height * sc))) * 6 +
+                       before.size + 4 * 1024 * 1024;
+        } else {
+            estimate += before.size;
+        }
+    } else if (source.format == ImageFormat::OTHER && source.supports_tiles && scaled) {
+        const double sc = std::min({1.0, double(max_w) / source.width, double(max_h) / source.height});
+        estimate = uint64_t(std::max(1, int(source.width * sc))) *
+                   uint64_t(std::max(1, int(source.height * sc))) * 20 +
+                   uint64_t(source.width) * 8 + 1024 * 1024;
     }
-    else if (source.format == ImageFormat::WEBP) estimate += before.size;
     WorkPermit work(cancelled);
     if (!work) { result.status = DecodeStatus::CANCELLED; return result; }
     auto memory = ByteBudget::decode().acquire(estimate, cancelled);
@@ -2192,11 +2381,16 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
         case ImageFormat::WEBP: ok = load_webp_file(path, tw, th, result.rgb, result.width, result.height); break;
         case ImageFormat::TIFF: ok = load_tiff_file(path, tw, th, result.rgb, result.width, result.height, nullptr, nullptr, cancelled); break;
         default: {
-            int channels;
-            auto* data = stbi_load(path.c_str(), &result.width, &result.height, &channels, 3);
-            if (data) {
-                result.rgb.assign(data, data + size_t(result.width) * result.height * 3);
-                stbi_image_free(data); ok = true;
+            if (scaled && source.supports_tiles &&
+                load_bmp_scaled_streaming_file(path, tw, th, result.rgb, result.width, result.height, cancelled)) {
+                ok = true;
+            } else if (pixels <= 32000000ULL) {
+                int channels;
+                auto* data = stbi_load(path.c_str(), &result.width, &result.height, &channels, 3);
+                if (data) {
+                    result.rgb.assign(data, data + size_t(result.width) * result.height * 3);
+                    stbi_image_free(data); ok = true;
+                }
             }
         }
         }

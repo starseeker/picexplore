@@ -6,6 +6,7 @@
 #include <png.h>
 #include <jpeglib.h>
 #include <tiffio.h>
+#include <webp/decode.h>
 #include <setjmp.h>
 #include <algorithm>
 #include <cstring>
@@ -454,6 +455,110 @@ bool stream_tiff_to_pyramid(const std::string& path, StreamingPyramidBuilder& bu
     return builder.finish();
 }
 
+bool stream_webp_to_pyramid(const std::string& path,
+                            StreamingPyramidBuilder& builder,
+                            const std::function<bool()>& keep_going,
+                            const std::function<void(int, int)>& on_progress) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return false;
+    const std::streampos end_pos = file.tellg();
+    if (end_pos <= 12 || static_cast<uint64_t>(end_pos) > 128ULL * 1024 * 1024) return false;
+    std::vector<uint8_t> data(static_cast<size_t>(end_pos));
+    file.seekg(0, std::ios::beg);
+    if (!file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()))) return false;
+
+    int w = 0, h = 0;
+    if (!WebPGetInfo(data.data(), data.size(), &w, &h) || w <= 0 || h <= 0) return false;
+
+    const int total_stripes = (h + TileManager::TILE_SIZE - 1) / TileManager::TILE_SIZE;
+    std::vector<uint8_t> band(static_cast<size_t>(w) * TileManager::TILE_SIZE * 3);
+
+    for (int y0 = 0; y0 < h; y0 += TileManager::TILE_SIZE) {
+        if (!keep_going()) return false;
+        const int bh = std::min(TileManager::TILE_SIZE, h - y0);
+        WebPDecoderConfig config;
+        if (!WebPInitDecoderConfig(&config)) return false;
+        config.options.use_cropping = 1;
+        config.options.crop_left = 0;
+        config.options.crop_top = y0;
+        config.options.crop_width = w;
+        config.options.crop_height = bh;
+        config.output.colorspace = MODE_RGB;
+        config.output.u.RGBA.rgba = band.data();
+        config.output.u.RGBA.stride = w * 3;
+        config.output.u.RGBA.size = static_cast<size_t>(w) * bh * 3;
+        config.output.is_external_memory = 1;
+
+        if (WebPDecode(data.data(), data.size(), &config) != VP8_STATUS_OK) return false;
+        for (int r = 0; r < bh; ++r) {
+            if (!builder.push_row(band.data() + static_cast<size_t>(r) * w * 3)) return false;
+        }
+        on_progress((y0 / TileManager::TILE_SIZE) + 1, total_stripes);
+    }
+    return builder.finish();
+}
+
+bool stream_bmp_to_pyramid(const std::string& path,
+                           StreamingPyramidBuilder& builder,
+                           const std::function<bool()>& keep_going,
+                           const std::function<void(int, int)>& on_progress) {
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    platform::advise_sequential_read(fp);
+    uint8_t h[54];
+    if (fread(h, 1, sizeof(h), fp) != sizeof(h) || h[0] != 'B' || h[1] != 'M') {
+        fclose(fp);
+        return false;
+    }
+    auto rd16 = [&](size_t o) -> uint16_t { return static_cast<uint16_t>(h[o]) | (static_cast<uint16_t>(h[o + 1]) << 8); };
+    auto rd32 = [&](size_t o) -> uint32_t {
+        return static_cast<uint32_t>(h[o]) | (static_cast<uint32_t>(h[o + 1]) << 8) |
+               (static_cast<uint32_t>(h[o + 2]) << 16) | (static_cast<uint32_t>(h[o + 3]) << 24);
+    };
+    const uint32_t data_off = rd32(10);
+    const uint32_t dib_sz = rd32(14);
+    const int32_t bw = static_cast<int32_t>(rd32(18));
+    const int32_t bh = static_cast<int32_t>(rd32(22));
+    const uint16_t planes = rd16(26);
+    const uint16_t bpp = rd16(28);
+    const uint32_t comp = rd32(30);
+    if (dib_sz < 40 || data_off < 54 || bw <= 0 || bh == 0 || bh == INT32_MIN ||
+        planes != 1 || comp != 0 || (bpp != 24 && bpp != 32)) {
+        fclose(fp);
+        return false;
+    }
+    const int abs_h = std::abs(bh);
+    const bool top_down = (bh < 0);
+    const int step = bpp / 8;
+    const size_t row_stride = ((static_cast<size_t>(bw) * step) + 3u) & ~size_t(3);
+    const int total_stripes = (abs_h + TileManager::TILE_SIZE - 1) / TileManager::TILE_SIZE;
+
+    std::vector<uint8_t> raw_row(row_stride);
+    std::vector<uint8_t> rgb_row(static_cast<size_t>(bw) * 3);
+
+    for (int y = 0; y < abs_h; ++y) {
+        if ((y & 31) == 0 && !keep_going()) { fclose(fp); return false; }
+        const int file_row = top_down ? y : (abs_h - 1 - y);
+        const off_t row_off = static_cast<off_t>(data_off) + static_cast<off_t>(file_row) * static_cast<off_t>(row_stride);
+        if (fseeko(fp, row_off, SEEK_SET) != 0 || fread(raw_row.data(), 1, row_stride, fp) != row_stride) {
+            fclose(fp);
+            return false;
+        }
+        for (int x = 0; x < bw; ++x) {
+            const uint8_t* p = raw_row.data() + static_cast<size_t>(x) * step;
+            rgb_row[static_cast<size_t>(x) * 3 + 0] = p[2];
+            rgb_row[static_cast<size_t>(x) * 3 + 1] = p[1];
+            rgb_row[static_cast<size_t>(x) * 3 + 2] = p[0];
+        }
+        if (!builder.push_row(rgb_row.data())) { fclose(fp); return false; }
+        if (((y + 1) % TileManager::TILE_SIZE) == 0 || y + 1 == abs_h) {
+            on_progress((y + 1 + TileManager::TILE_SIZE - 1) / TileManager::TILE_SIZE, total_stripes);
+        }
+    }
+    fclose(fp);
+    return builder.finish();
+}
+
 } // namespace
 
 TileManager::TileManager(moodycamel::ConcurrentQueue<UpdateEvent>& queue, uint64_t session)
@@ -799,6 +904,12 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
                 break;
             case ImageFormat::TIFF:
                 built = stream_tiff_to_pyramid(stream_path, builder, keep_going, on_progress);
+                break;
+            case ImageFormat::WEBP:
+                built = stream_webp_to_pyramid(stream_path, builder, keep_going, on_progress);
+                break;
+            case ImageFormat::OTHER:
+                built = stream_bmp_to_pyramid(stream_path, builder, keep_going, on_progress);
                 break;
             default:
                 return false;
