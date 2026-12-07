@@ -1978,6 +1978,21 @@ struct PdfXRefEntry {
     int field3 = 0;      // generation (type 1) or index in objstm (type 2)
 };
 
+struct PdfMosaicTile {
+    int obj_num = 0;
+    int dst_x = 0;
+    int dst_y = 0;
+    int dst_w = 0;
+    int dst_h = 0;
+    bool flip_x = false;
+    bool flip_y = false;
+};
+
+struct PdfMosaicPlan {
+    PdfImageDescriptor desc;
+    std::vector<PdfMosaicTile> tiles;
+};
+
 struct PdfParsedIndex {
     FileStamp stamp;
     uint64_t file_size = 0;
@@ -1987,6 +2002,9 @@ struct PdfParsedIndex {
     std::unordered_map<int, PdfXRefEntry> xref;
     mutable std::mutex objstm_mutex;
     mutable std::unordered_map<int, std::unordered_map<int, PdfValue>> objstm_cache;
+    mutable std::mutex mosaic_mutex;
+    mutable std::unordered_map<int, PdfMosaicPlan> mosaics;
+    mutable std::unordered_set<int> analyzed_mosaic_pages;
 };
 
 class PdfIndexCache {
@@ -2191,6 +2209,12 @@ public:
     }
 
     bool probe_image_obj(int obj_num, PdfImageDescriptor& desc) {
+        if (is_pdf_mosaic_id(obj_num)) {
+            PdfMosaicPlan plan;
+            if (!ensure_mosaic_plan(obj_num, plan)) return false;
+            desc = plan.desc;
+            return true;
+        }
         PdfValue obj;
         if (!get_object(obj_num, obj) || !obj.is_stream()) return false;
         return fill_image_descriptor(obj, obj_num, 0, desc);
@@ -2198,6 +2222,7 @@ public:
 
     bool get_native_image_stream(int obj_num, std::vector<uint8_t>& out_bytes,
                                  std::string& out_ext, int& out_w, int& out_h) {
+        if (is_pdf_mosaic_id(obj_num)) return false;
         PdfValue obj;
         if (!get_object(obj_num, obj) || !obj.is_stream()) return false;
         PdfImageDescriptor desc;
@@ -2231,6 +2256,9 @@ public:
 
     PdfDecodedImage decode_image_obj(int obj_num, int target_w, int target_h,
                                      const std::atomic<bool>* cancelled) {
+        if (is_pdf_mosaic_id(obj_num)) {
+            return decode_mosaic_obj(obj_num, target_w, target_h, cancelled);
+        }
         PdfDecodedImage res;
         PdfValue obj;
         if (!get_object(obj_num, obj) || !obj.is_stream()) {
@@ -2323,6 +2351,9 @@ public:
 
     bool compute_fast_image_hash(int obj_num, std::string& hash_out, const std::atomic<bool>* cancelled) {
         if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+        if (is_pdf_mosaic_id(obj_num)) {
+            return compute_mosaic_hash(obj_num, hash_out, cancelled);
+        }
 
         // Native JPEG / JP2 streams hash their exact embedded compressed bytes so
         // identical JPEGs match standalone files on disk byte-for-byte!
@@ -2409,6 +2440,9 @@ public:
     bool stream_image_rows_obj(int obj_num, int& out_w, int& out_h,
                                const std::function<bool(int y, const uint8_t* rgb_row)>& row_cb,
                                const std::atomic<bool>* cancelled) {
+        if (is_pdf_mosaic_id(obj_num)) {
+            return stream_mosaic_rows_obj(obj_num, out_w, out_h, row_cb, cancelled);
+        }
         PdfValue obj;
         if (!get_object(obj_num, obj) || !obj.is_stream()) return false;
         PdfImageDescriptor desc;
@@ -3171,10 +3205,883 @@ private:
             }
         } else if (tname == "Page") {
             ++page_counter;
-            std::unordered_set<int> visited_forms;
-            walk_xobject_dict(cur_res, page_counter, 0,
-                              visited_forms, seen_images, smask_objs, min_dim, out);
+            if (!process_page_with_mosaics(node, cur_res, page_counter,
+                                           seen_images, smask_objs, min_dim, out)) {
+                std::unordered_set<int> visited_forms;
+                walk_xobject_dict(cur_res, page_counter, 0,
+                                  visited_forms, seen_images, smask_objs, min_dim, out);
+            }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // PDF Strip / 2D Tile Mosaic Recognition, Reassembly, Decode & Streaming
+    // -------------------------------------------------------------------------
+
+    struct PdfMat {
+        double a = 1.0, b = 0.0, c = 0.0, d = 1.0, e = 0.0, f = 0.0;
+        static PdfMat mul(const PdfMat& m, const PdfMat& cur) {
+            PdfMat r;
+            r.a = m.a * cur.a + m.b * cur.c;
+            r.b = m.a * cur.b + m.b * cur.d;
+            r.c = m.c * cur.a + m.d * cur.c;
+            r.d = m.c * cur.b + m.d * cur.d;
+            r.e = m.e * cur.a + m.f * cur.c + cur.e;
+            r.f = m.e * cur.b + m.f * cur.d + cur.f;
+            return r;
+        }
+    };
+
+    struct PlacedImage {
+        int obj_num = 0;
+        PdfImageDescriptor desc;
+        double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+        double dpi_x = 0.0, dpi_y = 0.0;
+        bool flip_x = false;
+        bool flip_y = false;
+        bool axis_aligned = false;
+    };
+
+    bool page_may_have_mosaic(const PdfValue& resources) {
+        if (!resources.is_dict()) return false;
+        const PdfValue* xobj_ref = resources.dict_get("XObject");
+        if (!xobj_ref) return false;
+        PdfValue xobjs;
+        if (!resolve(*xobj_ref, xobjs) || !xobjs.is_dict()) return false;
+        if (xobjs.dict_val.size() >= 2) return true;
+        // Single XObject could still be a Form XObject containing multiple tiled images.
+        for (const auto& [name, val] : xobjs.dict_val) {
+            PdfValue obj;
+            if (resolve(val, obj) && obj.is_stream()) {
+                if (const PdfValue* sub = obj.dict_get("Subtype"); sub && sub->is_name() && sub->str_val == "Form") {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool collect_page_contents(const PdfValue& page_node, std::vector<uint8_t>& out_bytes) {
+        constexpr size_t MAX_CONTENT_BYTES = 8ULL * 1024 * 1024;
+        out_bytes.clear();
+        const PdfValue* contents_ref = page_node.dict_get("Contents");
+        if (!contents_ref) return false;
+        PdfValue contents;
+        if (!resolve(*contents_ref, contents)) return false;
+
+        auto append_stream = [&](const PdfValue& stm) -> bool {
+            if (!stm.is_stream()) return true;
+            std::vector<uint8_t> part;
+            if (!decode_non_image_stream(stm, part)) return false;
+            if (out_bytes.size() + part.size() + 1 > MAX_CONTENT_BYTES) return false;
+            if (!out_bytes.empty()) out_bytes.push_back('\n');
+            out_bytes.insert(out_bytes.end(), part.begin(), part.end());
+            return true;
+        };
+
+        if (contents.is_stream()) {
+            return append_stream(contents);
+        }
+        if (contents.is_array()) {
+            for (const auto& elem : contents.array_val) {
+                if (is_cancelled()) return false;
+                PdfValue stm;
+                if (resolve(elem, stm) && stm.is_stream()) {
+                    if (!append_stream(stm)) return false;
+                }
+            }
+            return !out_bytes.empty();
+        }
+        return false;
+    }
+
+    static bool is_pdf_ws(uint8_t c) {
+        return c == 0 || c == '\t' || c == '\n' || c == '\f' || c == '\r' || c == ' ';
+    }
+    static bool is_pdf_delim(uint8_t c) {
+        return c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' ||
+               c == '{' || c == '}' || c == '/' || c == '%';
+    }
+
+    void parse_content_stream_placements(const uint8_t* data, size_t size,
+                                         const PdfValue& resources, int page, int form_depth,
+                                         PdfMat ctm,
+                                         std::unordered_set<int>& visited_forms,
+                                         std::unordered_set<int>& smask_objs,
+                                         std::vector<PlacedImage>& placements) {
+        if (!data || size == 0 || form_depth > MAX_FORM_DEPTH || is_cancelled()) return;
+
+        // Pre-resolve /Resources /XObject once for this stream scope.
+        PdfValue xobjs;
+        bool has_xobjs = false;
+        if (resources.is_dict()) {
+            if (const PdfValue* xref = resources.dict_get("XObject")) {
+                if (resolve(*xref, xobjs) && xobjs.is_dict()) {
+                    has_xobjs = true;
+                }
+            }
+        }
+
+        std::vector<PdfMat> ctm_stack;
+        ctm_stack.reserve(16);
+
+        struct Operand {
+            bool is_num = false;
+            bool is_name = false;
+            double num = 0.0;
+            std::string name;
+        };
+        std::vector<Operand> ops;
+        ops.reserve(16);
+
+        size_t pos = 0;
+        size_t op_count = 0;
+
+        auto skip_ws_comments = [&]() {
+            while (pos < size) {
+                if (is_pdf_ws(data[pos])) {
+                    ++pos;
+                } else if (data[pos] == '%') {
+                    while (pos < size && data[pos] != '\n' && data[pos] != '\r') ++pos;
+                } else {
+                    break;
+                }
+            }
+        };
+
+        auto skip_balanced = [&](uint8_t open_c, uint8_t close_c) {
+            int depth = 1;
+            ++pos;
+            while (pos < size && depth > 0) {
+                uint8_t c = data[pos++];
+                if (open_c == '(' && c == '\\') {
+                    if (pos < size) ++pos;
+                } else if (c == open_c) {
+                    ++depth;
+                } else if (c == close_c) {
+                    --depth;
+                }
+            }
+        };
+
+        while (pos < size) {
+            if ((++op_count & 255) == 0 && is_cancelled()) return;
+            skip_ws_comments();
+            if (pos >= size) break;
+
+            const uint8_t ch = data[pos];
+            if (ch == '(') {
+                skip_balanced('(', ')');
+                ops.push_back({});
+                continue;
+            }
+            if (ch == '<') {
+                if (pos + 1 < size && data[pos + 1] == '<') {
+                    pos += 2;
+                    int d = 1;
+                    while (pos + 1 < size && d > 0) {
+                        if (data[pos] == '<' && data[pos + 1] == '<') { ++d; pos += 2; }
+                        else if (data[pos] == '>' && data[pos + 1] == '>') { --d; pos += 2; }
+                        else if (data[pos] == '(') { skip_balanced('(', ')'); }
+                        else { ++pos; }
+                    }
+                    ops.push_back({});
+                } else {
+                    ++pos;
+                    while (pos < size && data[pos] != '>') ++pos;
+                    if (pos < size) ++pos;
+                    ops.push_back({});
+                }
+                continue;
+            }
+            if (ch == '[') {
+                skip_balanced('[', ']');
+                ops.push_back({});
+                continue;
+            }
+            if (ch == '/') {
+                ++pos;
+                std::string nm;
+                while (pos < size && !is_pdf_ws(data[pos]) && !is_pdf_delim(data[pos])) {
+                    if (data[pos] == '#' && pos + 2 < size) {
+                        auto hexv = [](uint8_t x) -> int {
+                            if (x >= '0' && x <= '9') return x - '0';
+                            if (x >= 'a' && x <= 'f') return 10 + (x - 'a');
+                            if (x >= 'A' && x <= 'F') return 10 + (x - 'A');
+                            return -1;
+                        };
+                        int h1 = hexv(data[pos + 1]), h2 = hexv(data[pos + 2]);
+                        if (h1 >= 0 && h2 >= 0) {
+                            nm.push_back(static_cast<char>((h1 << 4) | h2));
+                            pos += 3;
+                            continue;
+                        }
+                    }
+                    nm.push_back(static_cast<char>(data[pos++]));
+                }
+                Operand o;
+                o.is_name = true;
+                o.name = std::move(nm);
+                if (ops.size() < 32) ops.push_back(std::move(o));
+                continue;
+            }
+            if (is_pdf_delim(ch)) {
+                ++pos;
+                continue;
+            }
+
+            // Read regular token (number or operator).
+            const size_t start = pos;
+            while (pos < size && !is_pdf_ws(data[pos]) && !is_pdf_delim(data[pos])) ++pos;
+            const size_t len = pos - start;
+            if (len == 0) continue;
+
+            // Fast numeric check.
+            const uint8_t c0 = data[start];
+            if ((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' || c0 == '.') {
+                char numbuf[64];
+                if (len < sizeof(numbuf)) {
+                    std::memcpy(numbuf, data + start, len);
+                    numbuf[len] = '\0';
+                    char* endp = nullptr;
+                    double v = std::strtod(numbuf, &endp);
+                    if (endp == numbuf + len) {
+                        Operand o;
+                        o.is_num = true;
+                        o.num = v;
+                        if (ops.size() < 32) ops.push_back(o);
+                        continue;
+                    }
+                }
+            }
+
+            // Operator token
+            std::string_view op(reinterpret_cast<const char*>(data + start), len);
+            if (op == "q") {
+                if (ctm_stack.size() < 64) ctm_stack.push_back(ctm);
+            } else if (op == "Q") {
+                if (!ctm_stack.empty()) {
+                    ctm = ctm_stack.back();
+                    ctm_stack.pop_back();
+                }
+            } else if (op == "cm") {
+                if (ops.size() >= 6) {
+                    const size_t base = ops.size() - 6;
+                    if (ops[base].is_num && ops[base + 1].is_num && ops[base + 2].is_num &&
+                        ops[base + 3].is_num && ops[base + 4].is_num && ops[base + 5].is_num) {
+                        PdfMat m{ops[base].num, ops[base + 1].num, ops[base + 2].num,
+                                 ops[base + 3].num, ops[base + 4].num, ops[base + 5].num};
+                        ctm = PdfMat::mul(m, ctm);
+                    }
+                }
+            } else if (op == "Do" && has_xobjs && !ops.empty() && ops.back().is_name) {
+                const std::string& xname = ops.back().name;
+                if (const PdfValue* val = xobjs.dict_get(xname)) {
+                    const int obj_num = val->is_ref() ? val->ref_obj : 0;
+                    PdfValue obj;
+                    if (resolve(*val, obj) && obj.is_stream()) {
+                        const PdfValue* sub = obj.dict_get("Subtype");
+                        if (sub && sub->is_name()) {
+                            if (sub->str_val == "Form") {
+                                if (obj_num <= 0 || visited_forms.insert(obj_num).second) {
+                                    PdfMat form_ctm = ctm;
+                                    if (const PdfValue* mat_v = obj.dict_get("Matrix")) {
+                                        PdfValue mat;
+                                        if (resolve(*mat_v, mat) && mat.is_array() && mat.array_val.size() == 6) {
+                                            PdfMat fm{mat.array_val[0].as_double(1.0), mat.array_val[1].as_double(0.0),
+                                                      mat.array_val[2].as_double(0.0), mat.array_val[3].as_double(1.0),
+                                                      mat.array_val[4].as_double(0.0), mat.array_val[5].as_double(0.0)};
+                                            form_ctm = PdfMat::mul(fm, ctm);
+                                        }
+                                    }
+                                    PdfValue form_res = resources;
+                                    if (const PdfValue* fr_ref = obj.dict_get("Resources")) {
+                                        PdfValue fr;
+                                        if (resolve(*fr_ref, fr) && fr.is_dict()) form_res = std::move(fr);
+                                    }
+                                    std::vector<uint8_t> form_bytes;
+                                    if (decode_non_image_stream(obj, form_bytes) && !form_bytes.empty()) {
+                                        parse_content_stream_placements(
+                                            form_bytes.data(), form_bytes.size(), form_res, page,
+                                            form_depth + 1, form_ctm, visited_forms, smask_objs, placements);
+                                    }
+                                    if (obj_num > 0) visited_forms.erase(obj_num);
+                                }
+                            } else if (sub->str_val == "Image") {
+                                if (const PdfValue* sm = obj.dict_get("SMask"); sm && sm->is_ref()) {
+                                    smask_objs.insert(sm->ref_obj);
+                                }
+                                PdfImageDescriptor desc;
+                                if (obj_num > 0 && fill_image_descriptor(obj, obj_num, page, desc)) {
+                                    PlacedImage pl;
+                                    pl.obj_num = obj_num;
+                                    pl.desc = std::move(desc);
+                                    const double aa = std::abs(ctm.a);
+                                    const double dd = std::abs(ctm.d);
+                                    pl.axis_aligned = (aa > 1e-3 && dd > 1e-3 &&
+                                                       std::abs(ctm.b) <= 1e-3 * aa &&
+                                                       std::abs(ctm.c) <= 1e-3 * dd);
+                                    pl.x0 = std::min(ctm.e, ctm.e + ctm.a);
+                                    pl.x1 = std::max(ctm.e, ctm.e + ctm.a);
+                                    pl.y0 = std::min(ctm.f, ctm.f + ctm.d);
+                                    pl.y1 = std::max(ctm.f, ctm.f + ctm.d);
+                                    pl.flip_x = (ctm.a < 0.0);
+                                    pl.flip_y = (ctm.d < 0.0);
+                                    if (pl.axis_aligned) {
+                                        pl.dpi_x = pl.desc.width * 72.0 / aa;
+                                        pl.dpi_y = pl.desc.height * 72.0 / dd;
+                                    }
+                                    placements.push_back(std::move(pl));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (op == "BI") {
+                // Skip inline image payload safely until whitespace + "EI" + whitespace/EOF.
+                while (pos + 2 < size) {
+                    if (is_pdf_ws(data[pos]) && data[pos + 1] == 'I' && data[pos + 2] == 'D' &&
+                        (pos + 3 >= size || is_pdf_ws(data[pos + 3]))) {
+                        pos += 4;
+                        break;
+                    }
+                    ++pos;
+                }
+                while (pos + 2 < size) {
+                    if (is_pdf_ws(data[pos]) && data[pos + 1] == 'E' && data[pos + 2] == 'I' &&
+                        (pos + 3 >= size || is_pdf_ws(data[pos + 3]))) {
+                        pos += 3;
+                        break;
+                    }
+                    ++pos;
+                }
+            }
+            ops.clear();
+        }
+    }
+
+    // Analyze one page for strip/tile mosaics. Caches discovered mosaic plans in index_->mosaics.
+    // Returns false if the page had no multi-image placements (caller should fall back to walk_xobject_dict).
+    bool analyze_page_mosaics(const PdfValue& page_node, const PdfValue& resources, int page,
+                              std::vector<PdfMosaicPlan>& out_mosaics,
+                              std::unordered_set<int>& absorbed_objs,
+                              std::unordered_set<int>& smask_objs) {
+        out_mosaics.clear();
+        absorbed_objs.clear();
+        if (!page_may_have_mosaic(resources)) return false;
+
+        std::vector<uint8_t> content_bytes;
+        if (!collect_page_contents(page_node, content_bytes) || content_bytes.empty()) return false;
+
+        std::vector<PlacedImage> placements;
+        std::unordered_set<int> visited_forms;
+        parse_content_stream_placements(content_bytes.data(), content_bytes.size(),
+                                        resources, page, 0, PdfMat{},
+                                        visited_forms, smask_objs, placements);
+        if (is_cancelled() || placements.size() < 2) return false;
+
+        // Collect valid axis-aligned tile candidates (excluding SMasks).
+        std::vector<size_t> cands;
+        cands.reserve(placements.size());
+        for (size_t i = 0; i < placements.size(); ++i) {
+            const auto& pl = placements[i];
+            if (!pl.axis_aligned) continue;
+            if (smask_objs.count(pl.obj_num)) continue;
+            if (pl.dpi_x < 10.0 || pl.dpi_x > 2400.0 || pl.dpi_y < 10.0 || pl.dpi_y > 2400.0) continue;
+            cands.push_back(i);
+        }
+        if (cands.size() < 2) return false;
+
+        // Sort candidates by y0 ascending for O(M log M) sweep-line adjacency.
+        std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
+            if (placements[a].y0 != placements[b].y0) return placements[a].y0 < placements[b].y0;
+            return placements[a].x0 < placements[b].x0;
+        });
+
+        const size_t m = cands.size();
+        std::vector<size_t> parent(m);
+        for (size_t i = 0; i < m; ++i) parent[i] = i;
+        auto uf_find = [&](size_t x) {
+            while (parent[x] != x) {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        };
+        auto uf_unite = [&](size_t a, size_t b) {
+            a = uf_find(a);
+            b = uf_find(b);
+            if (a != b) parent[b] = a;
+        };
+
+        auto rel_close = [](double a, double b, double tol) {
+            const double mx = std::max(a, b);
+            return mx > 0.0 && (std::abs(a - b) / mx) <= tol;
+        };
+
+        constexpr double TOUCH_TOL_PT = 2.5;
+        constexpr double MIN_OVERLAP_PT = 0.5;
+        for (size_t i = 0; i < m; ++i) {
+            const auto& A = placements[cands[i]];
+            for (size_t j = i + 1; j < m; ++j) {
+                const auto& B = placements[cands[j]];
+                if (B.y0 > A.y1 + TOUCH_TOL_PT) break; // sorted by y0!
+                if (!rel_close(A.dpi_x, B.dpi_x, 0.06) || !rel_close(A.dpi_y, B.dpi_y, 0.06)) continue;
+
+                const double x_ov = std::min(A.x1, B.x1) - std::max(A.x0, B.x0);
+                const double y_ov = std::min(A.y1, B.y1) - std::max(A.y0, B.y0);
+                const double x_gap = std::max(A.x0, B.x0) - std::min(A.x1, B.x1);
+                const double y_gap = std::max(A.y0, B.y0) - std::min(A.y1, B.y1);
+                const bool touching =
+                    (x_ov >= MIN_OVERLAP_PT && y_gap <= TOUCH_TOL_PT) ||
+                    (y_ov >= MIN_OVERLAP_PT && x_gap <= TOUCH_TOL_PT);
+                if (touching) {
+                    uf_unite(i, j);
+                }
+            }
+        }
+
+        // Second pass for whitespace-cropped 1-bit monochrome scanned pages (CCITT/JBIG2/1-bit
+        // Flate strips separated by blank paper margins): unite 1-bit tiles on the same page
+        // that share identical DPI (within 2%). Never merges spaced 8-bit color/gray photos.
+        for (size_t i = 0; i < m; ++i) {
+            const auto& A = placements[cands[i]];
+            if (A.desc.bits_per_component != 1) continue;
+            for (size_t j = i + 1; j < m; ++j) {
+                const auto& B = placements[cands[j]];
+                if (B.desc.bits_per_component != 1 || uf_find(i) == uf_find(j)) continue;
+                if (rel_close(A.dpi_x, B.dpi_x, 0.02) && rel_close(A.dpi_y, B.dpi_y, 0.02)) {
+                    uf_unite(i, j);
+                }
+            }
+        }
+
+        // Gather connected components.
+        std::unordered_map<size_t, std::vector<size_t>> comps;
+        for (size_t i = 0; i < m; ++i) {
+            comps[uf_find(i)].push_back(cands[i]);
+        }
+
+        // Absorb any stray same-DPI single tile whose bounding box sits inside an existing
+        // multi-tile mosaic component's bounding box (e.g. an isolated tile in a white cutout).
+        for (size_t i = 0; i < m; ++i) {
+            const size_t ri = uf_find(i);
+            if (comps[ri].size() != 1) continue;
+            const auto& T = placements[cands[i]];
+            for (auto& [root, idxs] : comps) {
+                if (root == ri || idxs.size() < 2) continue;
+                double min_x = 1e30, min_y = 1e30, max_x = -1e30, max_y = -1e30;
+                double ref_dx = placements[idxs[0]].dpi_x, ref_dy = placements[idxs[0]].dpi_y;
+                if (!rel_close(T.dpi_x, ref_dx, 0.06) || !rel_close(T.dpi_y, ref_dy, 0.06)) continue;
+                for (size_t idx : idxs) {
+                    min_x = std::min(min_x, placements[idx].x0);
+                    min_y = std::min(min_y, placements[idx].y0);
+                    max_x = std::max(max_x, placements[idx].x1);
+                    max_y = std::max(max_y, placements[idx].y1);
+                }
+                if (T.x0 >= min_x - TOUCH_TOL_PT && T.x1 <= max_x + TOUCH_TOL_PT &&
+                    T.y0 >= min_y - TOUCH_TOL_PT && T.y1 <= max_y + TOUCH_TOL_PT) {
+                    idxs.push_back(cands[i]);
+                    comps[ri].clear();
+                    break;
+                }
+            }
+        }
+
+        struct RawGroup {
+            std::vector<size_t> indices;
+            double min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+            double dpi_x = 0, dpi_y = 0;
+        };
+        std::vector<RawGroup> groups;
+        for (auto& [root, idxs] : comps) {
+            if (idxs.size() < 2) continue;
+            double min_x = 1e30, min_y = 1e30, max_x = -1e30, max_y = -1e30;
+            double max_tile_area = 0.0;
+            double weight_sum = 0.0, dpi_x_sum = 0.0, dpi_y_sum = 0.0;
+            for (size_t idx : idxs) {
+                const auto& pl = placements[idx];
+                min_x = std::min(min_x, pl.x0);
+                min_y = std::min(min_y, pl.y0);
+                max_x = std::max(max_x, pl.x1);
+                max_y = std::max(max_y, pl.y1);
+                const double area = (pl.x1 - pl.x0) * (pl.y1 - pl.y0);
+                max_tile_area = std::max(max_tile_area, area);
+                weight_sum += area;
+                dpi_x_sum += pl.dpi_x * area;
+                dpi_y_sum += pl.dpi_y * area;
+            }
+            const double union_area = (max_x - min_x) * (max_y - min_y);
+            if (weight_sum <= 0.0 || union_area <= 1.05 * max_tile_area) continue;
+            RawGroup g;
+            g.indices = std::move(idxs);
+            g.min_x = min_x; g.min_y = min_y; g.max_x = max_x; g.max_y = max_y;
+            g.dpi_x = dpi_x_sum / weight_sum;
+            g.dpi_y = dpi_y_sum / weight_sum;
+            groups.push_back(std::move(g));
+        }
+        if (groups.empty()) return false;
+
+        // Deterministic top-to-bottom, left-to-right ordering of mosaic groups on the page.
+        std::sort(groups.begin(), groups.end(), [](const RawGroup& a, const RawGroup& b) {
+            if (std::abs(a.max_y - b.max_y) > 2.0) return a.max_y > b.max_y;
+            return a.min_x < b.min_x;
+        });
+
+        const size_t max_groups = std::min<size_t>(groups.size(), 64);
+        for (size_t gi = 0; gi < max_groups; ++gi) {
+            const auto& g = groups[gi];
+            const int canvas_w = static_cast<int>(std::llround((g.max_x - g.min_x) * g.dpi_x / 72.0));
+            const int canvas_h = static_cast<int>(std::llround((g.max_y - g.min_y) * g.dpi_y / 72.0));
+            if (canvas_w < 1 || canvas_h < 1 || canvas_w > 65536 || canvas_h > 65536) continue;
+
+            PdfMosaicPlan plan;
+            plan.desc.page = page;
+            plan.desc.obj_num = make_pdf_mosaic_id(page, static_cast<int>(gi));
+            plan.desc.width = canvas_w;
+            plan.desc.height = canvas_h;
+            plan.desc.bits_per_component = 8;
+            plan.desc.filter = "Mosaic";
+            plan.desc.ext = "png";
+            plan.desc.has_smask = false;
+
+            bool all_gray = true;
+            std::unordered_set<int> counted_objs;
+            // Preserve original content stream draw order for proper layering!
+            std::vector<size_t> ordered = g.indices;
+            std::sort(ordered.begin(), ordered.end());
+            plan.tiles.reserve(ordered.size());
+
+            for (size_t idx : ordered) {
+                const auto& pl = placements[idx];
+                if (pl.desc.colorspace != "DeviceGray") all_gray = false;
+                if (counted_objs.insert(pl.obj_num).second) {
+                    plan.desc.encoded_size += pl.desc.encoded_size;
+                }
+                absorbed_objs.insert(pl.obj_num);
+
+                PdfMosaicTile t;
+                t.obj_num = pl.obj_num;
+                const int px0 = std::clamp(static_cast<int>(std::llround((pl.x0 - g.min_x) * g.dpi_x / 72.0)), 0, canvas_w - 1);
+                const int py0 = std::clamp(static_cast<int>(std::llround((g.max_y - pl.y1) * g.dpi_y / 72.0)), 0, canvas_h - 1);
+                const int px1 = std::clamp(static_cast<int>(std::llround((pl.x1 - g.min_x) * g.dpi_x / 72.0)), px0 + 1, canvas_w);
+                const int py1 = std::clamp(static_cast<int>(std::llround((g.max_y - pl.y0) * g.dpi_y / 72.0)), py0 + 1, canvas_h);
+                t.dst_x = px0;
+                t.dst_y = py0;
+                t.dst_w = px1 - px0;
+                t.dst_h = py1 - py0;
+                t.flip_x = pl.flip_x;
+                t.flip_y = pl.flip_y;
+                plan.tiles.push_back(t);
+            }
+            plan.desc.colorspace = all_gray ? "DeviceGray" : "DeviceRGB";
+            out_mosaics.push_back(std::move(plan));
+        }
+
+        if (index_) {
+            std::lock_guard<std::mutex> lock(index_->mosaic_mutex);
+            for (const auto& plan : out_mosaics) {
+                index_->mosaics[plan.desc.obj_num] = plan;
+            }
+            index_->analyzed_mosaic_pages.insert(page);
+        }
+        return !out_mosaics.empty();
+    }
+
+    bool process_page_with_mosaics(const PdfValue& page_node, const PdfValue& resources, int page,
+                                   std::unordered_set<int>& seen_images,
+                                   std::unordered_set<int>& smask_objs,
+                                   int min_dim,
+                                   std::vector<PdfImageDescriptor>& out) {
+        std::vector<PdfMosaicPlan> mosaics;
+        std::unordered_set<int> absorbed_objs;
+        if (!analyze_page_mosaics(page_node, resources, page, mosaics, absorbed_objs, smask_objs)) {
+            return false;
+        }
+        for (const auto& plan : mosaics) {
+            if (plan.desc.width >= min_dim && plan.desc.height >= min_dim) {
+                out.push_back(plan.desc);
+            }
+        }
+        // Mark absorbed tiles as seen so they aren't also emitted as loose fragments,
+        // then still walk the page's XObjects for any un-grouped standalone photos!
+        for (int obj_num : absorbed_objs) {
+            seen_images.insert(obj_num);
+        }
+        std::unordered_set<int> visited_forms;
+        walk_xobject_dict(resources, page, 0, visited_forms, seen_images, smask_objs, min_dim, out);
+        return true;
+    }
+
+    bool find_page_by_number(const PdfValue& node_ref, const PdfValue& inherited_res,
+                             int target_page, int& cur_page, int depth,
+                             std::unordered_set<int>& visited_nodes,
+                             PdfValue& out_page_node, PdfValue& out_page_res) {
+        if (is_cancelled() || depth > MAX_PAGE_TREE_DEPTH) return false;
+        if (node_ref.is_ref() && !visited_nodes.insert(node_ref.ref_obj).second) return false;
+
+        PdfValue node;
+        if (!resolve(node_ref, node) || !node.is_dict()) return false;
+
+        PdfValue cur_res = inherited_res;
+        if (const PdfValue* r = node.dict_get("Resources")) {
+            PdfValue resolved_r;
+            if (resolve(*r, resolved_r) && resolved_r.is_dict()) cur_res = std::move(resolved_r);
+        }
+
+        const PdfValue* type_v = node.dict_get("Type");
+        const std::string tname = (type_v && type_v->is_name()) ? type_v->str_val : "";
+        if (tname == "Pages" || node.dict_get("Kids") != nullptr) {
+            // O(log N) subtree skip using /Count when reliable.
+            if (const PdfValue* cnt_v = node.dict_get("Count"); cnt_v && cnt_v->is_int() && cnt_v->int_val > 0) {
+                if (cur_page + static_cast<int>(cnt_v->int_val) < target_page) {
+                    cur_page += static_cast<int>(cnt_v->int_val);
+                    return false;
+                }
+            }
+            const PdfValue* kids_ref = node.dict_get("Kids");
+            if (!kids_ref) return false;
+            PdfValue kids;
+            if (!resolve(*kids_ref, kids) || !kids.is_array()) return false;
+            for (const auto& kid : kids.array_val) {
+                if (find_page_by_number(kid, cur_res, target_page, cur_page, depth + 1,
+                                        visited_nodes, out_page_node, out_page_res)) {
+                    return true;
+                }
+                if (cur_page >= target_page || is_cancelled()) return false;
+            }
+            return false;
+        }
+        if (tname == "Page") {
+            ++cur_page;
+            if (cur_page == target_page) {
+                out_page_node = std::move(node);
+                out_page_res = std::move(cur_res);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool ensure_mosaic_plan(int mosaic_id, PdfMosaicPlan& out_plan) {
+        if (!is_pdf_mosaic_id(mosaic_id) || !index_) return false;
+        const int target_page = pdf_mosaic_page(mosaic_id);
+        {
+            std::lock_guard<std::mutex> lock(index_->mosaic_mutex);
+            auto it = index_->mosaics.find(mosaic_id);
+            if (it != index_->mosaics.end()) {
+                out_plan = it->second;
+                return true;
+            }
+            if (index_->analyzed_mosaic_pages.count(target_page)) return false;
+        }
+
+        PdfValue catalog;
+        if (!resolve(root_ref_, catalog) || !catalog.is_dict()) return false;
+        const PdfValue* pages_ref = catalog.dict_get("Pages");
+        if (!pages_ref) return false;
+
+        PdfValue empty_res;
+        empty_res.type = PdfValue::Type::Dict;
+        PdfValue page_node, page_res;
+        std::unordered_set<int> visited_nodes;
+        int cur_page = 0;
+        if (!find_page_by_number(*pages_ref, empty_res, target_page, cur_page, 0,
+                                 visited_nodes, page_node, page_res)) {
+            return false;
+        }
+
+        std::vector<PdfMosaicPlan> mosaics;
+        std::unordered_set<int> absorbed, smasks;
+        analyze_page_mosaics(page_node, page_res, target_page, mosaics, absorbed, smasks);
+
+        std::lock_guard<std::mutex> lock(index_->mosaic_mutex);
+        auto it = index_->mosaics.find(mosaic_id);
+        if (it == index_->mosaics.end()) return false;
+        out_plan = it->second;
+        return true;
+    }
+
+    static void blit_tile_rgb(const uint8_t* src, int sw, int sh,
+                              uint8_t* dst, int dst_stride_w, int dst_x, int dst_y,
+                              int dst_w, int dst_h, bool flip_x, bool flip_y,
+                              int clip_y0 = 0, int clip_y1 = -1) {
+        if (!src || !dst || sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0) return;
+        std::vector<uint8_t> resized;
+        const uint8_t* use_src = src;
+        if (sw != dst_w || sh != dst_h) {
+            resized.resize(static_cast<size_t>(dst_w) * dst_h * 3);
+            if (!stbir_resize_uint8_linear(src, sw, sh, 0, resized.data(), dst_w, dst_h, 0, STBIR_RGB)) {
+                return;
+            }
+            use_src = resized.data();
+        }
+        if (clip_y1 < 0) clip_y1 = dst_y + dst_h;
+        const int y_start = std::max(dst_y, clip_y0);
+        const int y_end = std::min(dst_y + dst_h, clip_y1);
+        for (int y = y_start; y < y_end; ++y) {
+            const int ly = y - dst_y;
+            const int sy = flip_y ? (dst_h - 1 - ly) : ly;
+            const uint8_t* srow = use_src + static_cast<size_t>(sy) * dst_w * 3;
+            uint8_t* drow = dst + (static_cast<size_t>(y - clip_y0) * dst_stride_w + dst_x) * 3;
+            if (!flip_x) {
+                std::memcpy(drow, srow, static_cast<size_t>(dst_w) * 3);
+            } else {
+                for (int x = 0; x < dst_w; ++x) {
+                    const int sx = dst_w - 1 - x;
+                    drow[x * 3 + 0] = srow[sx * 3 + 0];
+                    drow[x * 3 + 1] = srow[sx * 3 + 1];
+                    drow[x * 3 + 2] = srow[sx * 3 + 2];
+                }
+            }
+        }
+    }
+
+    PdfDecodedImage decode_mosaic_obj(int mosaic_id, int target_w, int target_h,
+                                      const std::atomic<bool>* cancelled) {
+        PdfDecodedImage res;
+        cancelled_ = cancelled;
+        PdfMosaicPlan plan;
+        if (!ensure_mosaic_plan(mosaic_id, plan)) {
+            res.error = "PDF mosaic group not found";
+            return res;
+        }
+        const int src_w = plan.desc.width;
+        const int src_h = plan.desc.height;
+        res.orig_width = src_w;
+        res.orig_height = src_h;
+
+        int out_w = src_w;
+        int out_h = src_h;
+        if (target_w > 0 && target_h > 0 && (src_w > target_w || src_h > target_h)) {
+            const double scale = std::min(static_cast<double>(target_w) / src_w,
+                                          static_cast<double>(target_h) / src_h);
+            out_w = std::max(1, static_cast<int>(std::llround(src_w * scale)));
+            out_h = std::max(1, static_cast<int>(std::llround(src_h * scale)));
+        }
+        if (static_cast<uint64_t>(out_w) * out_h > MAX_DECODE_PIXELS) {
+            res.error = "PDF image exceeds 64 MP limit";
+            return res;
+        }
+
+        const double sx = static_cast<double>(out_w) / src_w;
+        const double sy = static_cast<double>(out_h) / src_h;
+        std::vector<uint8_t> canvas(static_cast<size_t>(out_w) * out_h * 3, 255);
+
+        for (const auto& t : plan.tiles) {
+            if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+                res.error = "Cancelled";
+                return res;
+            }
+            const int cx0 = std::clamp(static_cast<int>(std::floor(t.dst_x * sx)), 0, out_w - 1);
+            const int cy0 = std::clamp(static_cast<int>(std::floor(t.dst_y * sy)), 0, out_h - 1);
+            const int cx1 = std::clamp(static_cast<int>(std::ceil((t.dst_x + t.dst_w) * sx)), cx0 + 1, out_w);
+            const int cy1 = std::clamp(static_cast<int>(std::ceil((t.dst_y + t.dst_h) * sy)), cy0 + 1, out_h);
+            const int tw = cx1 - cx0;
+            const int th = cy1 - cy0;
+
+            PdfDecodedImage tile_dec = decode_image_obj(t.obj_num, tw, th, cancelled);
+            if (!tile_dec) {
+                if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+                    res.error = "Cancelled";
+                    return res;
+                }
+                continue;
+            }
+            blit_tile_rgb(tile_dec.rgb.data(), tile_dec.width, tile_dec.height,
+                          canvas.data(), out_w, cx0, cy0, tw, th, t.flip_x, t.flip_y);
+        }
+
+        res.rgb = std::move(canvas);
+        res.width = out_w;
+        res.height = out_h;
+        return res;
+    }
+
+    bool compute_mosaic_hash(int mosaic_id, std::string& hash_out, const std::atomic<bool>* cancelled) {
+        cancelled_ = cancelled;
+        PdfMosaicPlan plan;
+        if (!ensure_mosaic_plan(mosaic_id, plan)) return false;
+
+        XXH3_state_t* state = XXH3_createState();
+        if (!state) return false;
+        XXH3_128bits_reset(state);
+        const char tag[8] = {'P','D','F','M','O','S','1','\0'};
+        XXH3_128bits_update(state, tag, 8);
+        const uint32_t dims[2] = {
+            static_cast<uint32_t>(plan.desc.width),
+            static_cast<uint32_t>(plan.desc.height)
+        };
+        XXH3_128bits_update(state, dims, sizeof(dims));
+
+        for (const auto& t : plan.tiles) {
+            if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+                XXH3_freeState(state);
+                return false;
+            }
+            const int32_t geom[6] = {t.dst_x, t.dst_y, t.dst_w, t.dst_h, t.flip_x ? 1 : 0, t.flip_y ? 1 : 0};
+            XXH3_128bits_update(state, geom, sizeof(geom));
+            std::string thash;
+            if (compute_fast_image_hash(t.obj_num, thash, cancelled)) {
+                XXH3_128bits_update(state, thash.data(), thash.size());
+            }
+        }
+        XXH128_hash_t digest = XXH3_128bits_digest(state);
+        XXH3_freeState(state);
+        hash_out = format_xxh128_hex(digest);
+        return true;
+    }
+
+    bool stream_mosaic_rows_obj(int mosaic_id, int& out_w, int& out_h,
+                                const std::function<bool(int y, const uint8_t* rgb_row)>& row_cb,
+                                const std::atomic<bool>* cancelled) {
+        cancelled_ = cancelled;
+        PdfMosaicPlan plan;
+        if (!ensure_mosaic_plan(mosaic_id, plan)) return false;
+        out_w = plan.desc.width;
+        out_h = plan.desc.height;
+        if (out_w <= 0 || out_h <= 0) return false;
+
+        constexpr int BAND_H = 256;
+        std::vector<uint8_t> band;
+        std::unordered_map<size_t, PdfDecodedImage> active_tiles;
+
+        for (int y0 = 0; y0 < out_h; y0 += BAND_H) {
+            if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+            const int y1 = std::min(out_h, y0 + BAND_H);
+            const int bh = y1 - y0;
+            band.assign(static_cast<size_t>(out_w) * bh * 3, 255);
+
+            for (size_t ti = 0; ti < plan.tiles.size(); ++ti) {
+                const auto& t = plan.tiles[ti];
+                if (t.dst_y >= y1 || (t.dst_y + t.dst_h) <= y0) continue;
+                if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
+                auto it = active_tiles.find(ti);
+                if (it == active_tiles.end()) {
+                    PdfDecodedImage dec = decode_image_obj(t.obj_num, t.dst_w, t.dst_h, cancelled);
+                    if (!dec) {
+                        if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+                        continue;
+                    }
+                    it = active_tiles.emplace(ti, std::move(dec)).first;
+                }
+                blit_tile_rgb(it->second.rgb.data(), it->second.width, it->second.height,
+                              band.data(), out_w, t.dst_x, t.dst_y, t.dst_w, t.dst_h,
+                              t.flip_x, t.flip_y, y0, y1);
+                // Evict tile immediately once we have passed its bottom edge.
+                if (t.dst_y + t.dst_h <= y1) {
+                    active_tiles.erase(it);
+                }
+            }
+
+            for (int y = y0; y < y1; ++y) {
+                if (!row_cb(y, band.data() + static_cast<size_t>(y - y0) * out_w * 3)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     struct ColorSpaceInfo {

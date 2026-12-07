@@ -64,7 +64,7 @@ constexpr uint32_t META_MAGIC = 0x4154454D; // 'META'
 constexpr uint32_t META_VERSION = 1;
 constexpr size_t META_WIRE_SIZE = 32;
 constexpr uint32_t PDFC_MAGIC = 0x43464450; // 'PDFC'
-constexpr uint32_t PDFC_VERSION = 1;
+constexpr uint32_t PDFC_VERSION = 2;
 
 std::mutex environment_mutex;
 std::unordered_map<std::string, std::weak_ptr<DatabaseEnvironment>> environments;

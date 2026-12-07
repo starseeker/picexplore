@@ -1288,6 +1288,132 @@ void test_streaming_large_ccitt_and_jbig2(const std::string& base) {
     std::cout << "[PASS] streaming >32MP CCITT PDF thumbnail + streaming rows + JBIG2Decode\n";
 }
 
+void test_pdf_mosaic_reassembly(const std::string& base) {
+    const auto& provider = default_pdf_image_provider();
+
+    // 1. 2x2 touching 64x48 color tiles at 72 DPI => reassembles into one 128x96 mosaic
+    {
+        const std::string pdf_path = normalize_path(base + "/mosaic_2x2.pdf");
+        auto make_rgb = [](uint8_t r, uint8_t g, uint8_t b) {
+            std::vector<uint8_t> px(64 * 48 * 3);
+            for (size_t i = 0; i < 64 * 48; ++i) {
+                px[i * 3 + 0] = r; px[i * 3 + 1] = g; px[i * 3 + 2] = b;
+            }
+            return px;
+        };
+        // PDF Y grows upward: top row is y=48..96, bottom row is y=0..48.
+        const std::string content_str =
+            "q 64 0 0 48 0 48 cm /ImTL Do Q\n"
+            "q 64 0 0 48 64 48 cm /ImTR Do Q\n"
+            "q 64 0 0 48 0 0 cm /ImBL Do Q\n"
+            "q 64 0 0 48 64 0 cm /ImBR Do Q\n";
+        std::vector<uint8_t> content(content_str.begin(), content_str.end());
+
+        SimplePdfBuilder b;
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add_obj(3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 128 96] /Contents 4 0 R "
+            "/Resources << /XObject << /ImTL 5 0 R /ImTR 6 0 R /ImBL 7 0 R /ImBR 8 0 R >> >> >>");
+        b.add_stream_obj(4, "", content);
+        b.add_stream_obj(5, "/Type /XObject /Subtype /Image /Width 64 /Height 48 /ColorSpace /DeviceRGB /BitsPerComponent 8", make_rgb(240, 20, 20));
+        b.add_stream_obj(6, "/Type /XObject /Subtype /Image /Width 64 /Height 48 /ColorSpace /DeviceRGB /BitsPerComponent 8", make_rgb(20, 220, 20));
+        b.add_stream_obj(7, "/Type /XObject /Subtype /Image /Width 64 /Height 48 /ColorSpace /DeviceRGB /BitsPerComponent 8", make_rgb(20, 40, 240));
+        b.add_stream_obj(8, "/Type /XObject /Subtype /Image /Width 64 /Height 48 /ColorSpace /DeviceRGB /BitsPerComponent 8", make_rgb(230, 220, 20));
+        write_bytes(pdf_path, b.build(1));
+
+        std::vector<PdfImageDescriptor> list;
+        assert(provider.list_images(pdf_path, list, 64));
+        assert(list.size() == 1);
+        const auto& m = list[0];
+        assert(is_pdf_mosaic_id(m.obj_num));
+        assert(m.page == 1 && m.width == 128 && m.height == 96);
+        assert(m.filter == "Mosaic" && PdfImageProvider::supports_streaming(m));
+
+        // Virtual path round-trip for mosaic IDs
+        const std::string vpath = make_virtual_pdf_path(pdf_path, m.page, m.obj_num, m.ext);
+        assert(vpath.find("p0001_mosaic01.png") != std::string::npos);
+        const auto vp = parse_virtual_image_path(vpath);
+        assert(vp.is_virtual && vp.kind == ContainerKind::Pdf && vp.page == 1 && vp.obj_num == m.obj_num);
+
+        // Full decode checks exact quadrant layout (top-down RGB)
+        auto dec = provider.decode_image(pdf_path, m.obj_num, 0, 0);
+        assert(dec && dec.width == 128 && dec.height == 96);
+        auto px_at = [&](int x, int y) {
+            return &dec.rgb[(static_cast<size_t>(y) * dec.width + x) * 3];
+        };
+        assert(px_at(16, 16)[0] > 200 && px_at(16, 16)[1] < 50);   // TL = Red
+        assert(px_at(96, 16)[1] > 200 && px_at(96, 16)[0] < 50);   // TR = Green
+        assert(px_at(16, 72)[2] > 200 && px_at(16, 72)[0] < 50);   // BL = Blue
+        assert(px_at(96, 72)[0] > 200 && px_at(96, 72)[1] > 200 && px_at(96, 72)[2] < 50); // BR = Yellow
+
+        // Downscaled thumbnail decode
+        auto thumb = provider.decode_image(pdf_path, m.obj_num, 64, 48);
+        assert(thumb && thumb.width == 64 && thumb.height == 48);
+        assert(thumb.rgb[(8 * 64 + 8) * 3 + 0] > 200);
+
+        // Streaming rows (TileManager path)
+        int sw = 0, sh = 0, rows_seen = 0;
+        assert(provider.stream_image_rows(pdf_path, m.obj_num, sw, sh, [&](int y, const uint8_t* row) {
+            ++rows_seen;
+            if (y == 16) assert(row[16 * 3 + 0] > 200 && row[96 * 3 + 1] > 200);
+            if (y == 72) assert(row[16 * 3 + 2] > 200 && row[96 * 3 + 0] > 200);
+            return true;
+        }));
+        assert(sw == 128 && sh == 96 && rows_seen == 96);
+
+        // Deterministic hash + extract to PNG
+        std::string h1, h2;
+        assert(provider.compute_image_hash(pdf_path, m.obj_num, h1));
+        assert(provider.compute_image_hash(pdf_path, m.obj_num, h2));
+        assert(!h1.empty() && h1 == h2);
+        auto ext = provider.extract_image(pdf_path, m.obj_num);
+        assert(ext && ext.ext == "png" && ext.width == 128 && ext.height == 96);
+
+        // Cold decode on a copy (PdfIndexCache cold, no prior list_images call)
+        const std::string cold_copy = normalize_path(base + "/mosaic_2x2_cold.pdf");
+        fs::copy_file(pdf_path, cold_copy);
+        PdfImageDescriptor cold_desc;
+        assert(provider.probe_image(cold_copy, m.obj_num, cold_desc));
+        assert(cold_desc.width == 128 && cold_desc.height == 96);
+        auto cold_dec = provider.decode_image(cold_copy, m.obj_num, 64, 48);
+        assert(cold_dec && cold_dec.width == 64 && cold_dec.height == 48);
+    }
+
+    // 2. Spaced 2x2 photo contact sheet (30pt gaps, 8-bit RGB) must NOT be merged into a mosaic
+    {
+        const std::string sheet_pdf = normalize_path(base + "/contact_sheet.pdf");
+        std::vector<uint8_t> px(64 * 64 * 3, 120);
+        const std::string content_str =
+            "q 64 0 0 64 10 120 cm /Im1 Do Q\n"
+            "q 64 0 0 64 110 120 cm /Im2 Do Q\n"
+            "q 64 0 0 64 10 20 cm /Im3 Do Q\n"
+            "q 64 0 0 64 110 20 cm /Im4 Do Q\n";
+        std::vector<uint8_t> content(content_str.begin(), content_str.end());
+
+        SimplePdfBuilder b;
+        b.add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        b.add_obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add_obj(3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R "
+            "/Resources << /XObject << /Im1 5 0 R /Im2 6 0 R /Im3 7 0 R /Im4 8 0 R >> >> >>");
+        b.add_stream_obj(4, "", content);
+        for (int obj = 5; obj <= 8; ++obj) {
+            b.add_stream_obj(obj, "/Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8", px);
+        }
+        write_bytes(sheet_pdf, b.build(1));
+
+        std::vector<PdfImageDescriptor> list;
+        assert(provider.list_images(sheet_pdf, list, 64));
+        assert(list.size() == 4);
+        for (const auto& d : list) {
+            assert(!is_pdf_mosaic_id(d.obj_num));
+        }
+    }
+
+    std::cout << "[PASS] PDF strip/2D mosaic reassembly + contact sheet preservation + cold decode\n";
+}
+
 } // namespace
 
 int main() {
@@ -1301,6 +1427,7 @@ int main() {
     test_synthetic_pdf_features(base);
     test_encrypted_pdfs(base);
     test_streaming_large_ccitt_and_jbig2(base);
+    test_pdf_mosaic_reassembly(base);
     test_end_to_end_scanner_db_dedup_gc(base);
 
     fs::remove_all(base);

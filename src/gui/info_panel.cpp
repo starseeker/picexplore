@@ -203,7 +203,11 @@ std::string InfoPanel::format_exif_summary(const std::string& filepath) {
             prefix << "=== Embedded PDF Image ===\n";
             prefix << "Source PDF: " << vp.container_path << "\n";
             prefix << "Page: " << vp.page << "\n";
-            prefix << "Object ID: " << vp.obj_num << "\n";
+            if (is_pdf_mosaic_id(vp.obj_num)) {
+                prefix << "Mosaic Group: " << (pdf_mosaic_group(vp.obj_num) + 1) << " (reassembled page scan)\n";
+            } else {
+                prefix << "Object ID: " << vp.obj_num << "\n";
+            }
 
             PdfImageDescriptor desc;
             if (default_pdf_image_provider().probe_image(vp.container_path, vp.obj_num, desc)) {

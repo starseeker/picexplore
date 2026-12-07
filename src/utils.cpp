@@ -405,8 +405,15 @@ std::string make_virtual_pdf_path(const std::string& pdf_path, int page, int obj
     }
     if (clean_ext.empty()) clean_ext = "png";
     char leaf[96];
-    snprintf(leaf, sizeof(leaf), "/p%04d_obj%04d.%s",
-             std::max(0, page), std::max(0, obj_num), clean_ext.c_str());
+    if (is_pdf_mosaic_id(obj_num)) {
+        const int mp = pdf_mosaic_page(obj_num);
+        const int mg = pdf_mosaic_group(obj_num) + 1;
+        snprintf(leaf, sizeof(leaf), "/p%04d_mosaic%02d.%s",
+                 std::max(1, page > 0 ? page : mp), mg, clean_ext.c_str());
+    } else {
+        snprintf(leaf, sizeof(leaf), "/p%04d_obj%04d.%s",
+                 std::max(0, page), std::max(0, obj_num), clean_ext.c_str());
+    }
     return base + leaf;
 }
 
@@ -442,19 +449,24 @@ VirtualImagePath parse_virtual_image_path(const std::string& filepath) {
                     ++pos;
                     ++page_digits;
                 }
-                if (page_digits > 0 && page_digits <= 8 && pos + 4 < leaf.size() &&
-                    leaf.compare(pos, 4, "_obj") == 0) {
-                    pos += 4;
-                    int obj_num = 0;
-                    size_t obj_digits = 0;
+                const bool is_obj = (page_digits > 0 && page_digits <= 8 && pos + 4 < leaf.size() &&
+                                     leaf.compare(pos, 4, "_obj") == 0);
+                const bool is_mosaic = (!is_obj && page_digits > 0 && page_digits <= 8 && pos + 7 < leaf.size() &&
+                                        leaf.compare(pos, 7, "_mosaic") == 0);
+                if (is_obj || is_mosaic) {
+                    pos += is_obj ? 4 : 7;
+                    int id_val = 0;
+                    size_t id_digits = 0;
                     while (pos < leaf.size() && std::isdigit(static_cast<unsigned char>(leaf[pos]))) {
-                        if (obj_digits > 9) break;
-                        obj_num = obj_num * 10 + (leaf[pos] - '0');
+                        if (id_digits > 9) break;
+                        id_val = id_val * 10 + (leaf[pos] - '0');
                         ++pos;
-                        ++obj_digits;
+                        ++id_digits;
                     }
-                    if (obj_digits > 0 && obj_digits <= 9 && obj_num > 0 &&
-                        pos < leaf.size() && leaf[pos] == '.') {
+                    const bool valid_id = is_obj
+                        ? (id_digits > 0 && id_digits <= 9 && id_val > 0)
+                        : (id_digits > 0 && id_digits <= 4 && id_val >= 1 && id_val <= 64 && page > 0);
+                    if (valid_id && pos < leaf.size() && leaf[pos] == '.') {
                         std::string_view ext = leaf.substr(pos + 1);
                         if (!ext.empty() && ext.size() <= 8) {
                             bool alnum = true;
@@ -469,7 +481,7 @@ VirtualImagePath parse_virtual_image_path(const std::string& filepath) {
                                 out.kind = ContainerKind::Pdf;
                                 out.container_path.assign(parent.data(), parent.size());
                                 out.page = page;
-                                out.obj_num = obj_num;
+                                out.obj_num = is_obj ? id_val : make_pdf_mosaic_id(page, id_val - 1);
                                 out.ext = std::move(lower_ext);
                                 return out;
                             }

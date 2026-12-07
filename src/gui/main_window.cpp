@@ -873,7 +873,9 @@ void MainWindow::open_in_external_editor(const std::string& command_str, const s
             }
             bytes = std::move(extracted.bytes);
             ext = extracted.ext;
-            default_leaf = "p" + std::to_string(vp.page) + "_obj" + std::to_string(vp.obj_num) + "." + ext;
+            default_leaf = is_pdf_mosaic_id(vp.obj_num)
+                ? ("p" + std::to_string(vp.page) + "_mosaic" + std::to_string(pdf_mosaic_group(vp.obj_num) + 1) + "." + ext)
+                : ("p" + std::to_string(vp.page) + "_obj" + std::to_string(vp.obj_num) + "." + ext);
         } else {
             if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes) || bytes.empty()) {
                 fl_alert("Could not extract embedded image from %s", vp.container_path.c_str());
@@ -930,8 +932,11 @@ void MainWindow::extract_pdf_image_dialog(const std::string& virtual_path) {
         bytes = std::move(extracted.bytes);
         ext = extracted.ext;
         std::string stem = fs::path(vp.container_path).stem().string();
+        const std::string tag = is_pdf_mosaic_id(vp.obj_num)
+            ? ("_mosaic" + std::to_string(pdf_mosaic_group(vp.obj_num) + 1))
+            : ("_obj" + std::to_string(vp.obj_num));
         default_path = fs::path(vp.container_path).parent_path() /
-            (stem + "_p" + std::to_string(vp.page) + "_obj" + std::to_string(vp.obj_num) + "." + ext);
+            (stem + "_p" + std::to_string(vp.page) + tag + "." + ext);
     } else {
         if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes) || bytes.empty()) {
             fl_alert("Could not extract embedded image from %s", vp.container_path.c_str());

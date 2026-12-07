@@ -9,16 +9,24 @@
 
 struct PdfImageDescriptor {
     int page = 0;            // 1-based page number of first occurrence
-    int obj_num = 0;         // PDF indirect object number
+    int obj_num = 0;         // PDF indirect object number (>0) or negative mosaic ID (<0)
     int width = 0;
     int height = 0;
     int bits_per_component = 8;
     uint64_t encoded_size = 0; // Compressed stream byte length inside PDF
-    std::string filter;      // Primary codec filter (e.g. "DCTDecode", "FlateDecode", "CCITTFaxDecode", "JPXDecode")
+    std::string filter;      // Primary codec filter (e.g. "DCTDecode", "FlateDecode", "CCITTFaxDecode", "JPXDecode", "Mosaic")
     std::string colorspace;  // e.g. "DeviceRGB", "DeviceGray", "DeviceCMYK", "Indexed", "ICCBased"
     std::string ext;         // Preferred virtual extension ("jpg", "jp2", "png")
     bool has_smask = false;
 };
+
+// Negative obj_num encodes a reassembled PDF strip/tile mosaic for a 1-based page and 0-based group.
+inline constexpr bool is_pdf_mosaic_id(int obj_num) { return obj_num < 0; }
+inline constexpr int make_pdf_mosaic_id(int page, int group_idx) {
+    return -(((page > 0 ? page : 1) << 6) | (group_idx & 63));
+}
+inline constexpr int pdf_mosaic_page(int obj_num) { return (-obj_num) >> 6; }
+inline constexpr int pdf_mosaic_group(int obj_num) { return (-obj_num) & 63; }
 
 struct PdfDecodedImage {
     std::vector<uint8_t> rgb;
@@ -103,6 +111,7 @@ public:
 #ifdef PICEXPLORE_HAVE_JBIG2
                desc.filter == "JBIG2Decode" ||
 #endif
+               desc.filter == "Mosaic" ||
                desc.filter == "Raw";
     }
 };
