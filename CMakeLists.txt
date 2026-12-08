@@ -163,10 +163,13 @@ add_library(picexplore_core STATIC
     src/archive_image_reader.cpp
     src/database.cpp
     src/djvu_image_reader.cpp
+    src/file_discovery.cpp
+    src/image_codecs.cpp
     src/lok_bridge.cpp
     src/pdf_image_reader.cpp
     src/sift_feature.cpp
     src/utils.cpp
+    src/virtual_paths.cpp
     src/gui/app_settings.cpp
     ${PICEXPLORE_PLATFORM_CORE_SOURCES}
 )
