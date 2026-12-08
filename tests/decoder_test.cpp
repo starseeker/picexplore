@@ -720,6 +720,52 @@ int main() {
         auto sd_mem = decode_image_memory(reinterpret_cast<const uint8_t*>(svg_xml.data()),
                                           svg_xml.size(), "svg", 400, 400);
         assert(sd_mem && sd_mem.width == 400 && sd_mem.height == 200);
+
+        // NanoSVG CVE & GitHub security regression PoCs (must not crash, hang, OOB, or UB)
+        const std::vector<std::string> malicious_svgs = {
+            // CVE-2019-1000032 / CVE-2019-1010258 (#136): long % sequence & huge float in rgb()
+            "<svg width=\"16\" height=\"16\"><circle cx=\"8\" cy=\"8\" r=\"8\" fill=\"rgb(0%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%)\"/></svg>",
+            "<svg width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"rgb(1e38%, -50%, 999%)\"/></svg>",
+            // #288 / #295 / #300: style body without trailing ';' (1-byte heap OOB read)
+            "<svg width=\"16\" height=\"16\"><style>.285713{ fill:#f00</style><path class=\"285713\" d=\"M0 0 L16 0 L16 16 Z\"/></svg>",
+            "<style>.285713{ <path class=\"285713>",
+            // #296: CSS class self-reference unbounded recursion / stack overflow
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><style>.a{class:a;}</style><rect class=\"a\" width=\"16\" height=\"16\"/></svg>",
+            // #290: stroke-dasharray DoS hang with huge coordinate
+            "<svg width=\"16\" height=\"16\"><polyline points=\"0,0 99999999,0\" fill=\"none\" stroke=\"#000\" stroke-width=\"1\" stroke-dasharray=\"2 1\"/></svg>",
+            // CVE-2026-88367: huge stroke-width in nsvg__curveDivs
+            "<svg width=\"16\" height=\"16\"><line x1=\"0\" y1=\"0\" x2=\"16\" y2=\"16\" stroke=\"#000\" stroke-width=\"1e30\"/></svg>",
+            // CVE-2026-88368 (#292): huge coordinates causing fixed-point overflow in nsvg__addActive
+            "<svg width=\"16\" height=\"16\"><polygon points=\"0,0 1e20,1e20 0,1e20\" fill=\"#f00\"/></svg>",
+            // #183 / #294 / #285: huge/Inf radii in nsvg__pathArcTo
+            "<svg width=\"20\" height=\"20\"><path d=\"M0,0 A8,1e38 0 1,1 0,0.2 Z\" fill=\"#0f0\"/></svg>",
+            // #187 / #303: incomplete transform args & singular matrix inverse
+            "<svg width=\"20\" height=\"20\"><rect transform=\"scale() translate() rotate(45,10) matrix(1,2) scale(0,0)\" width=\"10\" height=\"10\" fill=\"#00f\"/></svg>",
+            // #161: path starting with coordinates without M command
+            "<svg width=\"20\" height=\"20\"><path d=\"284 123.59 -89.648 124.55 C-90 125 -139 113 -149 131 z\"/></svg>",
+            // Empty xlink:href="" gradient + 0-stop gradient
+            "<svg width=\"20\" height=\"20\"><defs><linearGradient id=\"g\" xlink:href=\"\"/></defs><rect width=\"20\" height=\"20\" fill=\"url(#g)\"/></svg>",
+        };
+        auto t0 = std::chrono::steady_clock::now();
+        for (const auto& s : malicious_svgs) {
+            (void)probe_image_memory(reinterpret_cast<const uint8_t*>(s.data()), s.size(), "svg");
+            (void)decode_image_memory(reinterpret_cast<const uint8_t*>(s.data()), s.size(), "svg", 32, 32);
+        }
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        assert(elapsed_ms < 2000); // Must not hang on #290 dasharray DoS!
+
+        // #304: <mask> contents must NOT be painted as visible shapes over real content
+        const std::string mask_svg =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\">"
+            "<rect x=\"0\" y=\"0\" width=\"20\" height=\"20\" fill=\"#0000ff\"/>"
+            "<mask id=\"m\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"20\" fill=\"#ff0000\"/></mask>"
+            "</svg>";
+        auto md = decode_image_memory(reinterpret_cast<const uint8_t*>(mask_svg.data()),
+                                      mask_svg.size(), "svg");
+        assert(md && md.width == 20 && md.height == 20);
+        const size_t mid = (10 * 20 + 10) * 3;
+        assert(md.rgb[mid + 2] > 200 && md.rgb[mid + 0] < 30); // Must remain blue, not masked red!
     }
     // Multi-page TIFF expansion + reduced-resolution IFD skipping + distinct page hashes
     {

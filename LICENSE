@@ -334,7 +334,7 @@ SOFTWARE.
 
 
 ------------------------------------------------------------------------------
-12. NanoSVG (third_party/nanosvg)
+12. NanoSVG (third_party/nanosvg — locally hardened for security/UB/DoS fixes)
     License: zlib License
     Copyright (c) 2013-14 Mikko Mononen memon@inside.org
 ------------------------------------------------------------------------------

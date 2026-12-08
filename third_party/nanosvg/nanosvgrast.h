@@ -1,6 +1,12 @@
 /*
  * Copyright (c) 2013-14 Mikko Mononen memon@inside.org
  *
+ * Local modifications (picexplore): Security & robustness hardening for
+ * CVE-2026-88367 (nsvg__curveDivs), CVE-2026-88368/#292 (nsvg__addActive
+ * fixed-point overflow), #134/#240 (nsvg__initPaint), #135 (nsvg__roundJoin),
+ * #253 (rasterizer bounds/NULL checks), #280 (C++ NaN clamp), and #290
+ * (stroke-dasharray DoS hang).
+ *
  * This software is provided 'as-is', without any express or implied
  * warranty.  In no event will the authors be held liable for any damages
  * arising from the use of this software.
@@ -226,6 +232,7 @@ static unsigned char* nsvg__alloc(NSVGrasterizer* r, int size)
 	if (size > NSVG__MEMPAGE_SIZE) return NULL;
 	if (r->curpage == NULL || r->curpage->size+size > NSVG__MEMPAGE_SIZE) {
 		r->curpage = nsvg__nextPage(r, r->curpage);
+		if (r->curpage == NULL) return NULL;
 	}
 	buf = &r->curpage->mem[r->curpage->size];
 	r->curpage->size += size;
@@ -291,14 +298,18 @@ static void nsvg__addEdge(NSVGrasterizer* r, float x0, float y0, float x1, float
 {
 	NSVGedge* e;
 
-	// Skip horizontal edges
-	if (y0 == y1)
+	// Reject non-finite coordinates and skip horizontal edges
+	if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || y0 == y1)
+		return;
+	if (r->nedges >= 2000000)
 		return;
 
 	if (r->nedges+1 > r->cedges) {
-		r->cedges = r->cedges > 0 ? r->cedges * 2 : 64;
-		r->edges = (NSVGedge*)realloc(r->edges, sizeof(NSVGedge) * r->cedges);
-		if (r->edges == NULL) return;
+		int newCap = r->cedges > 0 ? r->cedges * 2 : 64;
+		NSVGedge* newEdges = (NSVGedge*)realloc(r->edges, sizeof(NSVGedge) * (size_t)newCap);
+		if (newEdges == NULL) return;
+		r->edges = newEdges;
+		r->cedges = newCap;
 	}
 
 	e = &r->edges[r->nedges];
@@ -377,10 +388,11 @@ static void nsvg__flattenShape(NSVGrasterizer* r, NSVGshape* shape, float scale)
 	NSVGpath* path;
 
 	for (path = shape->paths; path != NULL; path = path->next) {
+		if (path->npts < 4 || path->pts == NULL) continue;
 		r->npoints = 0;
 		// Flatten path
 		nsvg__addPathPoint(r, path->pts[0]*scale, path->pts[1]*scale, 0);
-		for (i = 0; i < path->npts-1; i += 3) {
+		for (i = 0; i + 3 < path->npts; i += 3) {
 			float* p = &path->pts[i*2];
 			nsvg__flattenCubicBez(r, p[0]*scale,p[1]*scale, p[2]*scale,p[3]*scale, p[4]*scale,p[5]*scale, p[6]*scale,p[7]*scale, 0, 0);
 		}
@@ -556,7 +568,8 @@ static void nsvg__roundJoin(NSVGrasterizer* r, NSVGpoint* left, NSVGpoint* right
 	float da = a1 - a0;
 	float lx, ly, rx, ry;
 
-	if (da < NSVG_PI) da += NSVG_PI*2;
+	if (!isfinite(da)) return;
+	if (da < -NSVG_PI) da += NSVG_PI*2;
 	if (da > NSVG_PI) da -= NSVG_PI*2;
 
 	n = (int)ceilf((nsvg__absf(da) / NSVG_PI) * (float)ncap);
@@ -601,18 +614,31 @@ static void nsvg__straightJoin(NSVGrasterizer* r, NSVGpoint* left, NSVGpoint* ri
 
 static int nsvg__curveDivs(float r, float arc, float tol)
 {
-	float da = acosf(r / (r + tol)) * 2.0f;
-	int divs = (int)ceilf(arc / da);
-	if (divs < 2) divs = 2;
-	return divs;
+	// CVE-2026-88367: Guard against huge/non-finite radius or tiny da causing int overflow / DoS.
+	double ratio, da, divs;
+	if (!isfinite(r) || !isfinite(arc) || !isfinite(tol) || r <= 0.0f || arc <= 0.0f || tol <= 0.0f)
+		return 2;
+	ratio = (double)r / ((double)r + (double)tol);
+	if (ratio >= 1.0) return 1024;
+	if (ratio < -1.0) ratio = -1.0;
+	da = acos(ratio) * 2.0;
+	if (!isfinite(da) || da <= 1e-6) return 1024;
+	divs = ceil((double)arc / da);
+	if (!isfinite(divs) || divs < 2.0) return 2;
+	if (divs > 1024.0) return 1024;
+	return (int)divs;
 }
 
 static void nsvg__expandStroke(NSVGrasterizer* r, NSVGpoint* points, int npoints, int closed, int lineJoin, int lineCap, float lineWidth)
 {
-	int ncap = nsvg__curveDivs(lineWidth*0.5f, NSVG_PI, r->tessTol);	// Calculate divisions per half circle.
+	int ncap;
 	NSVGpoint left = {0,0,0,0,0,0,0,0}, right = {0,0,0,0,0,0,0,0}, firstLeft = {0,0,0,0,0,0,0,0}, firstRight = {0,0,0,0,0,0,0,0};
 	NSVGpoint* p0, *p1;
 	int j, s, e;
+
+	if (npoints < 2 || !isfinite(lineWidth) || lineWidth <= 0.0f)
+		return;
+	ncap = nsvg__curveDivs(lineWidth*0.5f, NSVG_PI, r->tessTol);	// Calculate divisions per half circle.
 
 	// Build stroke edges
 	if (closed) {
@@ -746,10 +772,11 @@ static void nsvg__flattenShapeStroke(NSVGrasterizer* r, NSVGshape* shape, float 
 	float lineWidth = shape->strokeWidth * scale;
 
 	for (path = shape->paths; path != NULL; path = path->next) {
+		if (path->npts < 4 || path->pts == NULL) continue;
 		// Flatten path
 		r->npoints = 0;
 		nsvg__addPathPoint(r, path->pts[0]*scale, path->pts[1]*scale, NSVG_PT_CORNER);
-		for (i = 0; i < path->npts-1; i += 3) {
+		for (i = 0; i + 3 < path->npts; i += 3) {
 			float* p = &path->pts[i*2];
 			nsvg__flattenCubicBez(r, p[0]*scale,p[1]*scale, p[2]*scale,p[3]*scale, p[4]*scale,p[5]*scale, p[6]*scale,p[7]*scale, 0, NSVG_PT_CORNER);
 		}
@@ -763,6 +790,7 @@ static void nsvg__flattenShapeStroke(NSVGrasterizer* r, NSVGshape* shape, float 
 		p1 = &r->points[0];
 		if (nsvg__ptEquals(p0->x,p0->y, p1->x,p1->y, r->distTol)) {
 			r->npoints--;
+			if (r->npoints < 2) continue;
 			p0 = &r->points[r->npoints-1];
 			closed = 1;
 		}
@@ -771,44 +799,72 @@ static void nsvg__flattenShapeStroke(NSVGrasterizer* r, NSVGshape* shape, float 
 			int idash = 0, dashState = 1;
 			float totalDist = 0, dashLen, allDashLen, dashOffset;
 			NSVGpoint cur;
+			int dashGuard = 0;
+			int dashIters = 0;
+			const int maxDashIters = 16384;
+
+			// Figure out dash offset first; fall back to solid stroke if degenerate.
+			allDashLen = 0;
+			for (j = 0; j < shape->strokeDashCount; j++)
+				allDashLen += shape->strokeDashArray[j];
+			if (shape->strokeDashCount & 1)
+				allDashLen *= 2.0f;
+
+			if (!isfinite(allDashLen) || allDashLen <= 1e-6f || !isfinite(scale) || scale <= 0.0f) {
+				nsvg__prepareStroke(r, miterLimit, lineJoin);
+				nsvg__expandStroke(r, r->points, r->npoints, closed, lineJoin, lineCap, lineWidth);
+				continue;
+			}
 
 			if (closed)
 				nsvg__appendPathPoint(r, r->points[0]);
 
 			// Duplicate points -> points2.
 			nsvg__duplicatePoints(r);
+			if (r->npoints2 < 2 || r->points2 == NULL) continue;
 
 			r->npoints = 0;
- 			cur = r->points2[0];
+			cur = r->points2[0];
 			nsvg__appendPathPoint(r, cur);
 
-			// Figure out dash offset.
-			allDashLen = 0;
-			for (j = 0; j < shape->strokeDashCount; j++)
-				allDashLen += shape->strokeDashArray[j];
-			if (shape->strokeDashCount & 1)
-				allDashLen *= 2.0f;
 			// Find location inside pattern
 			dashOffset = fmodf(shape->strokeDashOffset, allDashLen);
+			if (!isfinite(dashOffset)) dashOffset = 0.0f;
 			if (dashOffset < 0.0f)
 				dashOffset += allDashLen;
 
-			while (dashOffset > shape->strokeDashArray[idash]) {
+			while (dashOffset > shape->strokeDashArray[idash] && dashGuard++ < shape->strokeDashCount * 2) {
 				dashOffset -= shape->strokeDashArray[idash];
 				idash = (idash + 1) % shape->strokeDashCount;
 			}
 			dashLen = (shape->strokeDashArray[idash] - dashOffset) * scale;
+			if (!isfinite(dashLen) || dashLen < 0.0f) dashLen = 0.0f;
 
 			for (j = 1; j < r->npoints2; ) {
 				float dx = r->points2[j].x - cur.x;
 				float dy = r->points2[j].y - cur.y;
 				float dist = sqrtf(dx*dx + dy*dy);
 
+				if (!isfinite(dist) || dist <= 0.0f) {
+					cur = r->points2[j];
+					j++;
+					continue;
+				}
+				// #290: Guard against CPU exhaustion DoS on huge coordinates / tiny dash periods.
+				if (dashIters >= maxDashIters || dist > allDashLen * scale * 2048.0f) {
+					cur = r->points2[j];
+					nsvg__appendPathPoint(r, cur);
+					totalDist = 0.0f;
+					j++;
+					continue;
+				}
+
 				if ((totalDist + dist) > dashLen) {
 					// Calculate intermediate point
 					float d = (dashLen - totalDist) / dist;
 					float x = cur.x + dx * d;
 					float y = cur.y + dy * d;
+					dashIters++;
 					nsvg__addPathPoint(r, x, y, NSVG_PT_CORNER);
 
 					// Stroke
@@ -820,6 +876,7 @@ static void nsvg__flattenShapeStroke(NSVGrasterizer* r, NSVGshape* shape, float 
 					dashState = !dashState;
 					idash = (idash+1) % shape->strokeDashCount;
 					dashLen = shape->strokeDashArray[idash] * scale;
+					if (!isfinite(dashLen) || dashLen < 0.0f) dashLen = 0.0f;
 					// Restart
 					cur.x = x;
 					cur.y = y;
@@ -859,7 +916,29 @@ static int nsvg__cmpEdge(const void *p, const void *q)
 
 static NSVGactiveEdge* nsvg__addActive(NSVGrasterizer* r, NSVGedge* e, float startPoint)
 {
-	 NSVGactiveEdge* z;
+	NSVGactiveEdge* z;
+	double dy, dxdy, fdx, fx;
+	const double kMaxFix = 268435456.0; // 2^28: safe well inside 32-bit int even after scanline stepping
+
+	if (!isfinite(e->x0) || !isfinite(e->y0) || !isfinite(e->x1) || !isfinite(e->y1))
+		return NULL;
+	dy = (double)e->y1 - (double)e->y0;
+	if (!(dy > 0.0))
+		return NULL;
+	dxdy = ((double)e->x1 - (double)e->x0) / dy;
+	if (!isfinite(dxdy))
+		return NULL;
+
+	// CVE-2026-88368 (#292): Clamp fixed-point edge coordinates/slopes before int conversion.
+	fdx = (double)NSVG__FIX * dxdy;
+	if (!isfinite(fdx)) return NULL;
+	if (fdx < -kMaxFix) fdx = -kMaxFix;
+	if (fdx > kMaxFix) fdx = kMaxFix;
+
+	fx = (double)NSVG__FIX * ((double)e->x0 + dxdy * ((double)startPoint - (double)e->y0));
+	if (!isfinite(fx)) return NULL;
+	if (fx < -kMaxFix) fx = -kMaxFix;
+	if (fx > kMaxFix) fx = kMaxFix;
 
 	if (r->freelist != NULL) {
 		// Restore from freelist.
@@ -871,15 +950,11 @@ static NSVGactiveEdge* nsvg__addActive(NSVGrasterizer* r, NSVGedge* e, float sta
 		if (z == NULL) return NULL;
 	}
 
-	float dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
-//	STBTT_assert(e->y0 <= start_point);
-	// round dx down to avoid going too far
-	if (dxdy < 0)
-		z->dx = (int)(-nsvg__roundf(NSVG__FIX * -dxdy));
+	if (fdx < 0.0)
+		z->dx = -(int)floor(-fdx + 0.5);
 	else
-		z->dx = (int)nsvg__roundf(NSVG__FIX * dxdy);
-	z->x = (int)nsvg__roundf(NSVG__FIX * (e->x0 + dxdy * (startPoint - e->y0)));
-//	z->x -= off_x * FIX;
+		z->dx = (int)floor(fdx + 0.5);
+	z->x = (fx >= 0.0) ? (int)floor(fx + 0.5) : (int)ceil(fx - 0.5);
 	z->ey = e->y1;
 	z->next = 0;
 	z->dir = e->dir;
@@ -895,14 +970,17 @@ static void nsvg__freeActive(NSVGrasterizer* r, NSVGactiveEdge* z)
 
 static void nsvg__fillScanline(unsigned char* scanline, int len, int x0, int x1, int maxWeight, int* xmin, int* xmax)
 {
-	int i = x0 >> NSVG__FIXSHIFT;
-	int j = x1 >> NSVG__FIXSHIFT;
+	int i, j;
+	if (len <= 0 || x0 >= x1) return;
+	i = x0 >> NSVG__FIXSHIFT;
+	j = x1 >> NSVG__FIXSHIFT;
 	if (i < *xmin) *xmin = i;
 	if (j > *xmax) *xmax = j;
 	if (i < len && j >= 0) {
 		if (i == j) {
 			// x0,x1 are the same pixel, so compute combined coverage
-			scanline[i] = (unsigned char)(scanline[i] + ((x1 - x0) * maxWeight >> NSVG__FIXSHIFT));
+			if (i >= 0 && i < len)
+				scanline[i] = (unsigned char)(scanline[i] + (((x1 - x0) * maxWeight) >> NSVG__FIXSHIFT));
 		} else {
 			if (i >= 0) // add antialiasing for x0
 				scanline[i] = (unsigned char)(scanline[i] + (((NSVG__FIX - (x0 & NSVG__FIXMASK)) * maxWeight) >> NSVG__FIXSHIFT));
@@ -958,9 +1036,9 @@ static void nsvg__fillActiveEdges(unsigned char* scanline, int len, NSVGactiveEd
 }
 
 static float nsvg__clampf(float a, float mn, float mx) {
-	if (isnan(a))
+	if (!(a >= mn))
 		return mn;
-	return a < mn ? mn : (a > mx ? mx : a);
+	return a > mx ? mx : a;
 }
 
 static unsigned int nsvg__RGBA(unsigned char r, unsigned char g, unsigned char b, unsigned char a)
@@ -1147,7 +1225,10 @@ static void nsvg__rasterizeSortedEdges(NSVGrasterizer *r, float tx, float ty, fl
 //					NSVG__assert(z->valid);
 					nsvg__freeActive(r, z);
 				} else {
-					z->x += z->dx; // advance to position for current scanline
+					long long nx = (long long)z->x + (long long)z->dx;
+					if (nx < -536870912LL) nx = -536870912LL;
+					if (nx > 536870912LL) nx = 536870912LL;
+					z->x = (int)nx; // advance to position for current scanline without signed overflow
 					step = &((*step)->next); // advance through list
 				}
 			}
@@ -1219,9 +1300,10 @@ static void nsvg__unpremultiplyAlpha(unsigned char* image, int w, int h, int str
 		for (x = 0; x < w; x++) {
 			int r = row[0], g = row[1], b = row[2], a = row[3];
 			if (a != 0) {
-				row[0] = (unsigned char)(r*255/a);
-				row[1] = (unsigned char)(g*255/a);
-				row[2] = (unsigned char)(b*255/a);
+				int ur = r*255/a, ug = g*255/a, ub = b*255/a;
+				row[0] = (unsigned char)(ur > 255 ? 255 : ur);
+				row[1] = (unsigned char)(ug > 255 ? 255 : ug);
+				row[2] = (unsigned char)(ub > 255 ? 255 : ub);
 			}
 			row += 4;
 		}
@@ -1282,11 +1364,16 @@ static void nsvg__initPaint(NSVGcachedPaint* cache, NSVGpaint* paint, float opac
 	}
 
 	grad = paint->gradient;
+	if (grad == NULL) {
+		cache->type = NSVG_PAINT_COLOR;
+		cache->colors[0] = 0;
+		return;
+	}
 
 	cache->spread = grad->spread;
 	memcpy(cache->xform, grad->xform, sizeof(float)*6);
 
-	if (grad->nstops == 0) {
+	if (grad->nstops <= 0) {
 		for (i = 0; i < 256; i++)
 			cache->colors[i] = 0;
 	} else if (grad->nstops == 1) {
@@ -1303,6 +1390,10 @@ static void nsvg__initPaint(NSVGcachedPaint* cache, NSVGpaint* paint, float opac
 		ub = nsvg__clampf(grad->stops[grad->nstops-1].offset, ua, 1);
 		ia = (int)(ua * 255.0f);
 		ib = (int)(ub * 255.0f);
+		if (ia < 0) ia = 0;
+		if (ia > 255) ia = 255;
+		if (ib < 0) ib = 0;
+		if (ib > 255) ib = 255;
 		for (i = 0; i < ia; i++) {
 			cache->colors[i] = ca;
 		}
@@ -1314,11 +1405,15 @@ static void nsvg__initPaint(NSVGcachedPaint* cache, NSVGpaint* paint, float opac
 			ub = nsvg__clampf(grad->stops[i+1].offset, 0, 1);
 			ia = (int)(ua * 255.0f);
 			ib = (int)(ub * 255.0f);
+			if (ia < 0) ia = 0;
+			if (ia > 255) ia = 255;
+			if (ib < 0) ib = 0;
+			if (ib > 255) ib = 255;
 			count = ib - ia;
 			if (count <= 0) continue;
 			u = 0;
 			du = 1.0f / (float)count;
-			for (j = 0; j < count; j++) {
+			for (j = 0; j < count && (ia + j) < 256; j++) {
 				cache->colors[ia+j] = nsvg__lerpRGBA(ca,cb,u);
 				u += du;
 			}
@@ -1383,15 +1478,20 @@ void nsvgRasterize(NSVGrasterizer* r,
     int j;
     unsigned char paintOrder;
 
+	if (!r || !image || !dst || w <= 0 || h <= 0 || stride < w * 4 ||
+		!isfinite(scale) || scale <= 0.0f || !isfinite(tx) || !isfinite(ty))
+		return;
+
 	r->bitmap = dst;
 	r->width = w;
 	r->height = h;
 	r->stride = stride;
 
 	if (w > r->cscanline) {
+		unsigned char* newScan = (unsigned char*)realloc(r->scanline, (size_t)w);
+		if (newScan == NULL) return;
+		r->scanline = newScan;
 		r->cscanline = w;
-		r->scanline = (unsigned char*)realloc(r->scanline, w);
-		if (r->scanline == NULL) return;
 	}
 
 	for (i = 0; i < h; i++)
