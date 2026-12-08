@@ -767,6 +767,36 @@ int main() {
         const size_t mid = (10 * 20 + 10) * 3;
         assert(md.rgb[mid + 2] > 200 && md.rgb[mid + 0] < 30); // Must remain blue, not masked red!
     }
+    // stb_image #2070 (top-down negative-height BMP) and stb_image_write #2067 (fwrite/fclose error)
+    {
+        // 8x4 top-down 24-bit BMP (biHeight = -4): top row red, bottom row blue
+        std::vector<uint8_t> td_bmp(54 + 8 * 4 * 3, 0);
+        td_bmp[0] = 'B'; td_bmp[1] = 'M';
+        uint32_t fsz = static_cast<uint32_t>(td_bmp.size());
+        uint32_t off = 54, dib = 40, bw = 8;
+        int32_t bh = -4;
+        uint16_t planes = 1, bpp = 24;
+        std::memcpy(td_bmp.data() + 2, &fsz, 4);
+        std::memcpy(td_bmp.data() + 10, &off, 4);
+        std::memcpy(td_bmp.data() + 14, &dib, 4);
+        std::memcpy(td_bmp.data() + 18, &bw, 4);
+        std::memcpy(td_bmp.data() + 22, &bh, 4);
+        std::memcpy(td_bmp.data() + 26, &planes, 2);
+        std::memcpy(td_bmp.data() + 28, &bpp, 2);
+        for (int x = 0; x < 8; ++x) {
+            td_bmp[54 + x * 3 + 2] = 240;             // row 0 BGR -> Red
+            td_bmp[54 + (3 * 8 + x) * 3 + 0] = 240;   // row 3 BGR -> Blue
+        }
+        auto td = decode_image_memory(td_bmp.data(), td_bmp.size(), "bmp");
+        assert(td && td.width == 8 && td.height == 4);
+        assert(td.rgb[0] == 240 && td.rgb[2] == 0);
+        assert(td.rgb[(3 * 8) * 3 + 2] == 240 && td.rgb[(3 * 8) * 3 + 0] == 0);
+
+        if (fs::exists("/dev/full")) {
+            std::vector<uint8_t> px(16 * 16 * 3, 128);
+            assert(stbi_write_png("/dev/full", 16, 16, 3, px.data(), 16 * 3) == 0);
+        }
+    }
     // Multi-page TIFF expansion + reduced-resolution IFD skipping + distinct page hashes
     {
         const std::string mtif_path = root + "/multi.tif";

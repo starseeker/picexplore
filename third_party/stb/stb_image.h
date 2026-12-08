@@ -2049,6 +2049,7 @@ typedef struct
    int            code_bits;   // number of valid bits
    unsigned char  marker;      // marker seen while filling entropy buffer
    int            nomore;      // flag if we saw a marker so must stop
+   int            pad_bits;    // zero bits appended to code_buffer after the marker (#2068/#2075)
 
    int            progressive;
    int            spec_start;
@@ -2145,6 +2146,7 @@ static void stbi__grow_buffer_unsafe(stbi__jpeg *j)
 {
    do {
       unsigned int b = j->nomore ? 0 : stbi__get8(j->s);
+      if (j->nomore) j->pad_bits += 8;
       if (b == 0xff) {
          int c = stbi__get8(j->s);
          while (c == 0xff) c = stbi__get8(j->s); // consume fill bytes
@@ -2204,9 +2206,9 @@ stbi_inline static int stbi__jpeg_huff_decode(stbi__jpeg *j, stbi__huffman *h)
 
    // convert the huffman code to the symbol id
    c = ((j->code_buffer >> (32 - k)) & stbi__bmask[k]) + h->delta[k];
-   if(c < 0 || c >= 256) // symbol id out of bounds!
-       return -1;
-   STBI_ASSERT((((j->code_buffer) >> (32 - h->size[c])) & stbi__bmask[h->size[c]]) == h->code[c]);
+   if (c < 0 || c >= 256 || h->size[c] == 0 || h->size[c] > 16 ||
+       (((j->code_buffer) >> (32 - h->size[c])) & stbi__bmask[h->size[c]]) != h->code[c])
+      return -1; // #2072: return decode error instead of aborting via STBI_ASSERT on corrupt DHT
 
    // convert the id to a symbol
    j->code_bits -= k;
@@ -3006,6 +3008,7 @@ static void stbi__jpeg_reset(stbi__jpeg *j)
    j->code_bits = 0;
    j->code_buffer = 0;
    j->nomore = 0;
+   j->pad_bits = 0;
    j->img_comp[0].dc_pred = j->img_comp[1].dc_pred = j->img_comp[2].dc_pred = j->img_comp[3].dc_pred = 0;
    j->marker = STBI__MARKER_none;
    j->todo = j->restart_interval ? j->restart_interval : 0x7fffffff;
@@ -3089,8 +3092,10 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
             for (i=0; i < w; ++i) {
                short *data = z->img_comp[n].coeff + 64 * (i + j * z->img_comp[n].coeff_w);
                // if we're out of data, just skip decoding this MCU
-               // progressive coeffs got initialized at setup so this is fine
-               if (!z->nomore) {
+               // progressive coeffs got initialized at setup so this is fine.
+               // seeing the marker is not enough: the bit buffer reads ahead, so it may
+               // still hold the real bits of the last blocks of the scan (#2068/#2075)
+               if (!z->nomore || z->code_bits > z->pad_bits) {
                   if (z->spec_start == 0) {
                      if (!stbi__jpeg_decode_block_prog_dc(z, data, &z->huff_dc[z->img_comp[n].hd], n))
                         return 0;
@@ -5603,8 +5608,8 @@ static void *stbi__bmp_load(stbi__context *s, int *x, int *y, int *comp, int req
    if (stbi__bmp_parse_header(s, &info) == NULL)
       return NULL; // error code already set
 
-   if (s->img_y > STBI_MAX_DIMENSIONS || (int)s->img_y < -STBI_MAX_DIMENSIONS || !s->img_y ||
-       s->img_x > STBI_MAX_DIMENSIONS || s->img_x <= 0) {
+   if ((int)s->img_y > STBI_MAX_DIMENSIONS || (int)s->img_y < -STBI_MAX_DIMENSIONS || !s->img_y ||
+       s->img_x > STBI_MAX_DIMENSIONS || s->img_x == 0) {
       return stbi__errpuc("bad size","Invalid image dimensions (corrupt?)");
    }
 
@@ -7147,9 +7152,13 @@ static int stbi__bmp_info(stbi__context *s, stbi_info_res *res)
       stbi__rewind( s );
       return 0;
    }
+   if ((int)s->img_y == INT_MIN) {
+      stbi__rewind( s );
+      return 0;
+   }
    res->type = STBI_type_bmp;
    res->x = s->img_x;
-   res->y = s->img_y;
+   res->y = abs((int)s->img_y);
    if (info.bpp == 24 && info.ma == 0xff000000)
       res->comp = 3;
    else

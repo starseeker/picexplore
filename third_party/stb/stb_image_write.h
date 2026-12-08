@@ -1409,10 +1409,12 @@ STBIWDEF int stbi_write_png(char const *filename, int x, int y, int comp, const 
 
    f = stbiw__fopen(filename, "wb");
    if (!f) { STBIW_FREE(png); return 0; }
-   fwrite(png, 1, len, f);
-   fclose(f);
-   STBIW_FREE(png);
-   return 1;
+   {
+      size_t written = fwrite(png, 1, (size_t)len, f);
+      int closed = fclose(f);
+      STBIW_FREE(png);
+      return (written == (size_t)len && closed == 0) ? 1 : 0; // #2067: check fwrite/fclose errors
+   }
 }
 #endif
 
