@@ -93,6 +93,9 @@ private:
     InfoPanel*       info_panel_;
     class Fl_Menu_Bar* menubar_;
     class Fl_Menu_Button* breadcrumbs_;
+    class Fl_Input* search_input_;
+    class Fl_Button* clear_filter_button_;
+    class Fl_Choice* format_filter_choice_;
     class Fl_Choice* layout_choice_;
     class Fl_Button* up_button_;
     class Fl_Button* retry_button_;
@@ -120,8 +123,11 @@ private:
         ThumbQuality quality, bool urgent, uint64_t generation = 0, int w = 0, int h = 0, uint64_t revision = 1);
     bool scan_complete_ = false;
 
-    // Directory filter (empty string = no filter = show all)
+    // Directory filter (empty string = no filter = show all) & interactive search/type filter
     std::string directory_filter_;
+    ImageFilter active_filter_;
+    void apply_search_filter();
+    void clear_search_filter();
     void apply_directory_filter(const std::string& dir);
     void reset_directory_filter();
     void navigate_to_parent_directory();

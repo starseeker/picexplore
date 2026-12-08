@@ -65,6 +65,17 @@ struct ImageEntry {
     ScaledImage scaled;
 };
 
+struct ImageFilter {
+    std::string query;           // Whitespace-separated case-insensitive substrings matched against filepath
+    std::string format_category; // Empty = all, or canonical category: JPG, PNG, WEBP, TIFF, PDF, DJVU, JP2, AVIF, JXL, HEIC, GIF, PSD, BMP, RAW, SVG
+    bool duplicates_only = false;
+    bool errors_only = false;
+
+    bool empty() const {
+        return query.empty() && format_category.empty() && !duplicates_only && !errors_only;
+    }
+};
+
 class DatabaseManager;
 
 class ImageStore {
@@ -124,13 +135,16 @@ public:
     // Returns {image_id, aspect_ratio} pairs by value (thread-safe on const snapshots).
     // If dir is empty, returns all images. If deduplicate is true, keeps the first
     // representative per unique non-empty content_hash in current sort order.
-    std::vector<std::pair<size_t,double>> get_filtered_aspects(const std::string& dir, bool deduplicate = false) const;
+    std::vector<std::pair<size_t,double>> get_filtered_aspects(const std::string& dir,
+                                                               bool deduplicate = false,
+                                                               const ImageFilter* filter = nullptr) const;
 
     enum class SortCriteria {
         ALPHABETICAL,
         FILE_SIZE,
         TIMESTAMP,
         PIXEL_AREA,
+        ASPECT_RATIO,
         DUPLICATE_COUNT,
         SIMILARITY_FAST,
         SIMILARITY_ACCURATE

@@ -304,13 +304,68 @@ std::vector<double> ImageStore::get_aspect_ratios() const {
     return ratios;
 }
 
-std::vector<std::pair<size_t,double>> ImageStore::get_filtered_aspects(const std::string& dir, bool deduplicate) const {
+namespace {
+
+std::string to_lower_ascii_str(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return out;
+}
+
+bool matches_format_category(const std::string& filepath, const std::string& cat) {
+    if (cat.empty()) return true;
+    const auto vp = parse_virtual_image_path(filepath);
+    if (cat == "PDF") return vp.is_virtual && vp.kind == ContainerKind::Pdf;
+    if (cat == "DJVU") {
+        if (vp.is_virtual && vp.kind == ContainerKind::Djvu) return true;
+    }
+    const size_t slash = filepath.find_last_of("/\\");
+    const size_t dot = filepath.find_last_of('.');
+    if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return false;
+    const std::string ext = to_lower_ascii_str(std::string_view(filepath).substr(dot + 1));
+    if (cat == "JPG")  return ext == "jpg" || ext == "jpeg";
+    if (cat == "PNG")  return ext == "png";
+    if (cat == "WEBP") return ext == "webp";
+    if (cat == "TIFF") return ext == "tif" || ext == "tiff";
+    if (cat == "DJVU") return ext == "djvu" || ext == "djv";
+    if (cat == "JP2")  return ext == "jp2" || ext == "j2k" || ext == "j2c" || ext == "jpx";
+    if (cat == "AVIF") return ext == "avif";
+    if (cat == "JXL")  return ext == "jxl";
+    if (cat == "HEIC") return ext == "heic" || ext == "heif" || ext == "hif";
+    if (cat == "GIF")  return ext == "gif";
+    if (cat == "PSD")  return ext == "psd";
+    if (cat == "BMP")  return ext == "bmp" || ext == "tga" || ext == "ppm" || ext == "pgm" || ext == "pnm" || ext == "hdr";
+    if (cat == "RAW")  return ext == "dng" || ext == "cr2" || ext == "cr3" || ext == "nef" || ext == "arw" ||
+                              ext == "orf" || ext == "rw2" || ext == "pef" || ext == "srw" || ext == "raf";
+    if (cat == "SVG")  return ext == "svg";
+    return false;
+}
+
+} // namespace
+
+std::vector<std::pair<size_t,double>> ImageStore::get_filtered_aspects(const std::string& dir,
+                                                                       bool deduplicate,
+                                                                       const ImageFilter* filter) const {
     std::vector<std::pair<size_t, double>> result;
     result.reserve(order_.size());
 
     std::string prefix = dir;
     if (!prefix.empty() && prefix.back() != '/' && prefix.back() != '\\') {
         prefix += '/';
+    }
+
+    std::vector<std::string> tokens;
+    if (filter && !filter->query.empty()) {
+        size_t i = 0;
+        while (i < filter->query.size()) {
+            while (i < filter->query.size() && std::isspace(static_cast<unsigned char>(filter->query[i]))) ++i;
+            const size_t start = i;
+            while (i < filter->query.size() && !std::isspace(static_cast<unsigned char>(filter->query[i]))) ++i;
+            if (i > start) {
+                tokens.push_back(to_lower_ascii_str(std::string_view(filter->query).substr(start, i - start)));
+            }
+        }
     }
 
     std::unordered_set<std::string> seen_hashes;
@@ -322,6 +377,24 @@ std::vector<std::pair<size_t,double>> ImageStore::get_filtered_aspects(const std
             const std::string& fp = entry.filepath;
             if (fp.size() <= prefix.size() || fp.compare(0, prefix.size(), prefix) != 0) {
                 continue;
+            }
+        }
+        if (filter && !filter->empty()) {
+            if (filter->duplicates_only && entry.duplicate_count <= 1) continue;
+            if (filter->errors_only && entry.best_quality != ThumbQuality::FAILED) continue;
+            if (!filter->format_category.empty() && !matches_format_category(entry.filepath, filter->format_category)) {
+                continue;
+            }
+            if (!tokens.empty()) {
+                const std::string lower_fp = to_lower_ascii_str(entry.filepath);
+                bool all_match = true;
+                for (const auto& tok : tokens) {
+                    if (lower_fp.find(tok) == std::string::npos) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if (!all_match) continue;
             }
         }
         if (deduplicate && !entry.content_hash.empty()) {
@@ -382,6 +455,11 @@ void ImageStore::sort_entries(SortCriteria criteria, bool ascending) {
             long long area_b = (long long)b.original_width * b.original_height;
             if (area_a != area_b) {
                 return ascending ? (area_a < area_b) : (area_a > area_b);
+            }
+            return a.filepath < b.filepath;
+        } else if (criteria == SortCriteria::ASPECT_RATIO) {
+            if (a.aspect_ratio != b.aspect_ratio) {
+                return ascending ? (a.aspect_ratio < b.aspect_ratio) : (a.aspect_ratio > b.aspect_ratio);
             }
             return a.filepath < b.filepath;
         } else if (criteria == SortCriteria::DUPLICATE_COUNT) {

@@ -7,6 +7,7 @@
 #include "../archive_image_provider.h"
 #include "../view_config.h"
 #include <FL/Fl.H>
+#include <FL/Fl_Input.H>
 #include <FL/Fl_Output.H>
 #include <FL/Fl_Menu_Bar.H>
 #include <FL/Fl_Menu_Button.H>
@@ -38,6 +39,8 @@ enum class MenuAction : uintptr_t {
     SORT_DATE_DESC,
     SORT_AREA_ASC,
     SORT_AREA_DESC,
+    SORT_ASPECT_ASC,
+    SORT_ASPECT_DESC,
     SORT_DUP_DESC,
     SORT_DUP_ASC,
     SORT_SIFT_FAST,
@@ -210,9 +213,40 @@ MainWindow::MainWindow(int w, int h, const char* title, const std::string& direc
         if (win->viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE) win->exit_single_image_mode();
         else win->navigate_to_parent_directory();
     }, this);
-    breadcrumbs_ = new Fl_Menu_Button(48, MENU_H + 5, std::max(40, w - 392), 26);
+    breadcrumbs_ = new Fl_Menu_Button(48, MENU_H + 5, std::max(40, w - 650), 26);
     breadcrumbs_->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_CLIP);
-    layout_choice_ = new Fl_Choice(w - 282, MENU_H + 5, 168, 26, "Layout:");
+
+    search_input_ = new Fl_Input(w - 596, MENU_H + 5, 160, 26);
+    search_input_->tooltip("Filter by filename or path (Ctrl+F; Esc clears)");
+    search_input_->when(FL_WHEN_CHANGED);
+    search_input_->box(FL_FLAT_BOX);
+    search_input_->color(fl_rgb_color(34, 34, 34));
+    search_input_->textcolor(FL_WHITE);
+    search_input_->cursor_color(FL_WHITE);
+    search_input_->textsize(12);
+    search_input_->callback([](Fl_Widget*, void* data) {
+        static_cast<MainWindow*>(data)->apply_search_filter();
+    }, this);
+
+    clear_filter_button_ = new Fl_Button(w - 434, MENU_H + 5, 22, 26, "x");
+    clear_filter_button_->tooltip("Clear search/type filter");
+    clear_filter_button_->callback([](Fl_Widget*, void* data) {
+        auto* win = static_cast<MainWindow*>(data);
+        win->clear_search_filter();
+        win->viewport_->take_focus();
+    }, this);
+
+    format_filter_choice_ = new Fl_Choice(w - 408, MENU_H + 5, 108, 26);
+    format_filter_choice_->tooltip("Filter by file type or status");
+    format_filter_choice_->add("All types|JPG|PNG|WebP|TIFF|PDF|DjVu|JP2|AVIF|JXL|HEIC|GIF|PSD|BMP\\/PNM|RAW|SVG|Duplicates|Errors");
+    format_filter_choice_->value(0);
+    format_filter_choice_->callback([](Fl_Widget*, void* data) {
+        auto* win = static_cast<MainWindow*>(data);
+        win->apply_search_filter();
+        win->viewport_->take_focus();
+    }, this);
+
+    layout_choice_ = new Fl_Choice(w - 248, MENU_H + 5, 150, 26, "Layout:");
     layout_choice_->add("Gallery|Flat treemap|Folder treemap");
     layout_choice_->callback([](Fl_Widget* widget, void* data) {
         auto* win = static_cast<MainWindow*>(data);
@@ -220,14 +254,18 @@ MainWindow::MainWindow(int w, int h, const char* title, const std::string& direc
         win->set_layout_mode(static_cast<LayoutEngine::LayoutType>(static_cast<Fl_Choice*>(widget)->value()));
         win->viewport_->take_focus();
     }, this);
-    retry_button_ = new Fl_Button(w - 108, MENU_H + 5, 102, 26, "Rescan (F5)");
+    retry_button_ = new Fl_Button(w - 92, MENU_H + 5, 86, 26, "Rescan");
+    retry_button_->tooltip("Rescan and retry (F5)");
     retry_button_->callback([](Fl_Widget*, void* data) { static_cast<MainWindow*>(data)->rescan_and_retry(); }, this);
-    for (Fl_Widget* widget : std::initializer_list<Fl_Widget*>{up_button_, breadcrumbs_, layout_choice_, retry_button_}) {
+    for (Fl_Widget* widget : std::initializer_list<Fl_Widget*>{
+             up_button_, breadcrumbs_, clear_filter_button_, format_filter_choice_, layout_choice_, retry_button_}) {
         widget->color(fl_rgb_color(58, 58, 58));
         widget->labelcolor(fl_rgb_color(230, 230, 230));
         widget->labelsize(12);
     }
     breadcrumbs_->textcolor(FL_WHITE);
+    format_filter_choice_->textcolor(FL_WHITE);
+    format_filter_choice_->textsize(12);
     layout_choice_->textcolor(FL_WHITE);
     layout_choice_->textsize(12);
 
@@ -826,6 +864,39 @@ void MainWindow::set_hierarchy_thumbnail_threshold(double threshold) {
     recompute_layout(true);
 }
 
+void MainWindow::apply_search_filter() {
+    active_filter_ = ImageFilter{};
+    if (search_input_ && search_input_->value()) {
+        active_filter_.query = search_input_->value();
+    }
+    static const char* kFormatCats[] = {
+        "", "JPG", "PNG", "WEBP", "TIFF", "PDF", "DJVU", "JP2",
+        "AVIF", "JXL", "HEIC", "GIF", "PSD", "BMP", "RAW", "SVG"
+    };
+    const int choice_idx = format_filter_choice_ ? format_filter_choice_->value() : 0;
+    if (choice_idx >= 1 && choice_idx < static_cast<int>(sizeof(kFormatCats) / sizeof(kFormatCats[0]))) {
+        active_filter_.format_category = kFormatCats[choice_idx];
+    } else if (choice_idx == 16) {
+        active_filter_.duplicates_only = true;
+    } else if (choice_idx == 17) {
+        active_filter_.errors_only = true;
+    }
+    scheduler_.invalidate_view(pipeline_);
+    zoom_anchor_.invalidate();
+    viewport_->set_scroll_offset(0);
+    scrollbar_->value(0);
+    layout_dirty_ = true;
+    recompute_layout(true);
+}
+
+void MainWindow::clear_search_filter() {
+    if (search_input_) search_input_->value("");
+    if (format_filter_choice_) format_filter_choice_->value(0);
+    if (!active_filter_.empty()) {
+        apply_search_filter();
+    }
+}
+
 void MainWindow::handle_escape() {
     if (sift_running_) {
         sift_stop_requested_ = true;
@@ -833,6 +904,9 @@ void MainWindow::handle_escape() {
     }
     if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE) {
         exit_single_image_mode();
+    } else if (!active_filter_.empty()) {
+        clear_search_filter();
+        viewport_->take_focus();
     } else if (!directory_filter_.empty()) {
         navigate_to_parent_directory();
     } else if (viewport_->get_selected_image() != (size_t)-1) {
@@ -1364,12 +1438,15 @@ void MainWindow::update_statusbar() {
         } catch (...) {
             rel = directory_filter_;
         }
-        auto filtered = store_.get_filtered_aspects(directory_filter_);
+        auto filtered = store_.get_filtered_aspects(directory_filter_, false, &active_filter_);
         if (is_deduped) {
             label = "  Filter: " + rel + "/ (" + std::to_string(shown_count) + " unique of " + std::to_string(filtered.size()) + " images)";
         } else {
             label = "  Filter: " + rel + "/ (" + std::to_string(filtered.size()) + " of " + std::to_string(total_images) + (total_images == 1 ? " image)" : " images)");
         }
+    } else if (!active_filter_.empty()) {
+        label = "  Showing " + std::to_string(shown_count) + " of " + std::to_string(total_images) +
+                (total_images == 1 ? " image (filtered)" : " images (filtered)");
     } else {
         if (total_images == 0 && !scan_complete_) {
             label = "  Scanning...";
@@ -1499,6 +1576,8 @@ void MainWindow::rebuild_menu() {
         int val_fsl = (current_sort_criteria_ == ImageStore::SortCriteria::FILE_SIZE       && !sort_ascending_) ? FL_MENU_VALUE : 0;
         int val_pas = (current_sort_criteria_ == ImageStore::SortCriteria::PIXEL_AREA     && sort_ascending_)  ? FL_MENU_VALUE : 0;
         int val_pal = (current_sort_criteria_ == ImageStore::SortCriteria::PIXEL_AREA     && !sort_ascending_) ? FL_MENU_VALUE : 0;
+        int val_ara = (current_sort_criteria_ == ImageStore::SortCriteria::ASPECT_RATIO   && sort_ascending_)  ? FL_MENU_VALUE : 0;
+        int val_ard = (current_sort_criteria_ == ImageStore::SortCriteria::ASPECT_RATIO   && !sort_ascending_) ? FL_MENU_VALUE : 0;
         int val_do  = (current_sort_criteria_ == ImageStore::SortCriteria::TIMESTAMP      && sort_ascending_)  ? FL_MENU_VALUE : 0;
         int val_dn  = (current_sort_criteria_ == ImageStore::SortCriteria::TIMESTAMP      && !sort_ascending_) ? FL_MENU_VALUE : 0;
         int val_simf = (current_sort_criteria_ == ImageStore::SortCriteria::SIMILARITY_FAST)                    ? FL_MENU_VALUE : 0;
@@ -1515,6 +1594,8 @@ void MainWindow::rebuild_menu() {
         menubar_->add("Sort/File Size (Largest)",           0, menu_cb, menu_action_data(MenuAction::SORT_SIZE_DESC),  FL_MENU_RADIO | val_fsl);
         menubar_->add("Sort/Pixel Area (Smallest)",         0, menu_cb, menu_action_data(MenuAction::SORT_AREA_ASC),   FL_MENU_RADIO | val_pas);
         menubar_->add("Sort/Pixel Area (Largest)",          0, menu_cb, menu_action_data(MenuAction::SORT_AREA_DESC),  FL_MENU_RADIO | val_pal);
+        menubar_->add("Sort/Aspect Ratio (Portrait First)",  0, menu_cb, menu_action_data(MenuAction::SORT_ASPECT_ASC), FL_MENU_RADIO | val_ara);
+        menubar_->add("Sort/Aspect Ratio (Landscape First)", 0, menu_cb, menu_action_data(MenuAction::SORT_ASPECT_DESC),FL_MENU_RADIO | val_ard);
         menubar_->add("Sort/Date (Oldest)",                 0, menu_cb, menu_action_data(MenuAction::SORT_DATE_ASC),   FL_MENU_RADIO | val_do);
         menubar_->add("Sort/Date (Newest)",                 0, menu_cb, menu_action_data(MenuAction::SORT_DATE_DESC),  FL_MENU_RADIO | val_dn);
         menubar_->add("Sort/SIFT Similarity (Fast)",          0, menu_cb, menu_action_data(MenuAction::SORT_SIFT_FAST), FL_MENU_RADIO | val_simf);
@@ -1886,11 +1967,15 @@ void MainWindow::recompute_layout(bool reprioritize) {
     const bool is_flat = (active_layout_ == LayoutEngine::LayoutType::JUSTIFIED ||
                           active_layout_ == LayoutEngine::LayoutType::TREEMAP);
 
+    if (active_filter_.duplicates_only) {
+        store_.ensure_duplicate_counts();
+    }
+
     if (active_layout_ == LayoutEngine::LayoutType::TREEMAP) {
         if (treemap_metric_ == LayoutEngine::TreemapMetric::DUPLICATE_COUNT) {
             store_.ensure_duplicate_counts();
         }
-        auto flat_items = store_.get_filtered_aspects(directory_filter_, deduplicate_flat_views_);
+        auto flat_items = store_.get_filtered_aspects(directory_filter_, deduplicate_flat_views_, &active_filter_);
         std::vector<TreemapItem> items;
         items.reserve(flat_items.size());
         for (const auto& [raw_idx, ar] : flat_items) {
@@ -1906,7 +1991,7 @@ void MainWindow::recompute_layout(bool reprioritize) {
         if (treemap_metric_ == LayoutEngine::TreemapMetric::DUPLICATE_COUNT) {
             store_.ensure_duplicate_counts();
         }
-        auto indexed = store_.get_filtered_aspects(directory_filter_, false);
+        auto indexed = store_.get_filtered_aspects(directory_filter_, false, &active_filter_);
         std::vector<HierarchicalTreemapItem> items;
         items.reserve(indexed.size());
         for (const auto& [raw_idx, ar] : indexed) {
@@ -1927,7 +2012,7 @@ void MainWindow::recompute_layout(bool reprioritize) {
         viewport_->set_scroll_offset(0);
         scrollbar_->value(0, viewport_->h(), 0, viewport_->h());
     } else {
-        auto flat_items = store_.get_filtered_aspects(directory_filter_, is_flat && deduplicate_flat_views_);
+        auto flat_items = store_.get_filtered_aspects(directory_filter_, is_flat && deduplicate_flat_views_, &active_filter_);
         layout_result_ = layout_engine_.compute_justified(flat_items, viewport_->content_width(), target_height_);
         viewport_->set_layout(&layout_result_);
         
@@ -2046,9 +2131,22 @@ void MainWindow::resize(int X, int Y, int W, int H) {
 
     menubar_->resize(0, 0, W, MENU_H);
     toolbar_background_->resize(0, MENU_H, W, TOP_H - MENU_H);
-    breadcrumbs_->resize(48, MENU_H + 5, std::max(40, W - 392), 26);
-    layout_choice_->resize(W - 282, MENU_H + 5, 168, 26);
-    retry_button_->resize(W - 108, MENU_H + 5, 102, 26);
+    const int search_w = std::clamp(W / 6, 110, 200);
+    const int fmt_w = 108;
+    const int lay_w = 150;
+    const int retry_w = 86;
+    const int retry_x = W - retry_w - 6;
+    const int lay_x = retry_x - lay_w - 6;
+    const int fmt_x = lay_x - fmt_w - 52; // room for "Layout:" label
+    const int clr_x = fmt_x - 26;
+    const int search_x = clr_x - search_w - 2;
+    const int crumb_w = std::max(40, search_x - 48 - 6);
+    breadcrumbs_->resize(48, MENU_H + 5, crumb_w, 26);
+    search_input_->resize(search_x, MENU_H + 5, search_w, 26);
+    clear_filter_button_->resize(clr_x, MENU_H + 5, 22, 26);
+    format_filter_choice_->resize(fmt_x, MENU_H + 5, fmt_w, 26);
+    layout_choice_->resize(lay_x, MENU_H + 5, lay_w, 26);
+    retry_button_->resize(retry_x, MENU_H + 5, retry_w, 26);
 
     bool is_treemap = (active_layout_ == LayoutEngine::LayoutType::TREEMAP || active_layout_ == LayoutEngine::LayoutType::HIERARCHICAL_TREEMAP);
     bool show_legend = (viewport_->current_mode() == VirtualViewport::ViewMode::GRID &&
@@ -2141,6 +2239,8 @@ void MainWindow::menu_cb(Fl_Widget* w, void* data) {
         case MenuAction::SORT_DATE_DESC:  criteria = ImageStore::SortCriteria::TIMESTAMP;       ascending = false; apply_sort = true; break;
         case MenuAction::SORT_AREA_ASC:   criteria = ImageStore::SortCriteria::PIXEL_AREA;      ascending = true;  apply_sort = true; break;
         case MenuAction::SORT_AREA_DESC:  criteria = ImageStore::SortCriteria::PIXEL_AREA;      ascending = false; apply_sort = true; break;
+        case MenuAction::SORT_ASPECT_ASC: criteria = ImageStore::SortCriteria::ASPECT_RATIO;    ascending = true;  apply_sort = true; break;
+        case MenuAction::SORT_ASPECT_DESC:criteria = ImageStore::SortCriteria::ASPECT_RATIO;    ascending = false; apply_sort = true; break;
         case MenuAction::SORT_DUP_DESC:   criteria = ImageStore::SortCriteria::DUPLICATE_COUNT; ascending = false; apply_sort = true; break;
         case MenuAction::SORT_DUP_ASC:    criteria = ImageStore::SortCriteria::DUPLICATE_COUNT; ascending = true;  apply_sort = true; break;
         case MenuAction::LAYOUT_JUSTIFIED:    win->set_layout_mode(LayoutEngine::LayoutType::JUSTIFIED); break;
@@ -2434,6 +2534,19 @@ int MainWindow::handle(int event) {
         }
     }
 
+    if (event == FL_SHORTCUT && (Fl::event_state() & FL_CTRL) &&
+        (Fl::event_key() == 'f' || Fl::event_key() == 'F')) {
+        if (search_input_) {
+            search_input_->take_focus();
+#if defined(FL_API_VERSION) && FL_API_VERSION >= 10400
+            search_input_->insert_position(0, search_input_->size());
+#else
+            search_input_->position(0, search_input_->size());
+#endif
+            return 1;
+        }
+    }
+
     if (event == FL_KEYDOWN && Fl::event_key() == FL_Escape) {
         handle_escape();
         return 1;
@@ -2598,6 +2711,8 @@ std::string MainWindow::get_sort_order_string() const {
             return sort_ascending_ ? "date-asc" : "date-desc";
         case ImageStore::SortCriteria::PIXEL_AREA:
             return sort_ascending_ ? "pixel-area-asc" : "pixel-area-desc";
+        case ImageStore::SortCriteria::ASPECT_RATIO:
+            return sort_ascending_ ? "aspect-ratio-asc" : "aspect-ratio-desc";
         case ImageStore::SortCriteria::DUPLICATE_COUNT:
             return sort_ascending_ ? "duplicate-count-asc" : "duplicate-count-desc";
         default:
@@ -2628,6 +2743,12 @@ void MainWindow::apply_sort_order_string(const std::string& order_str) {
         sort_ascending_ = true;
     } else if (s == "pixel-area-desc" || s == "pixel-area" || s == "area-desc") {
         current_sort_criteria_ = ImageStore::SortCriteria::PIXEL_AREA;
+        sort_ascending_ = false;
+    } else if (s == "aspect-ratio-asc" || s == "aspect-asc") {
+        current_sort_criteria_ = ImageStore::SortCriteria::ASPECT_RATIO;
+        sort_ascending_ = true;
+    } else if (s == "aspect-ratio-desc" || s == "aspect-ratio" || s == "aspect-desc") {
+        current_sort_criteria_ = ImageStore::SortCriteria::ASPECT_RATIO;
         sort_ascending_ = false;
     } else if (s == "duplicate-count-asc" || s == "duplicates-asc") {
         current_sort_criteria_ = ImageStore::SortCriteria::DUPLICATE_COUNT;

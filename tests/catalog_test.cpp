@@ -101,6 +101,48 @@ int main() {
         (void)h1; (void)h3;
     }
 
+    // ImageFilter (substring tokens, format category, duplicates_only, errors_only) & ASPECT_RATIO sort.
+    {
+        ImageStore fstore;
+        const auto p1 = fstore.add_image("/photos/2025/Sunset_Beach.JPG", 1.5, 300, 200, 1000, 1, "dup1");
+        const auto p2 = fstore.add_image("/photos/2025/Sunset_Copy.jpg",  0.5, 100, 200, 1000, 2, "dup1");
+        const auto p3 = fstore.add_image("/scans/atlas.djvu/p0001.djvu",  2.0, 400, 200, 2000, 3, "uniq2");
+        const auto p4 = fstore.add_image("/scans/report.pdf/p0001_obj0005.png", 1.0, 200, 200, 500, 4, "uniq3");
+        fstore.get(p4).best_quality = ThumbQuality::FAILED;
+        fstore.ensure_duplicate_counts();
+
+        // Multi-token case-insensitive query
+        ImageFilter f;
+        f.query = "sunset 2025";
+        assert(fstore.get_filtered_aspects("", false, &f).size() == 2);
+        f.query = "sunset beach";
+        auto res = fstore.get_filtered_aspects("", false, &f);
+        assert(res.size() == 1 && res[0].first == p1);
+
+        // Format category filters
+        f = ImageFilter{}; f.format_category = "JPG";
+        assert(fstore.get_filtered_aspects("", false, &f).size() == 2);
+        f.format_category = "DJVU";
+        res = fstore.get_filtered_aspects("", false, &f);
+        assert(res.size() == 1 && res[0].first == p3);
+        f.format_category = "PDF";
+        res = fstore.get_filtered_aspects("", false, &f);
+        assert(res.size() == 1 && res[0].first == p4);
+
+        // Duplicates & errors filters
+        f = ImageFilter{}; f.duplicates_only = true;
+        assert(fstore.get_filtered_aspects("", false, &f).size() == 2);
+        f = ImageFilter{}; f.errors_only = true;
+        res = fstore.get_filtered_aspects("", false, &f);
+        assert(res.size() == 1 && res[0].first == p4);
+
+        // Aspect ratio sort (portrait first vs landscape first)
+        fstore.sort_entries(ImageStore::SortCriteria::ASPECT_RATIO, true);
+        assert(fstore.order().front() == p2 && fstore.order().back() == p3);
+        fstore.sort_entries(ImageStore::SortCriteria::ASPECT_RATIO, false);
+        assert(fstore.order().front() == p3 && fstore.order().back() == p2);
+    }
+
     LayoutEngine engine;
     auto jres = engine.compute_justified({{0, 1.5}}, 800.0, 150.0);
     assert(jres.boxes.size() == 1);
