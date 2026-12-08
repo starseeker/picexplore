@@ -379,15 +379,24 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         seen_djvus.insert(djvu_path);
         auto dit = known_djvus_.find(djvu_path);
         if (dit == known_djvus_.end() || dit->second.stamp != before) {
-            std::vector<DjvuPageDescriptor> pages;
-            (void)default_djvu_image_provider().list_pages(djvu_path, pages, &stop_requested_);
-            if (stop_requested_) return false;
-            FileStamp after;
-            if (!read_file_stamp(djvu_path, after) || after != before) {
-                retry = true;
-                return true;
+            CachedDjvuContainer cached;
+            if (db.is_open() && db.get_djvu_container(djvu_path, cached) && cached.stamp == before) {
+                known_djvus_[djvu_path] = DjvuRecord{before, std::move(cached.pages), std::move(cached.indirect_siblings)};
+            } else {
+                std::vector<DjvuPageDescriptor> pages;
+                std::vector<std::string> siblings;
+                bool ok = default_djvu_image_provider().list_pages(djvu_path, pages, &stop_requested_, &siblings);
+                if (stop_requested_) return false;
+                FileStamp after;
+                if (!read_file_stamp(djvu_path, after) || after != before) {
+                    retry = true;
+                    return true;
+                }
+                if (ok && db.is_open()) {
+                    db.store_djvu_container(djvu_path, before, pages, siblings);
+                }
+                known_djvus_[djvu_path] = DjvuRecord{before, std::move(pages), std::move(siblings)};
             }
-            known_djvus_[djvu_path] = DjvuRecord{before, std::move(pages)};
             dit = known_djvus_.find(djvu_path);
         }
 
@@ -724,13 +733,46 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         return a.size < b.size;
     };
 
-    // Phase 2: Documents (PDF + Office/EPUB ZIP, then LegacyDocs), smallest first.
+    // Phase 2: Documents (PDF + DjVu + Office/EPUB ZIP, then LegacyDocs), smallest first.
+    // Pre-resolve indirect DjVu sibling files so standalone pages owned by an indirect DJVM aren't duplicated.
+    std::unordered_set<std::string> owned_djvu_siblings;
+    for (const auto& c : deferred_docs) {
+        if (stop_requested_) return false;
+        if (c.kind != ContainerKind::Djvu) continue;
+        FileStamp st;
+        if (!read_file_stamp(c.path, st)) continue;
+        auto dit = known_djvus_.find(c.path);
+        if (dit == known_djvus_.end() || dit->second.stamp != st) {
+            CachedDjvuContainer cached;
+            if (db.is_open() && db.get_djvu_container(c.path, cached) && cached.stamp == st) {
+                known_djvus_[c.path] = DjvuRecord{st, std::move(cached.pages), std::move(cached.indirect_siblings)};
+            } else {
+                std::vector<DjvuPageDescriptor> pages;
+                std::vector<std::string> siblings;
+                bool ok = default_djvu_image_provider().list_pages(c.path, pages, &stop_requested_, &siblings);
+                if (stop_requested_) return false;
+                FileStamp after;
+                if (read_file_stamp(c.path, after) && after == st) {
+                    if (ok && db.is_open()) db.store_djvu_container(c.path, st, pages, siblings);
+                    known_djvus_[c.path] = DjvuRecord{st, std::move(pages), std::move(siblings)};
+                }
+            }
+            dit = known_djvus_.find(c.path);
+        }
+        if (dit != known_djvus_.end()) {
+            for (const auto& sib : dit->second.indirect_siblings) {
+                owned_djvu_siblings.insert(sib);
+            }
+        }
+    }
+
     std::sort(deferred_docs.begin(), deferred_docs.end(), by_size_asc);
     for (const auto& c : deferred_docs) {
         if (stop_requested_) return false;
         if (c.kind == ContainerKind::Pdf) {
             if (!process_pdf(c.path, c.is_explicit)) return false;
         } else if (c.kind == ContainerKind::Djvu) {
+            if (owned_djvu_siblings.count(c.path)) continue;
             if (!process_djvu(c.path, c.is_explicit)) return false;
         } else {
             if (!process_archive(c.path, c.is_explicit)) return false;

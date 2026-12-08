@@ -35,6 +35,7 @@
 #include "lmdb.h"
 #include "utils.h"
 #include "pdf_image_provider.h"
+#include "djvu_image_reader.h"
 #include "archive_image_provider.h"
 #include "concurrentqueue.h"
 
@@ -96,6 +97,13 @@ struct CachedArchiveContainer {
     std::vector<ArchiveImageDescriptor> images;
 };
 
+// Cached page index for a DjVu container file (single-page, bundled, or indirect DJVM).
+struct CachedDjvuContainer {
+    FileStamp stamp;
+    std::vector<DjvuPageDescriptor> pages;
+    std::vector<std::string> indirect_siblings;
+};
+
 // Thread-safe LMDB manager backed by named sub-databases (meta, files, hashes, thumbs, sift, containers).
 // All read methods use independent lock-free scoped read transactions.
 // All write mutations happen exclusively through a scoped WriteTransaction handle.
@@ -146,6 +154,12 @@ public:
                                      const std::vector<ArchiveImageDescriptor>& images);
         bool delete_archive_container(const std::string& container_path);
         bool get_archive_container(const std::string& container_path, CachedArchiveContainer& out) const;
+
+        bool store_djvu_container(const std::string& djvu_path, const FileStamp& stamp,
+                                  const std::vector<DjvuPageDescriptor>& pages,
+                                  const std::vector<std::string>& indirect_siblings);
+        bool delete_djvu_container(const std::string& djvu_path);
+        bool get_djvu_container(const std::string& djvu_path, CachedDjvuContainer& out) const;
 
         // Transactional reads (see uncommitted writes in this transaction)
         bool get_hash_for_path(const std::string& filepath, std::string& hash_out) const;
@@ -212,6 +226,10 @@ public:
     bool get_archive_container(const std::string& container_path, CachedArchiveContainer& out) const;
     bool store_archive_container(const std::string& container_path, const FileStamp& stamp,
                                  const std::vector<ArchiveImageDescriptor>& images);
+    bool get_djvu_container(const std::string& djvu_path, CachedDjvuContainer& out) const;
+    bool store_djvu_container(const std::string& djvu_path, const FileStamp& stamp,
+                              const std::vector<DjvuPageDescriptor>& pages,
+                              const std::vector<std::string>& indirect_siblings);
 
     // Batched database maintenance & cleanup
     int garbage_collect(const std::string& tile_cache_dir,

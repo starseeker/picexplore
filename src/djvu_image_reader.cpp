@@ -113,8 +113,10 @@ void DjvuImageProvider::clear_cache() {
 
 bool DjvuImageProvider::list_pages(const std::string& djvu_path,
                                    std::vector<DjvuPageDescriptor>& out,
-                                   const std::atomic<bool>* cancelled) {
+                                   const std::atomic<bool>* cancelled,
+                                   std::vector<std::string>* indirect_siblings_out) {
     out.clear();
+    if (indirect_siblings_out) indirect_siblings_out->clear();
     if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
     auto entry = impl_->get_or_open(djvu_path);
     if (!entry) return false;
@@ -129,6 +131,11 @@ bool DjvuImageProvider::list_pages(const std::string& djvu_path,
         d.height = static_cast<int>(p.info.display_height());
         d.encoded_size = p.form_size;
         out.push_back(d);
+    }
+    if (indirect_siblings_out && entry->doc.is_indirect_doc()) {
+        for (const auto& sib : entry->doc.indirect_siblings()) {
+            indirect_siblings_out->push_back(normalize_path(sib));
+        }
     }
     return !out.empty();
 }

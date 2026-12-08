@@ -348,6 +348,8 @@ bool DjvuDocument::open_memory(std::vector<uint8_t> bytes, const std::string& ba
     file_bytes_ = std::move(bytes);
     base_dir_ = base_dir;
     pages_.clear();
+    is_indirect_doc_ = false;
+    indirect_siblings_.clear();
     shared_components_.clear();
     dict_cache_.clear();
     return parse_root();
@@ -395,6 +397,7 @@ bool DjvuDocument::parse_root() {
     bool is_bundled = false;
     std::vector<DirmEntry> entries;
     if (!parse_dirm_chunk(dirm->data, dirm->length, is_bundled, entries)) return false;
+    is_indirect_doc_ = !is_bundled;
 
     // Collect direct FORM children for bundled fallback when DIRM offsets are zero.
     std::vector<const IffChunk*> child_forms;
@@ -448,6 +451,9 @@ bool DjvuDocument::parse_root() {
             }
         } else {
             // Indirect DJVM
+            if (!base_dir_.empty() && is_safe_sibling_id(e.id)) {
+                indirect_siblings_.push_back((std::filesystem::path(base_dir_) / e.id).lexically_normal().string());
+            }
             if (e.kind == 0u || e.kind == 3u) {
                 SharedComponent sc;
                 sc.id = e.id;

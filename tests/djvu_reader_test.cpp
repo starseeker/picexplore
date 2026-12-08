@@ -450,6 +450,65 @@ int main() {
         }
     }
 
+    // --- Test H: LMDB DjVu Container Cache + Indirect DJVM Sibling Deduplication ---
+    {
+        DatabaseManager db;
+        const std::string db_path = root + "/djvu_cache.db";
+        assert(db.open(db_path));
+
+        FileStamp bst;
+        assert(read_file_stamp(book_djvu, bst));
+        std::vector<DjvuPageDescriptor> bpages;
+        std::vector<std::string> bsibs;
+        assert(default_djvu_image_provider().list_pages(book_djvu, bpages, nullptr, &bsibs));
+        assert(bpages.size() == 4 && bsibs.empty());
+        assert(db.store_djvu_container(book_djvu, bst, bpages, {"/tmp/fake_sib.djvu"}));
+
+        CachedDjvuContainer loaded;
+        assert(db.get_djvu_container(book_djvu, loaded));
+        assert(loaded.stamp == bst && loaded.pages.size() == 4);
+        assert(loaded.indirect_siblings.size() == 1 && loaded.indirect_siblings[0] == "/tmp/fake_sib.djvu");
+        db.close();
+
+        if (cmd_exists("djvmcvt")) {
+            const std::string ind_dir = root + "/indirect_book";
+            fs::create_directories(ind_dir);
+            const std::string ind_idx = ind_dir + "/index.djvu";
+            assert(run_shell("djvmcvt -i '" + book_djvu + "' '" + ind_dir + "' index.djvu"));
+
+            std::vector<DjvuPageDescriptor> ipages;
+            std::vector<std::string> isibs;
+            assert(default_djvu_image_provider().list_pages(ind_idx, ipages, nullptr, &isibs));
+            assert(ipages.size() == 4 && isibs.size() == 4);
+
+            // ScanCoordinator must discover ONLY the 4 pages of index.djvu, NOT double-discover the 4 sibling .djvu files!
+            moodycamel::ConcurrentQueue<UpdateEvent> iq;
+            ScanCoordinator isc(ind_dir, iq, root + "/ind_scan.db");
+            isc.start();
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            int idiscovered = 0;
+            bool idone = false;
+            while (std::chrono::steady_clock::now() < deadline && !idone) {
+                UpdateEvent ev;
+                if (iq.try_dequeue(ev)) {
+                    if (ev.type == UpdateEvent::Type::IMAGE_DISCOVERED) {
+                        ++idiscovered;
+                        const auto vp = parse_virtual_image_path(ev.image.filepath);
+                        assert(vp.is_virtual && vp.kind == ContainerKind::Djvu &&
+                               vp.container_path == normalize_path(ind_idx));
+                    } else if (ev.type == UpdateEvent::Type::SCAN_COMPLETE) {
+                        idone = true;
+                    }
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            }
+            isc.stop();
+            assert(idone && idiscovered == 4);
+            std::cout << "[Indirect DJVM Dedup + LMDB Cache] 4/4 unique pages verified\n";
+        }
+    }
+
     fs::remove_all(root);
     return 0;
 }

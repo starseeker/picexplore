@@ -77,6 +77,8 @@ public:
     size_t page_count() const { return pages_.size(); }
     const PageDesc& page_desc(size_t idx) const { return pages_[idx]; }
     const std::vector<PageDesc>& pages() const { return pages_; }
+    bool is_indirect_doc() const { return is_indirect_doc_; }
+    const std::vector<std::string>& indirect_siblings() const { return indirect_siblings_; }
 
     // Render page `page_idx` (0-based) into RGB24 `out`.
     // If max_w > 0 && max_h > 0, renders efficiently at a resolution fitting within (max_w, max_h)
@@ -110,6 +112,8 @@ private:
     std::vector<uint8_t> file_bytes_;
     std::string base_dir_;
     std::vector<PageDesc> pages_;
+    bool is_indirect_doc_ = false;
+    std::vector<std::string> indirect_siblings_;
     std::unordered_map<std::string, SharedComponent> shared_components_;
     mutable std::unordered_map<std::string, std::shared_ptr<Jb2Dict>> dict_cache_;
 };

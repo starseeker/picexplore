@@ -307,6 +307,73 @@ std::string archive_container_db_key(const std::string& path) {
     return "arc:" + path;
 }
 
+constexpr uint32_t DJVC_MAGIC = 0x43564A44U; // "DJVC"
+constexpr uint32_t DJVC_VERSION = 1;
+
+std::string djvu_container_db_key(const std::string& path) {
+    return "djvu:" + path;
+}
+
+std::vector<uint8_t> serialize_djvu_container(const FileStamp& stamp,
+                                              const std::vector<DjvuPageDescriptor>& pages,
+                                              const std::vector<std::string>& siblings) {
+    std::vector<uint8_t> buf;
+    buf.reserve(60 + pages.size() * 20 + siblings.size() * 32);
+    append_le32(buf, DJVC_MAGIC);
+    append_le32(buf, DJVC_VERSION);
+    append_le64(buf, stamp.device);
+    append_le64(buf, stamp.inode);
+    append_le64(buf, stamp.size);
+    append_le64(buf, static_cast<uint64_t>(stamp.modified_ns));
+    append_le64(buf, static_cast<uint64_t>(stamp.changed_ns));
+    append_le32(buf, static_cast<uint32_t>(pages.size()));
+    for (const auto& p : pages) {
+        append_le32(buf, static_cast<uint32_t>(p.page));
+        append_le32(buf, static_cast<uint32_t>(p.width));
+        append_le32(buf, static_cast<uint32_t>(p.height));
+        append_le64(buf, p.encoded_size);
+    }
+    append_le32(buf, static_cast<uint32_t>(siblings.size()));
+    for (const auto& s : siblings) {
+        append_med_str(buf, s);
+    }
+    return buf;
+}
+
+bool deserialize_djvu_container(const void* data, size_t size, CachedDjvuContainer& out) {
+    out = {};
+    if (!data || size < 56) return false;
+    const auto* p = static_cast<const uint8_t*>(data);
+    if (read_le32(p + 0) != DJVC_MAGIC || read_le32(p + 4) != DJVC_VERSION) return false;
+    size_t off = 8;
+    out.stamp.device = read_le64(p + off); off += 8;
+    out.stamp.inode = read_le64(p + off); off += 8;
+    out.stamp.size = read_le64(p + off); off += 8;
+    out.stamp.modified_ns = static_cast<int64_t>(read_le64(p + off)); off += 8;
+    out.stamp.changed_ns = static_cast<int64_t>(read_le64(p + off)); off += 8;
+    out.stamp.valid = true;
+    const uint32_t pcount = read_le32(p + off); off += 4;
+    if (pcount > 200000 || off + static_cast<size_t>(pcount) * 20u + 4u > size) return false;
+    out.pages.reserve(pcount);
+    for (uint32_t i = 0; i < pcount; ++i) {
+        DjvuPageDescriptor d;
+        d.page = static_cast<int>(read_le32(p + off)); off += 4;
+        d.width = static_cast<int>(read_le32(p + off)); off += 4;
+        d.height = static_cast<int>(read_le32(p + off)); off += 4;
+        d.encoded_size = read_le64(p + off); off += 8;
+        out.pages.push_back(d);
+    }
+    const uint32_t scount = read_le32(p + off); off += 4;
+    if (scount > 200000) return false;
+    out.indirect_siblings.reserve(scount);
+    for (uint32_t i = 0; i < scount; ++i) {
+        std::string s;
+        if (!read_med_str(p, size, off, s)) return false;
+        out.indirect_siblings.push_back(std::move(s));
+    }
+    return true;
+}
+
 std::string serialize_file_record(const std::string& hash, const FileStamp& stamp) {
     std::ostringstream oss;
     oss << "v3 " << hash << ' ' << stamp.device << ' ' << stamp.inode << ' '
@@ -789,6 +856,28 @@ bool DatabaseManager::WriteTransaction::get_archive_container(const std::string&
     return deserialize_archive_container(v.mv_data, v.mv_size, out);
 }
 
+bool DatabaseManager::WriteTransaction::store_djvu_container(const std::string& djvu_path,
+                                                             const FileStamp& stamp,
+                                                             const std::vector<DjvuPageDescriptor>& pages,
+                                                             const std::vector<std::string>& indirect_siblings) {
+    if (!txn_ || !env_ || djvu_path.empty() || !stamp.valid) return false;
+    auto bytes = serialize_djvu_container(stamp, pages, indirect_siblings);
+    return put_bytes(env_->dbi_containers, djvu_container_db_key(djvu_path), bytes.data(), bytes.size());
+}
+
+bool DatabaseManager::WriteTransaction::delete_djvu_container(const std::string& djvu_path) {
+    if (!txn_ || !env_ || djvu_path.empty()) return false;
+    return del_key(env_->dbi_containers, djvu_container_db_key(djvu_path));
+}
+
+bool DatabaseManager::WriteTransaction::get_djvu_container(const std::string& djvu_path,
+                                                           CachedDjvuContainer& out) const {
+    if (!txn_ || !env_ || djvu_path.empty()) return false;
+    MDB_val v{};
+    if (!mdb_get_val(txn_, env_->dbi_containers, djvu_container_db_key(djvu_path), v)) return false;
+    return deserialize_djvu_container(v.mv_data, v.mv_size, out);
+}
+
 // -----------------------------------------------------------------------------
 // DatabaseManager Implementation
 // -----------------------------------------------------------------------------
@@ -1063,6 +1152,22 @@ bool DatabaseManager::store_archive_container(const std::string& container_path,
                                               const std::vector<ArchiveImageDescriptor>& images) {
     WriteTransaction tx(*this);
     return tx && tx.store_archive_container(container_path, stamp, images) && tx.commit();
+}
+
+bool DatabaseManager::get_djvu_container(const std::string& djvu_path, CachedDjvuContainer& out) const {
+    if (!is_open_ || !environment_ || djvu_path.empty()) return false;
+    ReadTransaction read(environment_->env);
+    if (!read.txn) return false;
+    MDB_val v{};
+    if (!mdb_get_val(read.txn, environment_->dbi_containers, djvu_container_db_key(djvu_path), v)) return false;
+    return deserialize_djvu_container(v.mv_data, v.mv_size, out);
+}
+
+bool DatabaseManager::store_djvu_container(const std::string& djvu_path, const FileStamp& stamp,
+                                           const std::vector<DjvuPageDescriptor>& pages,
+                                           const std::vector<std::string>& indirect_siblings) {
+    WriteTransaction tx(*this);
+    return tx && tx.store_djvu_container(djvu_path, stamp, pages, indirect_siblings) && tx.commit();
 }
 
 bool DatabaseManager::store_sift_features(const std::string& hash, int resolution, const SiftFeatureData& data) {
@@ -1461,6 +1566,7 @@ int DatabaseManager::scan_files_parallel(const std::vector<std::string>& input_f
     // Regular images first, then documents (PDF/Office), then generic archives (.zip, then .tar.*/.7z) last.
     std::vector<std::string> image_files;
     image_files.reserve(input_files.size());
+    std::vector<std::string> deferred_djvu;
     std::vector<std::string> deferred_zip;
     std::vector<std::string> deferred_seq;
 
@@ -1485,12 +1591,7 @@ int DatabaseManager::scan_files_parallel(const std::vector<std::string>& input_f
         std::string norm = normalize_path(raw_path);
         const ContainerKind ck = classify_container_file(norm);
         if (ck == ContainerKind::Djvu) {
-            std::vector<DjvuPageDescriptor> pages;
-            if (default_djvu_image_provider().list_pages(norm, pages)) {
-                for (const auto& p : pages) {
-                    image_files.push_back(make_virtual_djvu_path(norm, p.page));
-                }
-            }
+            deferred_djvu.push_back(std::move(norm));
         } else if (ck == ContainerKind::Pdf) {
             if (!include_pdfs) continue;
             FileStamp st;
@@ -1516,6 +1617,32 @@ int DatabaseManager::scan_files_parallel(const std::vector<std::string>& input_f
             else deferred_zip.push_back(std::move(norm));
         } else {
             image_files.push_back(std::move(norm));
+        }
+    }
+    if (!deferred_djvu.empty()) {
+        std::vector<std::pair<std::string, CachedDjvuContainer>> djvu_entries;
+        djvu_entries.reserve(deferred_djvu.size());
+        std::unordered_set<std::string> owned_siblings;
+        for (const auto& dpath : deferred_djvu) {
+            FileStamp st;
+            if (!read_file_stamp(dpath, st)) continue;
+            CachedDjvuContainer entry;
+            if (!get_djvu_container(dpath, entry) || entry.stamp != st) {
+                entry.stamp = st;
+                entry.pages.clear();
+                entry.indirect_siblings.clear();
+                if (default_djvu_image_provider().list_pages(dpath, entry.pages, nullptr, &entry.indirect_siblings)) {
+                    store_djvu_container(dpath, st, entry.pages, entry.indirect_siblings);
+                }
+            }
+            for (const auto& sib : entry.indirect_siblings) owned_siblings.insert(sib);
+            djvu_entries.emplace_back(dpath, std::move(entry));
+        }
+        for (const auto& [dpath, entry] : djvu_entries) {
+            if (owned_siblings.count(dpath)) continue;
+            for (const auto& p : entry.pages) {
+                image_files.push_back(make_virtual_djvu_path(dpath, p.page));
+            }
         }
     }
     for (const auto& zip_path : deferred_zip) {
@@ -1668,8 +1795,13 @@ int DatabaseManager::garbage_collect(const std::string& tile_cache_dir,
                         if (!read_file_stamp(vp.container_path, c_stamp)) {
                             missing = true;
                         } else if (vp.kind == ContainerKind::Djvu) {
-                            DjvuPageDescriptor desc;
-                            missing = !default_djvu_image_provider().probe_page(vp.container_path, vp.page, desc);
+                            CachedDjvuContainer cached;
+                            if (tx.get_djvu_container(vp.container_path, cached) && cached.stamp == c_stamp) {
+                                missing = (vp.page < 1 || static_cast<size_t>(vp.page) > cached.pages.size());
+                            } else {
+                                DjvuPageDescriptor desc;
+                                missing = !default_djvu_image_provider().probe_page(vp.container_path, vp.page, desc);
+                            }
                         } else if (vp.kind == ContainerKind::Pdf) {
                             CachedPdfContainer cached;
                             if (tx.get_pdf_container(vp.container_path, cached) && cached.stamp == c_stamp) {

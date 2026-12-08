@@ -21,7 +21,8 @@ public:
 
     bool list_pages(const std::string& djvu_path,
                     std::vector<DjvuPageDescriptor>& out,
-                    const std::atomic<bool>* cancelled = nullptr);
+                    const std::atomic<bool>* cancelled = nullptr,
+                    std::vector<std::string>* indirect_siblings_out = nullptr);
 
     bool probe_page(const std::string& djvu_path, int page_1based,
                     DjvuPageDescriptor& out);

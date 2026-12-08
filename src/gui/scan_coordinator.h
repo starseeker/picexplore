@@ -50,6 +50,7 @@ private:
     struct DjvuRecord {
         FileStamp stamp;
         std::vector<DjvuPageDescriptor> pages;
+        std::vector<std::string> indirect_siblings;
     };
     struct ArchiveRecord {
         FileStamp stamp;
