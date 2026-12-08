@@ -135,6 +135,9 @@ private:
     void open_pdf_export_dialog();
     void switch_directory(const std::string& new_dir);
     void start_garbage_collection();
+    void show_cache_info_dialog();
+    void clear_tile_cache();
+    void set_tile_cache_limit_mb(int mb);
     void set_hierarchy_thumbnail_threshold(double threshold);
     void show_context_menu(int screen_x, int screen_y, const std::string& hit_image, const std::string& hit_dir);
     void open_in_external_editor(const std::string& command_str, const std::string& filepath);

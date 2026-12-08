@@ -85,6 +85,12 @@ enum class MenuAction : uintptr_t {
     FILE_SAVE_WIN_SIZE,
     FILE_EXIT,
     FILE_GC_DB,
+    FILE_CACHE_INFO,
+    FILE_CLEAR_TILES,
+    FILE_TILE_LIMIT_1G,
+    FILE_TILE_LIMIT_4G,
+    FILE_TILE_LIMIT_8G,
+    FILE_TILE_LIMIT_UNLIMITED,
     FILE_RESCAN,
     FILE_EXPORT_PDF,
     VIEW_SAVE_CONFIG,
@@ -547,6 +553,7 @@ void MainWindow::start() {
     cfg.include_archives = include_archives_;
     cfg.has_explicit_files = has_explicit_files_;
     cfg.explicit_files = explicit_files_;
+    cfg.tile_cache_max_bytes = static_cast<uint64_t>(std::max(0, settings_.tile_cache_max_mb)) * 1024ULL * 1024ULL;
     std::string session_err;
     session_.start(cfg, session_id_, store_, update_queue_, &session_err);
     if (!session_err.empty()) {
@@ -1524,7 +1531,13 @@ void MainWindow::rebuild_menu() {
     menubar_->add("File/Rescan and Retry", FL_F + 5, menu_cb, menu_action_data(MenuAction::FILE_RESCAN), 0);
     menubar_->add("File/Export as PDF...",  FL_CTRL | 'e', menu_cb, menu_action_data(MenuAction::FILE_EXPORT_PDF), 0);
     menubar_->add("File/Save Window Size",  0,             menu_cb, menu_action_data(MenuAction::FILE_SAVE_WIN_SIZE), FL_MENU_TOGGLE | (settings_.save_window_size ? FL_MENU_VALUE : 0));
+    menubar_->add("File/Cache Info...",     0,             menu_cb, menu_action_data(MenuAction::FILE_CACHE_INFO), 0);
     menubar_->add("File/Garbage Collect Database", 0,      menu_cb, menu_action_data(MenuAction::FILE_GC_DB), 0);
+    menubar_->add("File/Clear Tile Cache",  0,             menu_cb, menu_action_data(MenuAction::FILE_CLEAR_TILES), 0);
+    menubar_->add("File/Tile Cache Limit/1 GB",      0,    menu_cb, menu_action_data(MenuAction::FILE_TILE_LIMIT_1G),        FL_MENU_RADIO | (settings_.tile_cache_max_mb == 1024 ? FL_MENU_VALUE : 0));
+    menubar_->add("File/Tile Cache Limit/4 GB",      0,    menu_cb, menu_action_data(MenuAction::FILE_TILE_LIMIT_4G),        FL_MENU_RADIO | (settings_.tile_cache_max_mb == 4096 ? FL_MENU_VALUE : 0));
+    menubar_->add("File/Tile Cache Limit/8 GB",      0,    menu_cb, menu_action_data(MenuAction::FILE_TILE_LIMIT_8G),        FL_MENU_RADIO | (settings_.tile_cache_max_mb == 8192 ? FL_MENU_VALUE : 0));
+    menubar_->add("File/Tile Cache Limit/Unlimited", 0,    menu_cb, menu_action_data(MenuAction::FILE_TILE_LIMIT_UNLIMITED), FL_MENU_RADIO | (settings_.tile_cache_max_mb == 0    ? FL_MENU_VALUE : 0));
     menubar_->add("File/Exit",              FL_CTRL | 'q', menu_cb, menu_action_data(MenuAction::FILE_EXIT), 0);
 
     bool is_single = (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE);
@@ -2377,6 +2390,24 @@ void MainWindow::menu_cb(Fl_Widget* w, void* data) {
         case MenuAction::FILE_GC_DB:
             win->start_garbage_collection();
             return;
+        case MenuAction::FILE_CACHE_INFO:
+            win->show_cache_info_dialog();
+            return;
+        case MenuAction::FILE_CLEAR_TILES:
+            win->clear_tile_cache();
+            return;
+        case MenuAction::FILE_TILE_LIMIT_1G:
+            win->set_tile_cache_limit_mb(1024);
+            return;
+        case MenuAction::FILE_TILE_LIMIT_4G:
+            win->set_tile_cache_limit_mb(4096);
+            return;
+        case MenuAction::FILE_TILE_LIMIT_8G:
+            win->set_tile_cache_limit_mb(8192);
+            return;
+        case MenuAction::FILE_TILE_LIMIT_UNLIMITED:
+            win->set_tile_cache_limit_mb(0);
+            return;
         case MenuAction::FILE_EXIT:
             win->hide();
             return;
@@ -2852,6 +2883,103 @@ void MainWindow::update_navigation() {
     retry_button_->copy_tooltip(diagnostic.empty() ? "Rescan files and retry background services" : diagnostic.c_str());
     if (directory_filter_.empty() && viewport_->current_mode() != VirtualViewport::ViewMode::SINGLE_IMAGE) up_button_->deactivate();
     else up_button_->activate();
+}
+
+void MainWindow::show_cache_info_dialog() {
+    namespace fs = std::filesystem;
+    auto fmt_bytes = [](uint64_t bytes) -> std::string {
+        char buf[64];
+        if (bytes >= 1024ULL * 1024 * 1024) {
+            std::snprintf(buf, sizeof(buf), "%.2f GB", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+        } else if (bytes >= 1024ULL * 1024) {
+            std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+        } else if (bytes >= 1024ULL) {
+            std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / 1024.0);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+        }
+        return buf;
+    };
+
+    uint64_t db_bytes = 0;
+    std::error_code ec;
+    if (!db_path_.empty() && fs::is_directory(db_path_, ec)) {
+        for (const auto& entry : fs::recursive_directory_iterator(
+                 db_path_, fs::directory_options::skip_permission_denied, ec)) {
+            if (ec) { ec.clear(); continue; }
+            std::error_code f_ec;
+            if (entry.is_regular_file(f_ec) && !f_ec) {
+                auto sz = entry.file_size(f_ec);
+                if (!f_ec) db_bytes += sz;
+            }
+        }
+    } else if (!db_path_.empty() && fs::is_regular_file(db_path_, ec)) {
+        db_bytes = fs::file_size(db_path_, ec);
+    }
+
+    const std::string tiles_dir = (fs::path(cache_dir_) / "tiles").string();
+    const auto stats = TileManager::inspect_disk_cache(tiles_dir);
+    std::string limit_str = (settings_.tile_cache_max_mb > 0)
+        ? (std::to_string(settings_.tile_cache_max_mb) + " MB")
+        : "Unlimited";
+
+    std::string msg =
+        "Cache Directory:\n  " + cache_dir_ + "\n\n"
+        "LMDB Database:\n  " + db_path_ + "\n  Size: " + fmt_bytes(db_bytes) + "\n\n"
+        "Tile Pyramid Cache:\n  " + tiles_dir + "\n  Pyramids: " + std::to_string(stats.pyramid_count) +
+        " (" + std::to_string(stats.file_count) + " files)\n  Size: " + fmt_bytes(stats.total_bytes) +
+        "\n  Configured Limit: " + limit_str;
+    fl_message("%s", msg.c_str());
+}
+
+void MainWindow::clear_tile_cache() {
+    if (fl_choice("Remove all cached tile pyramids from disk?", "Cancel", "Clear Tile Cache", nullptr) != 1) {
+        return;
+    }
+    const std::string tiles_dir = (std::filesystem::path(cache_dir_) / "tiles").string();
+    uint64_t freed = 0;
+    if (tile_manager_) {
+        freed = tile_manager_->clear_all_tiles();
+    } else {
+        freed = TileManager::clear_disk_cache(tiles_dir);
+    }
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "  Cleared tile cache (%.1f MB freed).",
+                  static_cast<double>(freed) / (1024.0 * 1024.0));
+    statusbar_->copy_label(buf);
+    statusbar_->redraw();
+    if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE) {
+        const size_t id = viewport_->current_single_image();
+        if (store_.contains(id)) {
+            enter_single_image_mode(id, store_.get(id).filepath);
+        }
+    }
+}
+
+void MainWindow::set_tile_cache_limit_mb(int mb) {
+    settings_.tile_cache_max_mb = std::max(0, mb);
+    settings_.save();
+    const uint64_t quota_bytes = static_cast<uint64_t>(settings_.tile_cache_max_mb) * 1024ULL * 1024ULL;
+    if (tile_manager_) {
+        tile_manager_->set_disk_cache_quota_bytes(quota_bytes);
+    }
+    if (quota_bytes > 0) {
+        const std::string tiles_dir = (std::filesystem::path(cache_dir_) / "tiles").string();
+        std::string keep_hash;
+        if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE) {
+            const size_t id = viewport_->current_single_image();
+            if (store_.contains(id)) keep_hash = store_.get(id).content_hash;
+        }
+        const uint64_t freed = TileManager::enforce_disk_cache_quota(tiles_dir, quota_bytes, keep_hash);
+        if (freed > 0) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "  Tile cache limit set to %d MB (reclaimed %.1f MB).",
+                          settings_.tile_cache_max_mb, static_cast<double>(freed) / (1024.0 * 1024.0));
+            statusbar_->copy_label(buf);
+            statusbar_->redraw();
+        }
+    }
+    rebuild_menu();
 }
 
 void MainWindow::rescan_and_retry() {

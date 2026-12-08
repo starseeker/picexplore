@@ -492,6 +492,53 @@ int main() {
         assert(failed && !tiles.are_tiles_ready(png_hash));
     }
 
+    // 7. Tile disk cache inspection, LRU quota eviction, keep_hash protection, and clear.
+    {
+        const std::string qdir = root + "/quota_tiles";
+        auto make_pyramid = [&](const std::string& h, size_t payload_bytes, std::chrono::seconds age_offset) {
+            const fs::path v3 = fs::path(qdir) / h / "v3";
+            fs::create_directories(v3);
+            std::ofstream tile(v3 / "z0_0_0.jpg", std::ios::binary | std::ios::trunc);
+            std::string blob(payload_bytes, 'x');
+            tile.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+            tile.close();
+            std::ofstream marker(v3 / "ready.marker", std::ios::binary | std::ios::trunc);
+            marker << "3 512 512 0\n";
+            marker.close();
+            std::error_code ec;
+            fs::last_write_time(v3 / "ready.marker", fs::file_time_type::clock::now() - age_offset, ec);
+        };
+
+        make_pyramid("oldest_hash", 10000, std::chrono::seconds(300));
+        make_pyramid("middle_hash", 10000, std::chrono::seconds(200));
+        make_pyramid("newest_hash", 10000, std::chrono::seconds(100));
+
+        const auto stats = TileManager::inspect_disk_cache(qdir);
+        assert(stats.pyramid_count == 3);
+        assert(stats.file_count == 6);
+        assert(stats.total_bytes >= 30000);
+
+        // Enforce quota allowing 2 pyramids (~22 KB): oldest_hash must be evicted, keep_hash protected
+        const uint64_t freed1 = TileManager::enforce_disk_cache_quota(qdir, 22000, "newest_hash");
+        assert(freed1 >= 10000);
+        assert(!fs::exists(fs::path(qdir) / "oldest_hash"));
+        assert(fs::exists(fs::path(qdir) / "middle_hash"));
+        assert(fs::exists(fs::path(qdir) / "newest_hash"));
+
+        // Enforce quota protecting middle_hash even though it's older than newest_hash
+        const uint64_t freed2 = TileManager::enforce_disk_cache_quota(qdir, 12000, "middle_hash");
+        assert(freed2 >= 10000);
+        assert(fs::exists(fs::path(qdir) / "middle_hash"));
+        assert(!fs::exists(fs::path(qdir) / "newest_hash"));
+
+        // Clear remaining disk cache
+        const uint64_t cleared = TileManager::clear_disk_cache(qdir);
+        assert(cleared >= 10000);
+        const auto after_clear = TileManager::inspect_disk_cache(qdir);
+        assert(after_clear.pyramid_count == 0);
+        assert(after_clear.total_bytes == 0);
+    }
+
     fs::remove_all(root);
     return 0;
 }

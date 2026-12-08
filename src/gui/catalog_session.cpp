@@ -20,6 +20,7 @@ void CatalogSession::start(const Config& cfg,
     full_res_ = std::make_unique<FullResLoader>(queue, session_id);
     tiles_ = std::make_unique<TileManager>(queue, session_id);
     tiles_->init(cfg.cache_dir);
+    tiles_->set_disk_cache_quota_bytes(cfg.tile_cache_max_bytes);
 
     pipeline_ = std::make_unique<ThumbnailPipeline>(queue, cfg.db_path, session_id);
     pipeline_->start(WorkPermit::limit());

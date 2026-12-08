@@ -897,6 +897,149 @@ void TileManager::init(const std::string& cache_dir) {
     cache_dir_ = cache_dir + "/tiles";
 }
 
+void TileManager::set_disk_cache_quota_bytes(uint64_t max_bytes) {
+    disk_cache_quota_bytes_.store(max_bytes, std::memory_order_relaxed);
+}
+
+uint64_t TileManager::disk_cache_quota_bytes() const {
+    return disk_cache_quota_bytes_.load(std::memory_order_relaxed);
+}
+
+TileManager::TileDiskCacheStats TileManager::inspect_disk_cache(const std::string& tiles_dir) {
+    TileDiskCacheStats stats;
+    if (tiles_dir.empty()) return stats;
+    std::error_code ec;
+    if (!fs::exists(tiles_dir, ec) || !fs::is_directory(tiles_dir, ec)) return stats;
+
+    for (const auto& entry : fs::directory_iterator(tiles_dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code entry_ec;
+        if (entry.is_directory(entry_ec) && !entry_ec) {
+            if (fs::is_regular_file(entry.path() / "v3" / "ready.marker", entry_ec) && !entry_ec) {
+                ++stats.pyramid_count;
+            }
+            for (const auto& sub : fs::recursive_directory_iterator(
+                     entry.path(), fs::directory_options::skip_permission_denied, entry_ec)) {
+                if (entry_ec) { entry_ec.clear(); continue; }
+                std::error_code f_ec;
+                if (sub.is_regular_file(f_ec) && !f_ec) {
+                    ++stats.file_count;
+                    auto sz = sub.file_size(f_ec);
+                    if (!f_ec) stats.total_bytes += sz;
+                }
+            }
+        } else if (entry.is_regular_file(entry_ec) && !entry_ec) {
+            ++stats.file_count;
+            auto sz = entry.file_size(entry_ec);
+            if (!entry_ec) stats.total_bytes += sz;
+        }
+    }
+    return stats;
+}
+
+uint64_t TileManager::enforce_disk_cache_quota(const std::string& tiles_dir,
+                                               uint64_t max_bytes,
+                                               const std::string& keep_hash) {
+    if (max_bytes == 0 || tiles_dir.empty()) return 0;
+    std::error_code ec;
+    if (!fs::exists(tiles_dir, ec) || !fs::is_directory(tiles_dir, ec)) return 0;
+
+    struct PyramidEntry {
+        fs::path path;
+        std::string name;
+        uint64_t bytes = 0;
+        fs::file_time_type last_used{};
+    };
+
+    std::vector<PyramidEntry> entries;
+    uint64_t total_bytes = 0;
+
+    for (const auto& entry : fs::directory_iterator(tiles_dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code item_ec;
+        if (!entry.is_directory(item_ec) || item_ec) continue;
+
+        PyramidEntry pe;
+        pe.path = entry.path();
+        pe.name = entry.path().filename().string();
+
+        const fs::path marker = pe.path / "v3" / "ready.marker";
+        std::error_code t_ec;
+        if (fs::is_regular_file(marker, t_ec) && !t_ec) {
+            pe.last_used = fs::last_write_time(marker, t_ec);
+        } else {
+            t_ec.clear();
+            pe.last_used = fs::last_write_time(pe.path, t_ec);
+        }
+
+        std::error_code walk_ec;
+        for (const auto& sub : fs::recursive_directory_iterator(
+                 pe.path, fs::directory_options::skip_permission_denied, walk_ec)) {
+            if (walk_ec) { walk_ec.clear(); continue; }
+            std::error_code f_ec;
+            if (sub.is_regular_file(f_ec) && !f_ec) {
+                auto sz = sub.file_size(f_ec);
+                if (!f_ec) pe.bytes += sz;
+            }
+        }
+        total_bytes += pe.bytes;
+        entries.push_back(std::move(pe));
+    }
+
+    if (total_bytes <= max_bytes) return 0;
+
+    std::sort(entries.begin(), entries.end(), [](const PyramidEntry& a, const PyramidEntry& b) {
+        if (a.last_used != b.last_used) return a.last_used < b.last_used;
+        return a.name < b.name;
+    });
+
+    uint64_t freed = 0;
+    for (const auto& pe : entries) {
+        if (total_bytes <= max_bytes) break;
+        if (!keep_hash.empty() && pe.name == keep_hash) continue;
+        std::error_code rm_ec;
+        fs::remove_all(pe.path, rm_ec);
+        if (!rm_ec) {
+            total_bytes = (pe.bytes < total_bytes) ? (total_bytes - pe.bytes) : 0;
+            freed += pe.bytes;
+        }
+    }
+    return freed;
+}
+
+uint64_t TileManager::clear_disk_cache(const std::string& tiles_dir) {
+    if (tiles_dir.empty()) return 0;
+    const auto stats = inspect_disk_cache(tiles_dir);
+    std::error_code ec;
+    if (!fs::exists(tiles_dir, ec) || !fs::is_directory(tiles_dir, ec)) return 0;
+
+    for (const auto& entry : fs::directory_iterator(tiles_dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code rm_ec;
+        fs::remove_all(entry.path(), rm_ec);
+    }
+    return stats.total_bytes;
+}
+
+uint64_t TileManager::clear_all_tiles() {
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++sequence_;
+        pending_ = false;
+        reads_.clear();
+        pending_reads_.clear();
+        failed_reads_.clear();
+        ready_.clear();
+        cache_.clear();
+        cache_map_.clear();
+        cache_bytes_ = 0;
+        dir = cache_dir_;
+        wake_.notify_all();
+    }
+    return clear_disk_cache(dir);
+}
+
 void TileManager::cancel() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++sequence_;
@@ -1109,7 +1252,10 @@ void TileManager::generate_worker() {
             if (!current(req)) continue;
 
             int built_max_level = expected_max_level;
-            if (!valid && !generate_tiles(req, probe, built_max_level)) {
+            if (valid) {
+                std::error_code touch_ec;
+                fs::last_write_time(dir / "ready.marker", fs::file_time_type::clock::now(), touch_ec);
+            } else if (!generate_tiles(req, probe, built_max_level)) {
                 fail(req, "Could not generate image tiles. Check the source image and cache permissions.");
                 continue;
             }
@@ -1277,5 +1423,9 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
     }
     std::error_code rm_ec;
     fs::remove_all(old_dir, rm_ec);
+    const uint64_t quota = disk_cache_quota_bytes_.load(std::memory_order_relaxed);
+    if (quota > 0) {
+        enforce_disk_cache_quota(cache_dir, quota, req.hash);
+    }
     return true;
 }

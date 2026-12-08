@@ -8,8 +8,12 @@
 #include "view_config.h"
 #include "gui/main_window.h"
 #include "gui/app_settings.h"
+#include "gui/tile_manager.h"
+#include "database.h"
 #include "cli/cli_scan.h"
 #include "cli/pdf.h"
+#include <iomanip>
+#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -49,6 +53,9 @@ int main(int argc, char* argv[]) {
             ("layout-pad-bottom", "Layout padding bottom in pixels", cxxopts::value<int>())
             ("layout-pad-left", "Layout padding left in pixels", cxxopts::value<int>())
             ("layout-pad-right", "Layout padding right in pixels", cxxopts::value<int>())
+            ("cache-info", "Display LMDB cache and tile cache disk usage statistics")
+            ("prune-cache", "Garbage-collect stale LMDB entries and enforce tile cache disk quota")
+            ("clear-tiles", "Remove all cached tile pyramids from disk")
             ("v,verbose", "Enable verbose output")
             ;
 
@@ -96,6 +103,99 @@ int main(int argc, char* argv[]) {
         bool no_archives = no_containers || result.count("no-archives") > 0;
         std::string explicit_db = result.count("database") ? result["database"].as<std::string>() : "";
         bool verbose = result.count("verbose") > 0;
+
+        // Mode 0: Cache Maintenance CLI (--cache-info / --prune-cache / --clear-tiles)
+        if (result.count("cache-info") || result.count("prune-cache") || result.count("clear-tiles")) {
+            auto format_bytes = [](uint64_t bytes) -> std::string {
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(1);
+                if (bytes >= 1024ULL * 1024 * 1024) {
+                    oss << (static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0)) << " GB";
+                } else if (bytes >= 1024ULL * 1024) {
+                    oss << (static_cast<double>(bytes) / (1024.0 * 1024.0)) << " MB";
+                } else if (bytes >= 1024ULL) {
+                    oss << (static_cast<double>(bytes) / 1024.0) << " KB";
+                } else {
+                    oss << bytes << " B";
+                }
+                return oss.str();
+            };
+
+            AppSettings settings;
+            settings.load();
+            const std::string cache_dir = AppSettings::get_cache_dir();
+            const std::string tiles_dir = (fs::path(cache_dir) / "tiles").string();
+            const std::string target_dir = raw_inputs.empty() ? "" : raw_inputs[0];
+            const std::string db_path = AppSettings::resolve_db_path(explicit_db, target_dir);
+
+            if (result.count("clear-tiles")) {
+                const uint64_t freed = TileManager::clear_disk_cache(tiles_dir);
+                std::cout << "Cleared tile cache (" << tiles_dir << "): freed "
+                          << format_bytes(freed) << std::endl;
+            }
+
+            if (result.count("prune-cache")) {
+                DatabaseManager db;
+                if (!db.open(db_path)) {
+                    std::cerr << "Error: Could not open database: " << db_path << std::endl;
+                    return 1;
+                }
+                int last_checked = 0, last_total = 0;
+                const int pruned = db.garbage_collect(
+                    tiles_dir,
+                    [&](int checked, int total, int) {
+                        last_checked = checked;
+                        last_total = total;
+                    });
+                if (pruned < 0) {
+                    std::cerr << "Error: Database garbage collection failed." << std::endl;
+                    return 1;
+                }
+                std::cout << "Database GC (" << db_path << "): checked " << last_checked
+                          << "/" << last_total << ", pruned " << pruned << " stale entries." << std::endl;
+
+                if (settings.tile_cache_max_mb > 0) {
+                    const uint64_t quota_bytes = static_cast<uint64_t>(settings.tile_cache_max_mb) * 1024ULL * 1024ULL;
+                    const uint64_t freed = TileManager::enforce_disk_cache_quota(tiles_dir, quota_bytes);
+                    std::cout << "Tile cache quota (" << settings.tile_cache_max_mb
+                              << " MB): reclaimed " << format_bytes(freed) << std::endl;
+                } else {
+                    std::cout << "Tile cache quota: Unlimited (no eviction performed)" << std::endl;
+                }
+            }
+
+            if (result.count("cache-info")) {
+                uint64_t db_bytes = 0;
+                std::error_code ec;
+                if (fs::is_directory(db_path, ec)) {
+                    for (const auto& entry : fs::recursive_directory_iterator(
+                             db_path, fs::directory_options::skip_permission_denied, ec)) {
+                        if (ec) { ec.clear(); continue; }
+                        std::error_code f_ec;
+                        if (entry.is_regular_file(f_ec) && !f_ec) {
+                            auto sz = entry.file_size(f_ec);
+                            if (!f_ec) db_bytes += sz;
+                        }
+                    }
+                } else if (fs::is_regular_file(db_path, ec)) {
+                    db_bytes = fs::file_size(db_path, ec);
+                }
+
+                const auto tile_stats = TileManager::inspect_disk_cache(tiles_dir);
+                std::cout << "Cache Directory: " << cache_dir << "\n";
+                std::cout << "LMDB Database:   " << db_path << " (" << format_bytes(db_bytes) << ")\n";
+                std::cout << "Tile Cache:      " << tiles_dir << " ("
+                          << tile_stats.pyramid_count << " pyramids, "
+                          << tile_stats.file_count << " files, "
+                          << format_bytes(tile_stats.total_bytes) << ")\n";
+                if (settings.tile_cache_max_mb > 0) {
+                    std::cout << "Tile Limit:      " << settings.tile_cache_max_mb << " MB\n";
+                } else {
+                    std::cout << "Tile Limit:      Unlimited\n";
+                }
+            }
+            return 0;
+        }
 
         // Mode 1: Headless Directory / File Scan
         if (result.count("scan")) {

@@ -26,6 +26,7 @@ struct AppSettings {
     int info_panel_font_size = 12;
     bool show_minimap = true;
     std::string external_editor;
+    int tile_cache_max_mb = 4096; // 4 GB default; 0 = unlimited
 
     static std::string get_cache_dir();
     static std::string get_settings_path();

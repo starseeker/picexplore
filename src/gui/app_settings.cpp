@@ -227,6 +227,8 @@ void AppSettings::load() {
             show_minimap = (val == "true" || val == "1");
         } else if (key == "external_editor") {
             external_editor = val;
+        } else if (key == "tile_cache_max_mb") {
+            try { int mb = std::stoi(val); if (mb >= 0 && mb <= 1048576) tile_cache_max_mb = mb; } catch (...) {}
         }
     }
 }
@@ -260,7 +262,8 @@ void AppSettings::save() const {
         out << "  \"info_panel_width\": " << info_panel_width << ",\n";
         out << "  \"info_panel_font_size\": " << info_panel_font_size << ",\n";
         out << "  \"show_minimap\": " << (show_minimap ? "true" : "false") << ",\n";
-        out << "  \"external_editor\": \"" << escape_json_string(external_editor) << "\"\n";
+        out << "  \"external_editor\": \"" << escape_json_string(external_editor) << "\",\n";
+        out << "  \"tile_cache_max_mb\": " << tile_cache_max_mb << "\n";
         out << "}\n";
         out.flush();
         if (!out.good()) {

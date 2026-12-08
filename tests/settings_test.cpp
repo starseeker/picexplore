@@ -28,6 +28,7 @@ int main() {
     s.info_panel_width = 340;
     s.info_panel_font_size = 18;
     s.show_minimap = false;
+    s.tile_cache_max_mb = 2048;
 
     s.save();
 
@@ -51,6 +52,7 @@ int main() {
     assert(loaded.info_panel_width == 340);
     assert(loaded.info_panel_font_size == 18);
     assert(loaded.show_minimap == false);
+    assert(loaded.tile_cache_max_mb == 2048);
 
     // Test fresh default settings
     AppSettings fresh;
@@ -59,6 +61,7 @@ int main() {
     assert(fresh.info_panel_width == 280);
     assert(fresh.info_panel_font_size == 12);
     assert(fresh.show_minimap == true);
+    assert(fresh.tile_cache_max_mb == 4096);
 
     // Test different sort orders
     std::vector<std::string> sort_orders = {

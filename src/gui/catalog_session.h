@@ -28,6 +28,7 @@ public:
         bool include_archives = true;
         bool has_explicit_files = false;
         std::vector<std::string> explicit_files;
+        uint64_t tile_cache_max_bytes = 4096ULL * 1024 * 1024;
     };
 
     CatalogSession() = default;

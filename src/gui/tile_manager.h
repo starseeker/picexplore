@@ -20,10 +20,25 @@ public:
         int height = 0;
     };
 
+    struct TileDiskCacheStats {
+        size_t pyramid_count = 0;
+        size_t file_count = 0;
+        uint64_t total_bytes = 0;
+    };
+
     TileManager(moodycamel::ConcurrentQueue<UpdateEvent>& queue, uint64_t session = 0);
     ~TileManager();
 
     void init(const std::string& cache_dir);
+    void set_disk_cache_quota_bytes(uint64_t max_bytes);
+    uint64_t disk_cache_quota_bytes() const;
+    uint64_t clear_all_tiles();
+
+    static TileDiskCacheStats inspect_disk_cache(const std::string& tiles_dir);
+    static uint64_t enforce_disk_cache_quota(const std::string& tiles_dir,
+                                             uint64_t max_bytes,
+                                             const std::string& keep_hash = "");
+    static uint64_t clear_disk_cache(const std::string& tiles_dir);
     void request_tiles(size_t image_id, const std::string& filepath, const std::string& hash,
                        uint64_t revision = 1, uint64_t request = 0);
     void cancel();
@@ -108,4 +123,5 @@ private:
     size_t cache_bytes_ = 0;
     size_t max_cache_bytes_ = 384ULL * 1024 * 1024;
     size_t max_pending_reads_ = 1024;
+    std::atomic<uint64_t> disk_cache_quota_bytes_{4096ULL * 1024 * 1024};
 };
