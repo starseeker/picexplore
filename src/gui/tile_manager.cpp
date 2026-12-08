@@ -1,6 +1,7 @@
 #include "tile_manager.h"
 #include "../platform.h"
 #include "../pdf_image_provider.h"
+#include "../djvu_image_reader.h"
 #include "../archive_image_provider.h"
 #include "utils.h"
 #include <png.h>
@@ -1031,6 +1032,28 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
         int rows_pushed = 0;
         built = default_pdf_image_provider().stream_image_rows(
             vp.container_path, vp.obj_num, streamed_w, streamed_h,
+            [&](int y, const uint8_t* rgb_row) -> bool {
+                if (!keep_going() || streamed_w != probe.width || streamed_h != probe.height) return false;
+                if (!builder.push_row(rgb_row)) return false;
+                ++rows_pushed;
+                if (((y + 1) % TILE_SIZE) == 0 || y + 1 == probe.height) {
+                    on_progress((y + 1 + TILE_SIZE - 1) / TILE_SIZE, total_stripes);
+                }
+                return true;
+            }, &stop_);
+        if (built) {
+            built = (rows_pushed == probe.height) && builder.finish();
+        }
+    } else if ((vp.is_virtual && vp.kind == ContainerKind::Djvu) ||
+               (!vp.is_virtual && probe.format == ImageFormat::DJVU)) {
+        const std::string& djvu_path = (vp.is_virtual && vp.kind == ContainerKind::Djvu)
+            ? vp.container_path : req.path;
+        const int djvu_page = (vp.is_virtual && vp.kind == ContainerKind::Djvu) ? vp.page : 1;
+        const int total_stripes = (probe.height + TILE_SIZE - 1) / TILE_SIZE;
+        int streamed_w = 0, streamed_h = 0;
+        int rows_pushed = 0;
+        built = default_djvu_image_provider().stream_page_rows(
+            djvu_path, djvu_page, streamed_w, streamed_h,
             [&](int y, const uint8_t* rgb_row) -> bool {
                 if (!keep_going() || streamed_w != probe.width || streamed_h != probe.height) return false;
                 if (!builder.push_row(rgb_row)) return false;

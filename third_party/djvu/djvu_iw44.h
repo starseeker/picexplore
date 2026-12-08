@@ -32,6 +32,13 @@ public:
     bool to_rgb(RgbImage& out, uint32_t subsample = 1,
                 const std::atomic<bool>* cancelled = nullptr) const;
 
+    // Reconstruct a top-down horizontal band [top_y_start, top_y_end) at full resolution (subsample = 1)
+    // using bounded-memory windowed inverse wavelet transform (8-block halo = bit-exact vs full decode).
+    // Writes (top_y_end - top_y_start) * width_ * 3 bytes to rgb_out.
+    bool to_rgb_band(uint32_t top_y_start, uint32_t top_y_end,
+                     std::vector<uint8_t>& rgb_out,
+                     const std::atomic<bool>* cancelled = nullptr) const;
+
 private:
     struct PlaneDecoder;
 

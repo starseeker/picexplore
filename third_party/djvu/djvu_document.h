@@ -89,6 +89,14 @@ public:
                      const ExternalCodecFn& ext_codec = nullptr,
                      const std::atomic<bool>* cancelled = nullptr) const;
 
+    // Stream full-resolution RGB24 rows top-to-bottom for bounded-memory tile pyramid building.
+    // Uses banded IW44 reconstruction (256-row bands) so large scans stream without a full-page RGB buffer.
+    using RowCallback = std::function<bool(uint32_t y, const uint8_t* rgb_row)>;
+    bool stream_page_rows(size_t page_idx, uint32_t& out_w, uint32_t& out_h,
+                          const RowCallback& on_row,
+                          const ExternalCodecFn& ext_codec = nullptr,
+                          const std::atomic<bool>* cancelled = nullptr) const;
+
     // Fast probe of a DjVu file header without decoding any page pixels (returns page count + first page info).
     static bool probe_file(const std::string& path, std::vector<PageDesc>& out_pages);
 

@@ -239,6 +239,37 @@ bool DjvuImageProvider::decode_page(const std::string& djvu_path, int page_1base
     return true;
 }
 
+bool DjvuImageProvider::stream_page_rows(const std::string& djvu_path, int page_1based,
+                                         int& out_w, int& out_h,
+                                         const std::function<bool(int y, const uint8_t* rgb_row)>& on_row,
+                                         const std::atomic<bool>* cancelled) {
+    out_w = out_h = 0;
+    if (!on_row || page_1based < 1) return false;
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+    auto entry = impl_->get_or_open(djvu_path);
+    if (!entry) return false;
+    const size_t idx = static_cast<size_t>(page_1based - 1);
+    if (idx >= entry->doc.page_count()) return false;
+
+    uint32_t uw = 0, uh = 0;
+    std::lock_guard<std::mutex> lk(entry->render_mu);
+    const bool ok = entry->doc.stream_page_rows(
+        idx, uw, uh,
+        [&](uint32_t y, const uint8_t* row) -> bool {
+            if (out_w == 0) {
+                out_w = static_cast<int>(uw);
+                out_h = static_cast<int>(uh);
+            }
+            return on_row(static_cast<int>(y), row);
+        },
+        decode_djvu_external_codec, cancelled);
+    if (ok) {
+        out_w = static_cast<int>(uw);
+        out_h = static_cast<int>(uh);
+    }
+    return ok;
+}
+
 DjvuImageProvider& default_djvu_image_provider() {
     static DjvuImageProvider instance;
     return instance;

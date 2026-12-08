@@ -3,6 +3,7 @@
 #include "utils.h"
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,6 +36,11 @@ public:
                      int max_w, int max_h,
                      std::vector<uint8_t>& rgb_out, int& out_w, int& out_h,
                      const std::atomic<bool>* cancelled = nullptr);
+
+    bool stream_page_rows(const std::string& djvu_path, int page_1based,
+                          int& out_w, int& out_h,
+                          const std::function<bool(int y, const uint8_t* rgb_row)>& on_row,
+                          const std::atomic<bool>* cancelled = nullptr);
 
     void clear_cache();
 

@@ -4,6 +4,7 @@
 #include "djvu_image_reader.h"
 #include "djvu_zp.h"
 #include "gui/scan_coordinator.h"
+#include "gui/tile_manager.h"
 #include "utils.h"
 
 #include <cassert>
@@ -507,6 +508,90 @@ int main() {
             assert(idone && idiscovered == 4);
             std::cout << "[Indirect DJVM Dedup + LMDB Cache] 4/4 unique pages verified\n";
         }
+    }
+
+    // --- Test I: Multi-band IW44 + Compound DjVu stream_page_rows bit-exact vs render_page ---
+    {
+        // Build a 600x700 color photo (spans 3 x 256-row bands!) to exercise IW44 band boundaries & halo
+        const int BW = 600, BH = 700;
+        const std::string big_ppm = root + "/big_color.ppm";
+        const std::string big_djvu = root + "/big_color.djvu";
+        std::vector<uint8_t> big_rgb(size_t(BW) * BH * 3);
+        for (int y = 0; y < BH; ++y) {
+            for (int x = 0; x < BW; ++x) {
+                const size_t i = (size_t(y) * BW + x) * 3;
+                big_rgb[i + 0] = static_cast<uint8_t>((x * 255) / (BW - 1));
+                big_rgb[i + 1] = static_cast<uint8_t>((y * 255) / (BH - 1));
+                big_rgb[i + 2] = static_cast<uint8_t>(((x + y) * 127) / (BW + BH));
+            }
+        }
+        assert(write_ppm(big_ppm, BW, BH, big_rgb));
+        assert(run_shell("c44 -slice 74+13+10 '" + big_ppm + "' '" + big_djvu + "'"));
+
+        auto check_stream_matches_render = [](const std::string& path, int page_1based, const char* label) {
+            std::vector<uint8_t> full_rgb;
+            int fw = 0, fh = 0;
+            assert(default_djvu_image_provider().decode_page(path, page_1based, 0, 0, full_rgb, fw, fh));
+            assert(fw > 0 && fh > 0);
+
+            std::vector<uint8_t> streamed_rgb(size_t(fw) * fh * 3, 0);
+            int sw = 0, sh = 0;
+            int rows = 0;
+            assert(default_djvu_image_provider().stream_page_rows(
+                path, page_1based, sw, sh,
+                [&](int y, const uint8_t* row) -> bool {
+                    assert(y == rows);
+                    assert(sw == fw && sh == fh);
+                    std::copy_n(row, size_t(fw) * 3, streamed_rgb.data() + size_t(y) * fw * 3);
+                    ++rows;
+                    return true;
+                }));
+            assert(rows == fh);
+            const auto diff = compare_rgb(streamed_rgb, full_rgb);
+            std::cout << "[Stream vs Render: " << label << "] " << fw << "x" << fh
+                      << " max_diff=" << diff.max_diff << " diff_px=" << diff.diff_pixels << "\n";
+            assert(diff.max_diff == 0 && diff.diff_pixels == 0);
+        };
+
+        check_stream_matches_render(big_djvu, 1, "600x700 Color IW44 (3 bands)");
+        check_stream_matches_render(book_djvu, 1, "Bundled Page 1 (IW44)");
+        check_stream_matches_render(book_djvu, 3, "Bundled Page 3 (JB2 Bitonal)");
+        check_stream_matches_render(book_djvu, 4, "Bundled Page 4 (Compound FGbz+BG44)");
+
+        // --- Test J: TileManager pyramid streaming on DjVu virtual page ---
+        const std::string vbig = make_virtual_djvu_path(big_djvu, 1);
+        const auto pr = probe_image(vbig);
+        assert(pr && pr.format == ImageFormat::DJVU && pr.supports_tiles && pr.width == BW && pr.height == BH);
+
+        std::string hash;
+        assert(compute_file_hash(vbig, hash) && !hash.empty());
+
+        moodycamel::ConcurrentQueue<UpdateEvent> tq;
+        TileManager tm(tq, 1);
+        tm.init(root + "/tile_cache");
+        tm.request_tiles(1, vbig, hash, 1, 1);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        bool ready = false;
+        while (std::chrono::steady_clock::now() < deadline && !ready) {
+            UpdateEvent ev;
+            if (tq.try_dequeue(ev)) {
+                if (ev.type == UpdateEvent::Type::TILES_READY) ready = true;
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        assert(ready && tm.are_tiles_ready(hash) && tm.max_zoom_level(hash) >= 1);
+        // Trigger disk read of tile (0,0) at zoom 0 and wait for TILE_LOADED
+        (void)tm.get_tile(hash, 0, 0, 0);
+        std::shared_ptr<const TileManager::Tile> tile0;
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline && !tile0) {
+            tile0 = tm.get_cached_tile_only(hash, 0, 0, 0);
+            if (!tile0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(tile0 && tile0->width == TileManager::TILE_SIZE && tile0->height == TileManager::TILE_SIZE);
+        std::cout << "[DjVu TileManager Pyramid] 600x700 z0..z" << tm.max_zoom_level(hash)
+                  << " tile(0,0) verified (" << tile0->width << "x" << tile0->height << ")\n";
     }
 
     fs::remove_all(root);

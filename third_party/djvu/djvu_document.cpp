@@ -846,4 +846,250 @@ bool DjvuDocument::render_page(size_t page_idx, RgbImage& out,
     return !out.empty();
 }
 
+bool DjvuDocument::stream_page_rows(size_t page_idx, uint32_t& out_w, uint32_t& out_h,
+                                    const RowCallback& on_row,
+                                    const ExternalCodecFn& ext_codec,
+                                    const std::atomic<bool>* cancelled) const {
+    out_w = 0;
+    out_h = 0;
+    if (!on_row || page_idx >= pages_.size()) return false;
+    const PageDesc& pd = pages_[page_idx];
+    const PageInfo& info = pd.info;
+    const uint32_t page_w = info.width;
+    const uint32_t page_h = info.height;
+    if (page_w == 0u || page_h == 0u) return false;
+
+    // For 90/270 degree rotations, delegate to full render_page when within safe memory bounds.
+    if (info.rotation == Rotation::Cw90 || info.rotation == Rotation::Ccw90) {
+        if (static_cast<uint64_t>(page_w) * page_h > RgbImage::MAX_PIXELS) return false;
+        RgbImage full;
+        if (!render_page(page_idx, full, 0, 0, ext_codec, cancelled) || full.empty()) return false;
+        out_w = full.width;
+        out_h = full.height;
+        for (uint32_t y = 0; y < full.height; ++y) {
+            if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+            if (!on_row(y, full.rgb.data() + static_cast<size_t>(y) * full.width * 3u)) return false;
+        }
+        return true;
+    }
+
+    std::vector<uint8_t> owned;
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    if (!load_component_bytes(pd.form_offset, pd.form_size, pd.is_indirect, pd.id, owned, ptr, len)) {
+        return false;
+    }
+    IffChunk page_form;
+    const bool parsed = pd.is_indirect
+                            ? parse_iff(ptr, len, page_form)
+                            : parse_iff_chunk_at(ptr, len, 0u, page_form);
+    if (!parsed || !page_form.is_form) return false;
+
+    out_w = page_w;
+    out_h = page_h;
+    const bool rot180 = (info.rotation == Rotation::Rot180);
+    constexpr uint32_t kBandRows = 256u;
+
+    auto flip_row_horiz = [](uint8_t* row, uint32_t w) {
+        for (uint32_t x = 0; x < w / 2u; ++x) {
+            uint8_t* a = row + static_cast<size_t>(x) * 3u;
+            uint8_t* b = row + static_cast<size_t>(w - 1u - x) * 3u;
+            std::swap(a[0], b[0]);
+            std::swap(a[1], b[1]);
+            std::swap(a[2], b[2]);
+        }
+    };
+
+    // 1. Standalone IW44 image (FORM:PM44 / FORM:BM44) — stream directly via banded IW44
+    if (pd.is_iw44_only) {
+        auto chunks = page_form.find_all(page_form.form_type);
+        if (chunks.empty()) return false;
+        Iw44Image iw;
+        for (const IffChunk* c : chunks) {
+            if (!iw.decode_chunk(c->data, c->length, cancelled)) return false;
+        }
+        if (iw.width() != page_w || iw.height() != page_h) return false;
+        std::vector<uint8_t> band;
+        for (uint32_t dy0 = 0; dy0 < page_h; dy0 += kBandRows) {
+            if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+            const uint32_t dy1 = std::min(page_h, dy0 + kBandRows);
+            const uint32_t sy0 = rot180 ? (page_h - dy1) : dy0;
+            const uint32_t sy1 = rot180 ? (page_h - dy0) : dy1;
+            if (!iw.to_rgb_band(sy0, sy1, band, cancelled)) return false;
+            const uint32_t bh = dy1 - dy0;
+            for (uint32_t i = 0; i < bh; ++i) {
+                const uint32_t src_i = rot180 ? (bh - 1u - i) : i;
+                uint8_t* rptr = band.data() + static_cast<size_t>(src_i) * page_w * 3u;
+                if (rot180) flip_row_horiz(rptr, page_w);
+                if (!on_row(dy0 + i, rptr)) return false;
+            }
+        }
+        return true;
+    }
+
+    // 2. Compound / bitonal FORM:DJVU — decode sparse IW44 BG44 (or external BG), FG, JB2 mask
+    Iw44Image bg_iw;
+    bool has_bg_iw = false;
+    RgbImage bg_ext;
+    const auto bg44_chunks = page_form.find_all(FOURCC_BG44);
+    if (!bg44_chunks.empty()) {
+        for (const IffChunk* c : bg44_chunks) {
+            if (!bg_iw.decode_chunk(c->data, c->length, cancelled)) return false;
+        }
+        if (!iw44_reduction_is_legal(page_w, page_h, bg_iw.width(), bg_iw.height())) return false;
+        has_bg_iw = true;
+    } else if (const IffChunk* bgjp = page_form.find_first(FOURCC_BGJP)) {
+        if (ext_codec) (void)ext_codec(bgjp->data, bgjp->length, false, bg_ext);
+    } else if (const IffChunk* bg2k = page_form.find_first(FOURCC_BG2K)) {
+        if (ext_codec) (void)ext_codec(bg2k->data, bg2k->length, true, bg_ext);
+    }
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
+    bool has_fgbz = false;
+    FgbzPalette fgbz;
+    if (const IffChunk* fgbz_c = page_form.find_first(FOURCC_FGBZ)) {
+        if (parse_fgbz_chunk(fgbz_c->data, fgbz_c->length, fgbz) && !fgbz.colors.empty()) {
+            has_fgbz = true;
+        }
+    }
+    RgbImage fg_img;
+    if (!has_fgbz) {
+        const auto fg44_chunks = page_form.find_all(FOURCC_FG44);
+        if (!fg44_chunks.empty()) {
+            Iw44Image fg_iw;
+            for (const IffChunk* c : fg44_chunks) {
+                if (!fg_iw.decode_chunk(c->data, c->length, cancelled)) return false;
+            }
+            if (!fg_iw.to_rgb(fg_img, 1u, cancelled)) return false;
+        } else if (const IffChunk* fgjp = page_form.find_first(FOURCC_FGJP)) {
+            if (ext_codec) (void)ext_codec(fgjp->data, fgjp->length, false, fg_img);
+        } else if (const IffChunk* fg2k = page_form.find_first(FOURCC_FG2K)) {
+            if (ext_codec) (void)ext_codec(fg2k->data, fg2k->length, true, fg_img);
+        }
+    }
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
+    Bitmap mask;
+    std::vector<int32_t> blit_map;
+    if (const IffChunk* sjbz = page_form.find_first(FOURCC_SJBZ)) {
+        std::shared_ptr<Jb2Dict> shared_dict;
+        (void)resolve_shared_dict(page_form, shared_dict, cancelled);
+        if (has_fgbz) {
+            if (!decode_jb2_image_indexed(sjbz->data, sjbz->length, shared_dict.get(),
+                                          mask, blit_map, cancelled)) return false;
+        } else {
+            if (!decode_jb2_image(sjbz->data, sjbz->length, shared_dict.get(),
+                                  mask, 0u, cancelled)) return false;
+        }
+    }
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
+    uint8_t gamma_lut[256];
+    bool gamma_identity = true;
+    build_gamma_lut(info.gamma, gamma_lut, gamma_identity);
+
+    const bool has_fg = !fg_img.empty();
+    const bool has_mask = !mask.empty();
+    const bool has_bg_ext = !bg_ext.empty();
+    const bool bg_iw_1to1 = has_bg_iw && (bg_iw.width() == page_w && bg_iw.height() == page_h);
+    const bool bg_ext_1to1 = has_bg_ext && (bg_ext.width == page_w && bg_ext.height == page_h);
+
+    std::vector<uint8_t> row_rgb(static_cast<size_t>(page_w) * 3u);
+    RgbImage bg_band_img;
+
+    for (uint32_t dy0 = 0; dy0 < page_h; dy0 += kBandRows) {
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+        const uint32_t dy1 = std::min(page_h, dy0 + kBandRows);
+        const uint32_t sy0 = rot180 ? (page_h - dy1) : dy0;
+        const uint32_t sy1 = rot180 ? (page_h - dy0) : dy1;
+
+        uint32_t bg_band_y0 = 0;
+        if (has_bg_iw) {
+            const uint32_t bg_w = bg_iw.width();
+            const uint32_t bg_h = bg_iw.height();
+            uint32_t by0 = 0, by1 = bg_h;
+            if (bg_iw_1to1) {
+                by0 = sy0;
+                by1 = sy1;
+            } else {
+                const float f0 = ((static_cast<float>(sy0) + 0.5f) * static_cast<float>(bg_h) / static_cast<float>(page_h)) - 0.5f;
+                const float f1 = ((static_cast<float>(sy1 - 1u) + 0.5f) * static_cast<float>(bg_h) / static_cast<float>(page_h)) - 0.5f;
+                const int i0 = std::max(0, static_cast<int>(std::floor(f0)));
+                const int i1 = std::min(static_cast<int>(bg_h), static_cast<int>(std::floor(f1)) + 2);
+                by0 = static_cast<uint32_t>(i0);
+                by1 = std::max(by0 + 1u, static_cast<uint32_t>(i1));
+            }
+            bg_band_y0 = by0;
+            bg_band_img.width = bg_w;
+            bg_band_img.height = by1 - by0;
+            if (!bg_iw.to_rgb_band(by0, by1, bg_band_img.rgb, cancelled)) return false;
+        }
+
+        const uint32_t bh = dy1 - dy0;
+        for (uint32_t i = 0; i < bh; ++i) {
+            if ((i & 63u) == 0u && cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+            const uint32_t oy = rot180 ? (sy1 - 1u - i) : (sy0 + i);
+            const uint32_t fg_y = has_fg ? std::min<uint32_t>(fg_img.height - 1u,
+                                      static_cast<uint32_t>((static_cast<uint64_t>(oy) * fg_img.height) / page_h)) : 0u;
+            const float bg_sy_iw = has_bg_iw
+                ? ((((static_cast<float>(oy) + 0.5f) * static_cast<float>(bg_iw.height()) / static_cast<float>(page_h)) - 0.5f) -
+                   static_cast<float>(bg_band_y0))
+                : 0.0f;
+            const float bg_sy_ext = has_bg_ext
+                ? (((static_cast<float>(oy) + 0.5f) * static_cast<float>(bg_ext.height) / static_cast<float>(page_h)) - 0.5f)
+                : 0.0f;
+
+            uint8_t* dst = row_rgb.data();
+            for (uint32_t ox = 0; ox < page_w; ++ox) {
+                uint8_t br = 255, bg = 255, bb = 255;
+                if (has_bg_iw) {
+                    if (bg_iw_1to1) {
+                        const uint8_t* p = bg_band_img.rgb.data() +
+                            (static_cast<size_t>(oy - bg_band_y0) * page_w + ox) * 3u;
+                        br = p[0]; bg = p[1]; bb = p[2];
+                    } else {
+                        const float bg_sx = ((static_cast<float>(ox) + 0.5f) * static_cast<float>(bg_iw.width()) / static_cast<float>(page_w)) - 0.5f;
+                        sample_bilinear_rgb(bg_band_img, bg_sx, bg_sy_iw, br, bg, bb);
+                    }
+                } else if (has_bg_ext) {
+                    if (bg_ext_1to1) {
+                        const uint8_t* p = bg_ext.rgb.data() + (static_cast<size_t>(oy) * page_w + ox) * 3u;
+                        br = p[0]; bg = p[1]; bb = p[2];
+                    } else {
+                        const float bg_sx = ((static_cast<float>(ox) + 0.5f) * static_cast<float>(bg_ext.width) / static_cast<float>(page_w)) - 0.5f;
+                        sample_bilinear_rgb(bg_ext, bg_sx, bg_sy_ext, br, bg, bb);
+                    }
+                }
+
+                uint8_t r = br, g = bg, b = bb;
+                if (has_mask && ox < mask.width && oy < mask.height && mask.get(ox, oy)) {
+                    if (has_fgbz) {
+                        const PaletteColor pc = lookup_fgbz_color(fgbz, blit_map, mask.width, ox, oy);
+                        r = pc.r; g = pc.g; b = pc.b;
+                    } else if (has_fg) {
+                        const uint32_t fx = std::min<uint32_t>(fg_img.width - 1u,
+                            static_cast<uint32_t>((static_cast<uint64_t>(ox) * fg_img.width) / page_w));
+                        const uint8_t* fp = fg_img.rgb.data() + (static_cast<size_t>(fg_y) * fg_img.width + fx) * 3u;
+                        r = fp[0]; g = fp[1]; b = fp[2];
+                    } else {
+                        r = g = b = 0;
+                    }
+                }
+
+                if (!gamma_identity) {
+                    r = gamma_lut[r];
+                    g = gamma_lut[g];
+                    b = gamma_lut[b];
+                }
+                dst[ox * 3u + 0u] = r;
+                dst[ox * 3u + 1u] = g;
+                dst[ox * 3u + 2u] = b;
+            }
+            if (rot180) flip_row_horiz(dst, page_w);
+            if (!on_row(dy0 + i, dst)) return false;
+        }
+    }
+    return true;
+}
+
 } // namespace djvu

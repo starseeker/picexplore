@@ -620,6 +620,54 @@ struct Iw44Image::PlaneDecoder {
         inverse_wavelet_transform_from(plane, width, height, subsample, 16u);
         return plane;
     }
+
+    // Reconstruct a vertical slice of blocks [first_block, last_block) at sub = 1 or 2.
+    FlatPlane reconstruct_window(size_t first_block, size_t last_block, size_t sub) const {
+        const auto& zz = zigzag_tables();
+        const size_t block_rows = div_ceil(height, 32u);
+        const size_t clamped_last = std::min(last_block, block_rows);
+        const size_t side = 32u / sub;
+        const size_t stride = block_cols * side;
+        const size_t band_rows = (clamped_last - first_block) * side;
+
+        FlatPlane plane;
+        plane.stride = stride;
+        plane.data.resize(stride * band_rows);
+
+        int16_t full[1024];
+        const size_t block_elems = side * side;
+        for (size_t r = first_block; r < clamped_last; ++r) {
+            for (size_t c = 0; c < block_cols; ++c) {
+                blocks[r * block_cols + c].materialize(full, block_elems);
+                const size_t row_base = (r - first_block) * side;
+                const size_t col_base = c * side;
+                if (sub == 1u) {
+                    for (size_t row = 0; row < 32u; ++row) {
+                        int16_t* dst = plane.data.data() + (row_base + row) * stride + col_base;
+                        const uint16_t* inv = zz.inv.data() + row * 32u;
+                        for (size_t col = 0; col < 32u; ++col) {
+                            dst[col] = full[inv[col]];
+                        }
+                    }
+                } else {
+                    for (size_t row = 0; row < 16u; ++row) {
+                        int16_t* dst = plane.data.data() + (row_base + row) * stride + col_base;
+                        const uint8_t* inv = zz.inv_sub2.data() + row * 16u;
+                        for (size_t col = 0; col < 16u; ++col) {
+                            dst[col] = full[inv[col]];
+                        }
+                    }
+                }
+            }
+        }
+
+        const size_t logical_h = (clamped_last == block_rows)
+            ? (div_ceil(height, sub) - first_block * side)
+            : band_rows;
+        const size_t logical_w = div_ceil(width, sub);
+        inverse_wavelet_transform_from(plane, logical_w, logical_h, 1u, 16u / sub);
+        return plane;
+    }
 };
 
 Iw44Image::Iw44Image() = default;
@@ -780,6 +828,95 @@ bool Iw44Image::to_rgb(RgbImage& out, uint32_t subsample,
         for (uint32_t col = 0; col < w; ++col) {
             const size_t sc = (sub == 1u || compact) ? col : (static_cast<size_t>(col) * sub);
             const uint8_t gray = clamp_u8(127 - normalize_coef(yr[sc]));
+            dst[col * 3u + 0u] = gray;
+            dst[col * 3u + 1u] = gray;
+            dst[col * 3u + 2u] = gray;
+        }
+    }
+    return true;
+}
+
+bool Iw44Image::to_rgb_band(uint32_t top_y_start, uint32_t top_y_end,
+                            std::vector<uint8_t>& rgb_out,
+                            const std::atomic<bool>* cancelled) const {
+    if (!y_ || width_ == 0u || height_ == 0u) return false;
+    if (top_y_start >= height_) return false;
+    const uint32_t y_end = std::min(top_y_end, height_);
+    if (y_end <= top_y_start) return false;
+
+    const uint32_t out_rows = y_end - top_y_start;
+    rgb_out.resize(static_cast<size_t>(out_rows) * width_ * 3u);
+
+    // DjVu rows are bottom-to-top: top_y in [top_y_start, y_end) -> bt_row in [bt_start, bt_end)
+    const size_t bt_start = height_ - y_end;
+    const size_t bt_end = height_ - top_y_start;
+    const size_t block_rows = div_ceil(height_, 32u);
+    constexpr size_t BAND_HALO_BLOCKS = 8u;
+    const size_t req_first = bt_start / 32u;
+    const size_t req_last = div_ceil(bt_end, 32u);
+    const size_t win_first = (req_first > BAND_HALO_BLOCKS) ? (req_first - BAND_HALO_BLOCKS) : 0u;
+    const size_t win_last = std::min(block_rows, req_last + BAND_HALO_BLOCKS);
+    const size_t y_row_origin = win_first * 32u;
+
+    const FlatPlane yp = y_->reconstruct_window(win_first, win_last, 1u);
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
+    if (is_color_) {
+        if (!cb_ || !cr_) return false;
+        const size_t chroma_sub = chroma_half_ ? 2u : 1u;
+        const size_t chroma_origin = win_first * (32u / chroma_sub);
+        const FlatPlane cbp = cb_->reconstruct_window(win_first, win_last, chroma_sub);
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+        const FlatPlane crp = cr_->reconstruct_window(win_first, win_last, chroma_sub);
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+
+        for (uint32_t i = 0; i < out_rows; ++i) {
+            const uint32_t top_y = top_y_start + i;
+            const size_t bt_row = height_ - 1u - top_y;
+            const size_t local_y = bt_row - y_row_origin;
+            uint8_t* dst = rgb_out.data() + static_cast<size_t>(i) * width_ * 3u;
+            const int16_t* yr = yp.data.data() + local_y * yp.stride;
+
+            if (chroma_half_) {
+                const size_t local_c = (bt_row / 2u) - chroma_origin;
+                const int16_t* cbr = cbp.data.data() + local_c * cbp.stride;
+                const int16_t* crr = crp.data.data() + local_c * crp.stride;
+                for (uint32_t col = 0; col < width_; ++col) {
+                    const int32_t yv = normalize_coef(yr[col]);
+                    const int32_t bv = normalize_coef(cbr[col >> 1]);
+                    const int32_t rv = normalize_coef(crr[col >> 1]);
+                    const int32_t t2 = rv + (rv >> 1);
+                    const int32_t t3 = yv + 128 - (bv >> 2);
+                    dst[col * 3u + 0u] = clamp_u8(yv + 128 + t2);
+                    dst[col * 3u + 1u] = clamp_u8(t3 - (t2 >> 1));
+                    dst[col * 3u + 2u] = clamp_u8(t3 + bv * 2);
+                }
+            } else {
+                const int16_t* cbr = cbp.data.data() + local_y * cbp.stride;
+                const int16_t* crr = crp.data.data() + local_y * crp.stride;
+                for (uint32_t col = 0; col < width_; ++col) {
+                    const int32_t yv = normalize_coef(yr[col]);
+                    const int32_t bv = normalize_coef(cbr[col]);
+                    const int32_t rv = normalize_coef(crr[col]);
+                    const int32_t t2 = rv + (rv >> 1);
+                    const int32_t t3 = yv + 128 - (bv >> 2);
+                    dst[col * 3u + 0u] = clamp_u8(yv + 128 + t2);
+                    dst[col * 3u + 1u] = clamp_u8(t3 - (t2 >> 1));
+                    dst[col * 3u + 2u] = clamp_u8(t3 + bv * 2);
+                }
+            }
+        }
+        return true;
+    }
+
+    for (uint32_t i = 0; i < out_rows; ++i) {
+        const uint32_t top_y = top_y_start + i;
+        const size_t bt_row = height_ - 1u - top_y;
+        const size_t local_y = bt_row - y_row_origin;
+        uint8_t* dst = rgb_out.data() + static_cast<size_t>(i) * width_ * 3u;
+        const int16_t* yr = yp.data.data() + local_y * yp.stride;
+        for (uint32_t col = 0; col < width_; ++col) {
+            const uint8_t gray = clamp_u8(127 - normalize_coef(yr[col]));
             dst[col * 3u + 0u] = gray;
             dst[col * 3u + 1u] = gray;
             dst[col * 3u + 2u] = gray;

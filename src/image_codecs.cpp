@@ -2724,6 +2724,7 @@ ImageProbe probe_image(const std::string& path) {
                 result.height = desc.height;
                 result.orientation = 1;
                 result.encoded_size = desc.encoded_size;
+                result.supports_tiles = true;
             } else {
                 result.error = "Cannot identify DjVu page: " + path;
             }
@@ -2886,6 +2887,7 @@ ImageProbe probe_image(const std::string& path) {
             result.width = desc.width;
             result.height = desc.height;
             result.encoded_size = desc.encoded_size;
+            result.supports_tiles = true;
         }
     } else if (size >= 10 && (std::memcmp(header, "GIF87a", 6) == 0 || std::memcmp(header, "GIF89a", 6) == 0)) {
         result.format = ImageFormat::OTHER;
