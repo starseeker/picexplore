@@ -464,11 +464,18 @@ int main() {
         assert(default_djvu_image_provider().list_pages(book_djvu, bpages, nullptr, &bsibs));
         assert(bpages.size() == 4 && bsibs.empty());
         assert(db.store_djvu_container(book_djvu, bst, bpages, {"/tmp/fake_sib.djvu"}));
+        assert(db.store_djvu_container(root + "/deleted_book.djvu", bst, bpages, {}));
 
         CachedDjvuContainer loaded;
         assert(db.get_djvu_container(book_djvu, loaded));
         assert(loaded.stamp == bst && loaded.pages.size() == 4);
         assert(loaded.indirect_siblings.size() == 1 && loaded.indirect_siblings[0] == "/tmp/fake_sib.djvu");
+
+        // garbage_collect must keep valid djvu: entries and drop missing djvu: entries
+        db.garbage_collect("");
+        CachedDjvuContainer after_prune;
+        assert(db.get_djvu_container(book_djvu, after_prune) && after_prune.pages.size() == 4);
+        assert(!db.get_djvu_container(root + "/deleted_book.djvu", after_prune));
         db.close();
 
         if (cmd_exists("djvmcvt")) {

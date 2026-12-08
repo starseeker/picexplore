@@ -1891,8 +1891,9 @@ int DatabaseManager::garbage_collect(const std::string& tile_cache_dir,
                     while (rc == 0) {
                         if (stop_flag && stop_flag->load()) break;
                         std::string raw_key(static_cast<const char*>(k.mv_data), k.mv_size);
-                        const std::string check_path = (raw_key.rfind("arc:", 0) == 0)
-                            ? raw_key.substr(4) : raw_key;
+                        std::string check_path = raw_key;
+                        if (raw_key.rfind("arc:", 0) == 0) check_path = raw_key.substr(4);
+                        else if (raw_key.rfind("djvu:", 0) == 0) check_path = raw_key.substr(5);
                         FileStamp st;
                         if (!read_file_stamp(check_path, st)) {
                             stale_keys.push_back(std::move(raw_key));
@@ -1908,6 +1909,7 @@ int DatabaseManager::garbage_collect(const std::string& tile_cache_dir,
             if (tx) {
                 for (const auto& key : stale_keys) {
                     if (key.rfind("arc:", 0) == 0) tx.delete_archive_container(key.substr(4));
+                    else if (key.rfind("djvu:", 0) == 0) tx.delete_djvu_container(key.substr(5));
                     else tx.delete_pdf_container(key);
                 }
                 tx.commit();

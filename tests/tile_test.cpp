@@ -2,10 +2,15 @@
 #include "utils.h"
 #include "stb_image_write.h"
 #include <tiffio.h>
+#include <png.h>
 #include <webp/encode.h>
 #ifdef PICEXPLORE_HAVE_OPENJPEG
 #include <openjpeg.h>
 #endif
+#ifdef PICEXPLORE_HAVE_LCMS2
+#include <lcms2.h>
+#endif
+#include <cstring>
 #include <zlib.h>
 #include <cassert>
 #include <cmath>
@@ -387,6 +392,85 @@ int main() {
         until([&] { jt = tiles.get_tile(h_jp2, 0, 0, 1); return bool(jt); });
         assert(jt->width == 300 && jt->height == 270);
         assert(std::abs(int(jt->rgb[0]) - 40) <= 8 && std::abs(int(jt->rgb[1]) - 170) <= 8 && std::abs(int(jt->rgb[2]) - 220) <= 8);
+#endif
+        // Camera RAW embedded JPEG streaming pyramid (.raf)
+        {
+            std::vector<uint8_t> raw_rgb(size_t(W) * H * 3);
+            for (size_t i = 0; i < size_t(W) * H; ++i) {
+                raw_rgb[i * 3 + 0] = 30;
+                raw_rgb[i * 3 + 1] = 200;
+                raw_rgb[i * 3 + 2] = 60;
+            }
+            auto jpg = encode_jpeg(raw_rgb.data(), W, H, 92);
+            const uint32_t joff = 0xA0;
+            const uint32_t jsz = static_cast<uint32_t>(jpg.size());
+            std::vector<uint8_t> raf(joff + jsz, 0);
+            std::memcpy(raf.data(), "FUJIFILMCCD-RAW ", 16);
+            raf[0x54] = uint8_t((joff >> 24) & 0xFF); raf[0x55] = uint8_t((joff >> 16) & 0xFF);
+            raf[0x56] = uint8_t((joff >> 8) & 0xFF);  raf[0x57] = uint8_t(joff & 0xFF);
+            raf[0x58] = uint8_t((jsz >> 24) & 0xFF);  raf[0x59] = uint8_t((jsz >> 16) & 0xFF);
+            raf[0x5A] = uint8_t((jsz >> 8) & 0xFF);   raf[0x5B] = uint8_t(jsz & 0xFF);
+            std::memcpy(raf.data() + joff, jpg.data(), jsz);
+            const std::string raf_path = root + "/tiled.raf";
+            {
+                std::ofstream out(raf_path, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(raf.data()), static_cast<std::streamsize>(raf.size()));
+            }
+            const auto rp = probe_image(raf_path);
+            assert(rp && rp.format == ImageFormat::RAW && rp.supports_tiles && rp.width == W && rp.height == H);
+            std::string h_raf;
+            assert(compute_file_hash(raf_path, h_raf));
+            tiles.request_tiles(14, raf_path, h_raf, 1, 4);
+            until([&] { return tiles.are_tiles_ready(h_raf); });
+            std::shared_ptr<const TileManager::Tile> rt;
+            until([&] { rt = tiles.get_tile(h_raf, 0, 0, 1); return bool(rt); });
+            assert(rt->width == 300 && rt->height == 270);
+            assert(rt->rgb[1] > 170 && rt->rgb[0] < 60 && rt->rgb[2] < 90);
+        }
+#ifdef PICEXPLORE_HAVE_LCMS2
+        // TileManager ICC consistency: R<->B swapped ICC profile on PNG must produce blue tiles from red pixels
+        {
+            cmsCIExyY d65 = {0.3127, 0.3290, 1.0};
+            cmsCIExyYTRIPLE swapped_prim = {
+                {0.1500, 0.0600, 1.0},
+                {0.3000, 0.6000, 1.0},
+                {0.6400, 0.3300, 1.0}
+            };
+            cmsToneCurve* gamma = cmsBuildGamma(nullptr, 2.2);
+            cmsToneCurve* curves[3] = {gamma, gamma, gamma};
+            cmsHPROFILE prof = cmsCreateRGBProfile(&d65, &swapped_prim, curves);
+            cmsFreeToneCurve(gamma);
+            cmsUInt32Number ilen = 0;
+            assert(cmsSaveProfileToMem(prof, nullptr, &ilen) && ilen >= 128);
+            std::vector<uint8_t> icc(ilen);
+            assert(cmsSaveProfileToMem(prof, icc.data(), &ilen));
+            cmsCloseProfile(prof);
+
+            const std::string icc_png = root + "/tiled_icc.png";
+            std::vector<uint8_t> red_row(size_t(W) * 3);
+            for (int x = 0; x < W; ++x) { red_row[x * 3 + 0] = 240; red_row[x * 3 + 1] = 10; red_row[x * 3 + 2] = 10; }
+            FILE* fp = fopen(icc_png.c_str(), "wb");
+            png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+            png_infop info = png_create_info_struct(png);
+            png_init_io(png, fp);
+            png_set_IHDR(png, info, W, H, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+                         PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+            png_set_iCCP(png, info, "SwappedRB", PNG_COMPRESSION_TYPE_BASE,
+                         icc.data(), static_cast<png_uint_32>(icc.size()));
+            png_write_info(png, info);
+            for (int y = 0; y < H; ++y) png_write_row(png, red_row.data());
+            png_write_end(png, nullptr);
+            png_destroy_write_struct(&png, &info);
+            fclose(fp);
+
+            std::string h_icc;
+            assert(compute_file_hash(icc_png, h_icc));
+            tiles.request_tiles(15, icc_png, h_icc, 1, 5);
+            until([&] { return tiles.are_tiles_ready(h_icc); });
+            std::shared_ptr<const TileManager::Tile> it;
+            until([&] { it = tiles.get_tile(h_icc, 0, 0, 1); return bool(it); });
+            assert(it->rgb[2] > 180 && it->rgb[0] < 60);
+        }
 #endif
     }
 

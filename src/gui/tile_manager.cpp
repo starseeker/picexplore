@@ -1,13 +1,18 @@
 #include "tile_manager.h"
 #include "../platform.h"
+#include "../color_management.h"
 #include "../pdf_image_provider.h"
 #include "../djvu_image_reader.h"
 #include "../archive_image_provider.h"
+#include "../raw_preview.h"
 #include "utils.h"
 #include <png.h>
 #include <jpeglib.h>
 #include <tiffio.h>
 #include <webp/decode.h>
+#ifdef PICEXPLORE_HAVE_WEBPDEMUX
+#include <webp/demux.h>
+#endif
 #ifdef PICEXPLORE_HAVE_OPENJPEG
 #include <openjpeg.h>
 #endif
@@ -182,12 +187,24 @@ bool stream_png_to_pyramid(const std::string& path, StreamingPyramidBuilder& bui
     png_infop info = png_create_info_struct(png);
     if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); fclose(file); return false; }
 
-    std::vector<uint8_t> row_buf;
+    std::vector<uint8_t> row_buf, icc_profile;
     auto close = [&] { png_destroy_read_struct(&png, &info, nullptr); fclose(file); };
     if (setjmp(png_jmpbuf(png))) { close(); return false; }
 
     png_init_io(png, file);
     png_read_info(png, info);
+#ifdef PICEXPLORE_HAVE_LCMS2
+    {
+        png_charp icc_name = nullptr;
+        int comp_type = 0;
+        png_bytep icc_ptr = nullptr;
+        png_uint_32 icc_len = 0;
+        if (png_get_iCCP(png, info, &icc_name, &comp_type, &icc_ptr, &icc_len) == PNG_INFO_iCCP &&
+            icc_ptr && icc_len >= 128 && icc_len <= 16U * 1024U * 1024U) {
+            icc_profile.assign(icc_ptr, icc_ptr + icc_len);
+        }
+    }
+#endif
     const int width = static_cast<int>(png_get_image_width(png, info));
     const int height = static_cast<int>(png_get_image_height(png, info));
     if (width <= 0 || height <= 0 || png_get_interlace_type(png, info) != PNG_INTERLACE_NONE) {
@@ -209,6 +226,10 @@ bool stream_png_to_pyramid(const std::string& path, StreamingPyramidBuilder& bui
     for (int y = 0; y < height; ++y) {
         if ((y & 63) == 0 && !keep_going()) { close(); return false; }
         png_read_row(png, row_buf.data(), nullptr);
+        if (!icc_profile.empty()) {
+            apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                      row_buf.data(), static_cast<size_t>(width));
+        }
         if (!builder.push_row(row_buf.data())) { close(); return false; }
         if (((y + 1) % TileManager::TILE_SIZE == 0) || y + 1 == height) {
             on_stripe_progress((y / TileManager::TILE_SIZE) + 1, total_stripes);
@@ -216,6 +237,148 @@ bool stream_png_to_pyramid(const std::string& path, StreamingPyramidBuilder& bui
     }
     png_read_end(png, info);
     close();
+    return builder.finish();
+}
+
+static void extract_tile_jpeg_icc(const jpeg_decompress_struct& cinfo, std::vector<uint8_t>& icc_out) {
+    icc_out.clear();
+#ifdef PICEXPLORE_HAVE_LCMS2
+    constexpr char kSig[12] = {'I','C','C','_','P','R','O','F','I','L','E','\0'};
+    int total_chunks = 0;
+    std::vector<std::vector<uint8_t>> chunks;
+    for (jpeg_saved_marker_ptr m = cinfo.marker_list; m; m = m->next) {
+        if (m->marker != JPEG_APP0 + 2 || m->data_length <= 14) continue;
+        if (std::memcmp(m->data, kSig, 12) != 0) continue;
+        const int seq = m->data[12];
+        const int cnt = m->data[13];
+        if (seq < 1 || cnt < 1 || seq > cnt || cnt > 255) continue;
+        if (total_chunks == 0) {
+            total_chunks = cnt;
+            chunks.resize(static_cast<size_t>(cnt));
+        } else if (total_chunks != cnt) {
+            return;
+        }
+        chunks[static_cast<size_t>(seq - 1)].assign(m->data + 14, m->data + m->data_length);
+    }
+    if (total_chunks == 0) return;
+    size_t total_len = 0;
+    for (const auto& c : chunks) {
+        if (c.empty()) return;
+        total_len += c.size();
+        if (total_len > 16ULL * 1024 * 1024) return;
+    }
+    icc_out.reserve(total_len);
+    for (const auto& c : chunks) icc_out.insert(icc_out.end(), c.begin(), c.end());
+#else
+    (void)cinfo;
+#endif
+}
+
+bool stream_jpeg_source_to_pyramid(FILE* infile, const uint8_t* mem_data, size_t mem_size,
+                                   StreamingPyramidBuilder& builder,
+                                   const std::function<bool()>& keep_going,
+                                   const std::function<void(int, int)>& on_stripe_progress) {
+    jpeg_decompress_struct cinfo{};
+    TileJpegError jerr{};
+    std::vector<uint8_t> raw_row, rgb_row, icc_profile;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = tile_jpeg_error_exit;
+
+    if (setjmp(jerr.setjmp_buffer)) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    if (infile) jpeg_stdio_src(&cinfo, infile);
+    else jpeg_mem_src(&cinfo, mem_data, mem_size);
+#ifdef PICEXPLORE_HAVE_LCMS2
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 2, 0xFFFF);
+#endif
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+    extract_tile_jpeg_icc(cinfo, icc_profile);
+
+    const bool is_cmyk = (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK);
+    const bool adobe_cmyk = (cinfo.saw_Adobe_marker != 0 || cinfo.jpeg_color_space == JCS_YCCK);
+    cinfo.out_color_space = is_cmyk ? JCS_CMYK : JCS_RGB;
+    jpeg_start_decompress(&cinfo);
+
+    const int width = static_cast<int>(cinfo.output_width);
+    const int height = static_cast<int>(cinfo.output_height);
+    const int channels = cinfo.output_components;
+    if (width <= 0 || height <= 0 || (channels != 1 && channels != 3 && channels != 4)) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+
+    raw_row.resize(static_cast<size_t>(width) * channels);
+    rgb_row.resize(static_cast<size_t>(width) * 3);
+    const int total_stripes = (height + TileManager::TILE_SIZE - 1) / TileManager::TILE_SIZE;
+
+    while (cinfo.output_scanline < cinfo.output_height) {
+        const int y = static_cast<int>(cinfo.output_scanline);
+        if ((y & 63) == 0 && !keep_going()) {
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
+        unsigned char* ptr = raw_row.data();
+        jpeg_read_scanlines(&cinfo, &ptr, 1);
+
+        uint8_t* out_ptr = raw_row.data();
+        if (is_cmyk && channels == 4) {
+            const bool icc_done = !icc_profile.empty() &&
+                apply_cmyk_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                               raw_row.data(), rgb_row.data(),
+                                               static_cast<size_t>(width), adobe_cmyk);
+            if (!icc_done) {
+                for (int x = 0; x < width; ++x) {
+                    uint8_t c = raw_row[static_cast<size_t>(x) * 4 + 0];
+                    uint8_t m = raw_row[static_cast<size_t>(x) * 4 + 1];
+                    uint8_t yv = raw_row[static_cast<size_t>(x) * 4 + 2];
+                    uint8_t k = raw_row[static_cast<size_t>(x) * 4 + 3];
+                    rgb_row[static_cast<size_t>(x) * 3 + 0] = static_cast<uint8_t>((c * k) / 255);
+                    rgb_row[static_cast<size_t>(x) * 3 + 1] = static_cast<uint8_t>((m * k) / 255);
+                    rgb_row[static_cast<size_t>(x) * 3 + 2] = static_cast<uint8_t>((yv * k) / 255);
+                }
+            }
+            out_ptr = rgb_row.data();
+        } else {
+            if (channels == 1) {
+                for (int x = 0; x < width; ++x) {
+                    uint8_t g = raw_row[static_cast<size_t>(x)];
+                    rgb_row[static_cast<size_t>(x) * 3 + 0] = g;
+                    rgb_row[static_cast<size_t>(x) * 3 + 1] = g;
+                    rgb_row[static_cast<size_t>(x) * 3 + 2] = g;
+                }
+                out_ptr = rgb_row.data();
+            } else if (channels == 4) {
+                for (int x = 0; x < width; ++x) {
+                    rgb_row[static_cast<size_t>(x) * 3 + 0] = raw_row[static_cast<size_t>(x) * 4 + 0];
+                    rgb_row[static_cast<size_t>(x) * 3 + 1] = raw_row[static_cast<size_t>(x) * 4 + 1];
+                    rgb_row[static_cast<size_t>(x) * 3 + 2] = raw_row[static_cast<size_t>(x) * 4 + 2];
+                }
+                out_ptr = rgb_row.data();
+            }
+            if (!icc_profile.empty()) {
+                apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                          out_ptr, static_cast<size_t>(width));
+            }
+        }
+
+        if (!builder.push_row(out_ptr)) {
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
+        if (((y + 1) % TileManager::TILE_SIZE == 0) || y + 1 == height) {
+            on_stripe_progress((y / TileManager::TILE_SIZE) + 1, total_stripes);
+        }
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
     return builder.finish();
 }
 
@@ -241,97 +404,33 @@ bool stream_jpeg_to_pyramid(const std::string& path, int orientation, StreamingP
 
     FILE* infile = fopen(path.c_str(), "rb");
     if (!infile) return false;
-
-    jpeg_decompress_struct cinfo{};
-    TileJpegError jerr{};
-    std::vector<uint8_t> raw_row, rgb_row;
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = tile_jpeg_error_exit;
-
-    if (setjmp(jerr.setjmp_buffer)) {
-        jpeg_destroy_decompress(&cinfo);
-        fclose(infile);
-        return false;
-    }
-
-    jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, infile);
-    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
-        jpeg_destroy_decompress(&cinfo);
-        fclose(infile);
-        return false;
-    }
-
-    const bool is_cmyk = (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK);
-    cinfo.out_color_space = is_cmyk ? JCS_CMYK : JCS_RGB;
-    jpeg_start_decompress(&cinfo);
-
-    const int width = static_cast<int>(cinfo.output_width);
-    const int height = static_cast<int>(cinfo.output_height);
-    const int channels = cinfo.output_components;
-    if (width <= 0 || height <= 0 || (channels != 1 && channels != 3 && channels != 4)) {
-        jpeg_destroy_decompress(&cinfo);
-        fclose(infile);
-        return false;
-    }
-
-    raw_row.resize(static_cast<size_t>(width) * channels);
-    rgb_row.resize(static_cast<size_t>(width) * 3);
-    const int total_stripes = (height + TileManager::TILE_SIZE - 1) / TileManager::TILE_SIZE;
-
-    while (cinfo.output_scanline < cinfo.output_height) {
-        const int y = static_cast<int>(cinfo.output_scanline);
-        if ((y & 63) == 0 && !keep_going()) {
-            jpeg_destroy_decompress(&cinfo);
-            fclose(infile);
-            return false;
-        }
-        unsigned char* ptr = raw_row.data();
-        jpeg_read_scanlines(&cinfo, &ptr, 1);
-
-        const uint8_t* out_ptr = raw_row.data();
-        if (is_cmyk && channels == 4) {
-            for (int x = 0; x < width; ++x) {
-                uint8_t c = raw_row[static_cast<size_t>(x) * 4 + 0];
-                uint8_t m = raw_row[static_cast<size_t>(x) * 4 + 1];
-                uint8_t yv = raw_row[static_cast<size_t>(x) * 4 + 2];
-                uint8_t k = raw_row[static_cast<size_t>(x) * 4 + 3];
-                rgb_row[static_cast<size_t>(x) * 3 + 0] = static_cast<uint8_t>((c * k) / 255);
-                rgb_row[static_cast<size_t>(x) * 3 + 1] = static_cast<uint8_t>((m * k) / 255);
-                rgb_row[static_cast<size_t>(x) * 3 + 2] = static_cast<uint8_t>((yv * k) / 255);
-            }
-            out_ptr = rgb_row.data();
-        } else if (channels == 1) {
-            for (int x = 0; x < width; ++x) {
-                uint8_t g = raw_row[static_cast<size_t>(x)];
-                rgb_row[static_cast<size_t>(x) * 3 + 0] = g;
-                rgb_row[static_cast<size_t>(x) * 3 + 1] = g;
-                rgb_row[static_cast<size_t>(x) * 3 + 2] = g;
-            }
-            out_ptr = rgb_row.data();
-        } else if (channels == 4) {
-            for (int x = 0; x < width; ++x) {
-                rgb_row[static_cast<size_t>(x) * 3 + 0] = raw_row[static_cast<size_t>(x) * 4 + 0];
-                rgb_row[static_cast<size_t>(x) * 3 + 1] = raw_row[static_cast<size_t>(x) * 4 + 1];
-                rgb_row[static_cast<size_t>(x) * 3 + 2] = raw_row[static_cast<size_t>(x) * 4 + 2];
-            }
-            out_ptr = rgb_row.data();
-        }
-
-        if (!builder.push_row(out_ptr)) {
-            jpeg_destroy_decompress(&cinfo);
-            fclose(infile);
-            return false;
-        }
-        if (((y + 1) % TileManager::TILE_SIZE == 0) || y + 1 == height) {
-            on_stripe_progress((y / TileManager::TILE_SIZE) + 1, total_stripes);
-        }
-    }
-
-    jpeg_finish_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
+    const bool ok = stream_jpeg_source_to_pyramid(infile, nullptr, 0, builder, keep_going, on_stripe_progress);
     fclose(infile);
-    return builder.finish();
+    return ok;
+}
+
+bool stream_raw_to_pyramid(const std::string& path, int orientation, StreamingPyramidBuilder& builder,
+                           const std::function<bool()>& keep_going,
+                           const std::function<void(int, int)>& on_stripe_progress,
+                           const std::atomic<bool>* stop_flag) {
+    if (orientation > 1) {
+        auto decoded = decode_image(path, 0, 0, stop_flag);
+        if (!decoded) return false;
+        const int total_stripes = (decoded.height + TileManager::TILE_SIZE - 1) / TileManager::TILE_SIZE;
+        for (int y = 0; y < decoded.height; ++y) {
+            if ((y & 63) == 0 && !keep_going()) return false;
+            const uint8_t* row = decoded.rgb.data() + static_cast<size_t>(y) * decoded.width * 3;
+            if (!builder.push_row(row)) return false;
+            if (((y + 1) % TileManager::TILE_SIZE == 0) || y + 1 == decoded.height) {
+                on_stripe_progress((y / TileManager::TILE_SIZE) + 1, total_stripes);
+            }
+        }
+        return builder.finish();
+    }
+    std::vector<uint8_t> jpg;
+    int raw_orient = 1;
+    if (!extract_raw_jpeg_preview_file(path, jpg, raw_orient) || jpg.empty()) return false;
+    return stream_jpeg_source_to_pyramid(nullptr, jpg.data(), jpg.size(), builder, keep_going, on_stripe_progress);
 }
 
 bool stream_tiff_to_pyramid(const std::string& path, StreamingPyramidBuilder& builder,
@@ -361,6 +460,18 @@ bool stream_tiff_to_pyramid(const std::string& path, StreamingPyramidBuilder& bu
     uint32_t w = 0, h = 0;
     TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
     TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+    std::vector<uint8_t> icc_profile;
+#ifdef PICEXPLORE_HAVE_LCMS2
+    {
+        uint32_t icc_len = 0;
+        void* icc_ptr = nullptr;
+        if (TIFFGetField(tif, TIFFTAG_ICCPROFILE, &icc_len, &icc_ptr) && icc_ptr &&
+            icc_len >= 128 && icc_len <= 16U * 1024U * 1024U) {
+            const auto* p = static_cast<const uint8_t*>(icc_ptr);
+            icc_profile.assign(p, p + icc_len);
+        }
+    }
+#endif
     if (w == 0 || h == 0) {
         TIFFClose(tif);
         return false;
@@ -406,7 +517,12 @@ bool stream_tiff_to_pyramid(const std::string& path, StreamingPyramidBuilder& bu
             }
             for (uint32_t r = 0; r < band_h; ++r) {
                 int y = static_cast<int>(y0 + r);
-                if (!builder.push_row(band_rgb.data() + static_cast<size_t>(r) * width * 3)) {
+                uint8_t* rptr = band_rgb.data() + static_cast<size_t>(r) * width * 3;
+                if (!icc_profile.empty()) {
+                    apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                              rptr, static_cast<size_t>(width));
+                }
+                if (!builder.push_row(rptr)) {
                     TIFFClose(tif);
                     return false;
                 }
@@ -449,6 +565,10 @@ bool stream_tiff_to_pyramid(const std::string& path, StreamingPyramidBuilder& bu
                     rgb_row[static_cast<size_t>(c) * 3 + 2] = static_cast<uint8_t>(TIFFGetB(px));
                 }
                 int y = static_cast<int>(y0 + r);
+                if (!icc_profile.empty()) {
+                    apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                              rgb_row.data(), static_cast<size_t>(width));
+                }
                 if (!builder.push_row(rgb_row.data())) { TIFFClose(tif); return false; }
                 if (((y + 1) % TileManager::TILE_SIZE == 0) || y + 1 == height) {
                     on_stripe_progress((y / TileManager::TILE_SIZE) + 1, total_stripes);
@@ -464,7 +584,8 @@ bool stream_tiff_to_pyramid(const std::string& path, StreamingPyramidBuilder& bu
     // Fallback for float / non-standard oriented TIFFs within decode limits
     std::vector<uint8_t> full_rgb;
     int out_w = 0, out_h = 0;
-    if (!load_tiff_file(path, 0, 0, full_rgb, out_w, out_h) || out_w != width || out_h != height) {
+    if (!load_tiff_file(path, 0, 0, full_rgb, out_w, out_h, nullptr, nullptr, nullptr, page_1based) ||
+        out_w != width || out_h != height) {
         return false;
     }
     for (int y = 0; y < height; ++y) {
@@ -492,6 +613,21 @@ bool stream_webp_to_pyramid(const std::string& path,
     int w = 0, h = 0;
     if (!WebPGetInfo(data.data(), data.size(), &w, &h) || w <= 0 || h <= 0) return false;
 
+    std::vector<uint8_t> icc_profile;
+#if defined(PICEXPLORE_HAVE_WEBPDEMUX) && defined(PICEXPLORE_HAVE_LCMS2)
+    if (data.size() >= 21 && std::memcmp(data.data() + 12, "VP8X", 4) == 0 && (data[20] & 0x20) != 0) {
+        WebPData wp_data{data.data(), data.size()};
+        if (WebPDemuxer* dm = WebPDemux(&wp_data)) {
+            WebPChunkIterator icc_it{};
+            if (WebPDemuxGetChunk(dm, "ICCP", 1, &icc_it) && icc_it.chunk.bytes && icc_it.chunk.size >= 128) {
+                icc_profile.assign(icc_it.chunk.bytes, icc_it.chunk.bytes + icc_it.chunk.size);
+            }
+            WebPDemuxReleaseChunkIterator(&icc_it);
+            WebPDemuxDelete(dm);
+        }
+    }
+#endif
+
     const int total_stripes = (h + TileManager::TILE_SIZE - 1) / TileManager::TILE_SIZE;
     std::vector<uint8_t> band(static_cast<size_t>(w) * TileManager::TILE_SIZE * 3);
 
@@ -512,6 +648,10 @@ bool stream_webp_to_pyramid(const std::string& path,
         config.output.is_external_memory = 1;
 
         if (WebPDecode(data.data(), data.size(), &config) != VP8_STATUS_OK) return false;
+        if (!icc_profile.empty()) {
+            apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                      band.data(), static_cast<size_t>(w) * bh);
+        }
         for (int r = 0; r < bh; ++r) {
             if (!builder.push_row(band.data() + static_cast<size_t>(r) * w * 3)) return false;
         }
@@ -1084,6 +1224,9 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
                 break;
             case ImageFormat::JPEG:
                 built = stream_jpeg_to_pyramid(stream_path, probe.orientation, builder, keep_going, on_progress, &stop_);
+                break;
+            case ImageFormat::RAW:
+                built = stream_raw_to_pyramid(stream_path, probe.orientation, builder, keep_going, on_progress, &stop_);
                 break;
             case ImageFormat::TIFF:
                 built = stream_tiff_to_pyramid(stream_path, builder, keep_going, on_progress, tiff_page);

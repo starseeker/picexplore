@@ -42,6 +42,7 @@ struct ThreadIccCache {
     struct Entry {
         uint64_t hash = 0;
         size_t size = 0;
+        uint32_t kind = 0; // 0 = RGB, 1 = CMYK normal, 2 = CMYK Adobe-inverted
         cmsHTRANSFORM xform = nullptr;
         bool valid = false;
         uint64_t stamp = 0;
@@ -64,14 +65,14 @@ struct ThreadIccCache {
         }
     }
 
-    cmsHTRANSFORM get_rgb_to_srgb(const uint8_t* icc_data, size_t icc_size) {
+    cmsHTRANSFORM get_to_srgb(const uint8_t* icc_data, size_t icc_size, uint32_t kind) {
         if (!srgb_profile) {
             srgb_profile = cmsCreate_sRGBProfile();
             if (!srgb_profile) return nullptr;
         }
         const uint64_t h = XXH3_64bits(icc_data, icc_size);
         for (auto& e : entries) {
-            if (e.valid && e.hash == h && e.size == icc_size) {
+            if (e.valid && e.hash == h && e.size == icc_size && e.kind == kind) {
                 e.stamp = ++tick;
                 return e.xform;
             }
@@ -80,8 +81,13 @@ struct ThreadIccCache {
         cmsHPROFILE src = cmsOpenProfileFromMem(icc_data, static_cast<cmsUInt32Number>(icc_size));
         cmsHTRANSFORM xform = nullptr;
         if (src) {
-            if (cmsGetColorSpace(src) == cmsSigRgbData) {
+            const cmsColorSpaceSignature cs = cmsGetColorSpace(src);
+            if (kind == 0 && cs == cmsSigRgbData) {
                 xform = cmsCreateTransform(src, TYPE_RGB_8, srgb_profile, TYPE_RGB_8,
+                                           INTENT_PERCEPTUAL, cmsFLAGS_BLACKPOINTCOMPENSATION);
+            } else if (kind != 0 && cs == cmsSigCmykData) {
+                const cmsUInt32Number in_fmt = (kind == 2) ? TYPE_CMYK_8_REV : TYPE_CMYK_8;
+                xform = cmsCreateTransform(src, in_fmt, srgb_profile, TYPE_RGB_8,
                                            INTENT_PERCEPTUAL, cmsFLAGS_BLACKPOINTCOMPENSATION);
             }
             cmsCloseProfile(src);
@@ -101,7 +107,7 @@ struct ThreadIccCache {
         if (entries[slot].xform) {
             cmsDeleteTransform(entries[slot].xform);
         }
-        entries[slot] = Entry{h, icc_size, xform, true, ++tick};
+        entries[slot] = Entry{h, icc_size, kind, xform, true, ++tick};
         return xform;
     }
 };
@@ -114,10 +120,10 @@ bool apply_icc_profile_to_srgb(const uint8_t* icc_data, size_t icc_size,
     if (icc_size < kMinIccBytes || icc_size > kMaxIccBytes) return false;
 
     static thread_local ThreadIccCache cache;
-    cmsHTRANSFORM xform = cache.get_rgb_to_srgb(icc_data, icc_size);
+    cmsHTRANSFORM xform = cache.get_to_srgb(icc_data, icc_size, 0);
     if (!xform) return false;
 
-    // Transform in chunks <= INT_MAX / 4 pixels to stay within cmsUInt32Number safely.
+    // Transform in chunks <= 16M pixels to stay well within cmsUInt32Number safely.
     constexpr size_t kChunkPixels = 16ULL * 1024 * 1024;
     size_t offset = 0;
     while (offset < pixel_count) {
@@ -129,9 +135,34 @@ bool apply_icc_profile_to_srgb(const uint8_t* icc_data, size_t icc_size,
     return true;
 }
 
+bool apply_cmyk_icc_profile_to_srgb(const uint8_t* icc_data, size_t icc_size,
+                                    const uint8_t* cmyk_pixels, uint8_t* rgb_out,
+                                    size_t pixel_count, bool adobe_inverted) {
+    if (!icc_data || !cmyk_pixels || !rgb_out || pixel_count == 0) return false;
+    if (icc_size < kMinIccBytes || icc_size > kMaxIccBytes) return false;
+
+    static thread_local ThreadIccCache cache;
+    cmsHTRANSFORM xform = cache.get_to_srgb(icc_data, icc_size, adobe_inverted ? 2u : 1u);
+    if (!xform) return false;
+
+    constexpr size_t kChunkPixels = 16ULL * 1024 * 1024;
+    size_t offset = 0;
+    while (offset < pixel_count) {
+        const size_t n = std::min(kChunkPixels, pixel_count - offset);
+        cmsDoTransform(xform, cmyk_pixels + offset * 4, rgb_out + offset * 3,
+                       static_cast<cmsUInt32Number>(n));
+        offset += n;
+    }
+    return true;
+}
+
 #else
 
 bool apply_icc_profile_to_srgb(const uint8_t*, size_t, uint8_t*, size_t) {
+    return false;
+}
+
+bool apply_cmyk_icc_profile_to_srgb(const uint8_t*, size_t, const uint8_t*, uint8_t*, size_t, bool) {
     return false;
 }
 

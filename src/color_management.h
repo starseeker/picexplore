@@ -34,3 +34,11 @@
 // is invalid/non-RGB/empty, or no transform was needed.
 bool apply_icc_profile_to_srgb(const uint8_t* icc_data, size_t icc_size,
                                uint8_t* rgb_pixels, size_t pixel_count);
+
+// Converts an interleaved 8-bit CMYK pixel buffer to RGB24 sRGB using an embedded
+// CMYK ICC profile (if compiled with PICEXPLORE_HAVE_LCMS2).
+// Set adobe_inverted = true for Adobe APP14 / JPEG YCCK/CMYK inverted ink values
+// (0 = 100% ink, 255 = 0% ink). Returns false if no valid CMYK ICC transform applies.
+bool apply_cmyk_icc_profile_to_srgb(const uint8_t* icc_data, size_t icc_size,
+                                    const uint8_t* cmyk_pixels, uint8_t* rgb_out,
+                                    size_t pixel_count, bool adobe_inverted = true);

@@ -1013,20 +1013,27 @@ bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, s
         jpeg_read_scanlines(&cinfo, &row, 1);
     }
 
+    const bool adobe_cmyk = (cinfo.saw_Adobe_marker != 0 || cinfo.jpeg_color_space == JCS_YCCK);
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
     fclose(infile);
 
     if (is_cmyk && channels == 4) {
-        std::vector<uint8_t> rgb_converted(out_w * out_h * 3);
-        for (size_t i = 0; i < (size_t)out_w * out_h; i++) {
-            uint8_t c = rgb_data[i * 4 + 0];
-            uint8_t m = rgb_data[i * 4 + 1];
-            uint8_t y = rgb_data[i * 4 + 2];
-            uint8_t k = rgb_data[i * 4 + 3];
-            rgb_converted[i * 3 + 0] = (c * k) / 255;
-            rgb_converted[i * 3 + 1] = (m * k) / 255;
-            rgb_converted[i * 3 + 2] = (y * k) / 255;
+        std::vector<uint8_t> rgb_converted(size_t(out_w) * out_h * 3);
+        const bool icc_done = !icc_profile.empty() &&
+            apply_cmyk_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                           rgb_data.data(), rgb_converted.data(),
+                                           size_t(out_w) * out_h, adobe_cmyk);
+        if (!icc_done) {
+            for (size_t i = 0; i < (size_t)out_w * out_h; i++) {
+                uint8_t c = rgb_data[i * 4 + 0];
+                uint8_t m = rgb_data[i * 4 + 1];
+                uint8_t y = rgb_data[i * 4 + 2];
+                uint8_t k = rgb_data[i * 4 + 3];
+                rgb_converted[i * 3 + 0] = (c * k) / 255;
+                rgb_converted[i * 3 + 1] = (m * k) / 255;
+                rgb_converted[i * 3 + 2] = (y * k) / 255;
+            }
         }
         rgb_data = std::move(rgb_converted);
     } else if (channels == 1) {
@@ -1184,19 +1191,26 @@ bool load_jpeg_memory_scaled(const uint8_t* data, size_t size, int target_w, int
         unsigned char* row = rgb_data.data() + static_cast<size_t>(cinfo.output_scanline) * row_stride;
         jpeg_read_scanlines(&cinfo, &row, 1);
     }
+    const bool adobe_cmyk = (cinfo.saw_Adobe_marker != 0 || cinfo.jpeg_color_space == JCS_YCCK);
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
 
     if (is_cmyk && channels == 4) {
         std::vector<uint8_t> rgb(size_t(out_w) * out_h * 3);
-        for (size_t i = 0; i < size_t(out_w) * out_h; ++i) {
-            const uint8_t c = rgb_data[i * 4 + 0];
-            const uint8_t m = rgb_data[i * 4 + 1];
-            const uint8_t y = rgb_data[i * 4 + 2];
-            const uint8_t k = rgb_data[i * 4 + 3];
-            rgb[i * 3 + 0] = static_cast<uint8_t>((c * k) / 255);
-            rgb[i * 3 + 1] = static_cast<uint8_t>((m * k) / 255);
-            rgb[i * 3 + 2] = static_cast<uint8_t>((y * k) / 255);
+        const bool icc_done = !icc_profile.empty() &&
+            apply_cmyk_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                           rgb_data.data(), rgb.data(),
+                                           size_t(out_w) * out_h, adobe_cmyk);
+        if (!icc_done) {
+            for (size_t i = 0; i < size_t(out_w) * out_h; ++i) {
+                const uint8_t c = rgb_data[i * 4 + 0];
+                const uint8_t m = rgb_data[i * 4 + 1];
+                const uint8_t y = rgb_data[i * 4 + 2];
+                const uint8_t k = rgb_data[i * 4 + 3];
+                rgb[i * 3 + 0] = static_cast<uint8_t>((c * k) / 255);
+                rgb[i * 3 + 1] = static_cast<uint8_t>((m * k) / 255);
+                rgb[i * 3 + 2] = static_cast<uint8_t>((y * k) / 255);
+            }
         }
         rgb_data = std::move(rgb);
     } else if (channels == 1) {
@@ -2221,6 +2235,7 @@ static bool probe_raw_jpeg_bytes(const uint8_t* jpg, size_t jlen, int raw_orient
     out.format = ImageFormat::RAW;
     out.width = w;
     out.height = h;
+    out.supports_tiles = true;
     int orient = raw_orient;
     if (orient <= 1) {
         TinyEXIF::EXIFInfo exif(jpg, static_cast<unsigned>(std::min<size_t>(jlen, 256 * 1024)));
