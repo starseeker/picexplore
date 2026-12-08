@@ -3,11 +3,13 @@
 #include <vector>
 #include <filesystem>
 #include "gui/app_settings.h"
+#include "platform.h"
+#include "test_temp_dir.h"
 
 int main() {
     std::cout << "Testing AppSettings..." << std::endl;
-    std::string test_cache = "/tmp/picexplore_test_settings";
-    setenv("PICEXPLORE_CACHE_DIR", test_cache.c_str(), 1);
+    std::string test_cache = make_test_temp_dir("picexplore_test_settings");
+    platform::set_env("PICEXPLORE_CACHE_DIR", test_cache.c_str());
     std::filesystem::remove_all(test_cache);
 
     AppSettings s;
@@ -83,14 +85,14 @@ int main() {
     }
 
     // Verify resolve_db_path honors PICEXPLORE_CACHE_DIR and XDG_CACHE_HOME
-    assert(AppSettings::resolve_db_path("", "") == test_cache + "/cache.db");
+    assert(AppSettings::resolve_db_path("", "") == (std::filesystem::path(test_cache) / "cache.db").string());
     assert(AppSettings::resolve_db_path("/custom/path.db", "") == "/custom/path.db");
-    unsetenv("PICEXPLORE_CACHE_DIR");
-    setenv("XDG_CACHE_HOME", (test_cache + "/xdg").c_str(), 1);
-    assert(AppSettings::resolve_db_path("", "") == test_cache + "/xdg/picexplore/cache.db");
-    unsetenv("XDG_CACHE_HOME");
+    platform::unset_env("PICEXPLORE_CACHE_DIR");
+    platform::set_env("XDG_CACHE_HOME", (std::filesystem::path(test_cache) / "xdg").string().c_str());
+    assert(AppSettings::resolve_db_path("", "") == (std::filesystem::path(test_cache) / "xdg" / "picexplore" / "cache.db").string());
+    platform::unset_env("XDG_CACHE_HOME");
 
-    setenv("PICEXPLORE_CACHE_DIR", test_cache.c_str(), 1);
+    platform::set_env("PICEXPLORE_CACHE_DIR", test_cache.c_str());
     AppSettings special;
     special.external_editor = "/opt/my \"editor\"\\bin's/edit, --flag: 1 -- \"%f\"";
     special.save();

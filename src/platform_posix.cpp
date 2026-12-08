@@ -6,10 +6,12 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <fstream>
 #include <glob.h>
 #include <memory>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -29,6 +31,24 @@ uint64_t current_process_id() {
 
 bool local_time(std::time_t t, std::tm& out) {
     return ::localtime_r(&t, &out) != nullptr;
+}
+
+bool stat_file(const std::string& path, RawFileStamp& out) {
+    out = RawFileStamp{};
+    struct stat info{};
+    if (::stat(path.c_str(), &info) != 0) return false;
+    out.device = static_cast<uint64_t>(info.st_dev);
+    out.inode = static_cast<uint64_t>(info.st_ino);
+    out.size = static_cast<uint64_t>(info.st_size);
+    out.is_regular = S_ISREG(info.st_mode);
+#if defined(__APPLE__)
+    out.modified_ns = static_cast<int64_t>(info.st_mtimespec.tv_sec) * 1000000000LL + info.st_mtimespec.tv_nsec;
+    out.changed_ns = static_cast<int64_t>(info.st_ctimespec.tv_sec) * 1000000000LL + info.st_ctimespec.tv_nsec;
+#else
+    out.modified_ns = static_cast<int64_t>(info.st_mtim.tv_sec) * 1000000000LL + info.st_mtim.tv_nsec;
+    out.changed_ns = static_cast<int64_t>(info.st_ctim.tv_sec) * 1000000000LL + info.st_ctim.tv_nsec;
+#endif
+    return true;
 }
 
 DirReadStatus read_directory(const std::string& dir_path, std::vector<DirEntry>& entries_out) {
@@ -90,6 +110,111 @@ bool expand_glob(const std::string& pattern, std::vector<std::string>& matches_o
     }
     ::globfree(&gl);
     return false;
+}
+
+bool wildcard_match(std::string_view pattern, std::string_view text) {
+    std::string pat(pattern);
+    std::string txt(text);
+    return ::fnmatch(pat.c_str(), txt.c_str(), 0) == 0;
+}
+
+bool is_executable_file(const std::string& path) {
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) && ::access(path.c_str(), X_OK) == 0;
+}
+
+char path_list_separator() {
+    return ':';
+}
+
+bool spawn_detached(const std::vector<std::string>& args, std::string* error_out) {
+    if (args.empty() || args[0].empty()) {
+        if (error_out) *error_out = "No command specified.";
+        return false;
+    }
+
+    // Build argv before fork() so the child performs no heap allocations (async-signal-safe).
+    std::vector<std::string> owned = args;
+    std::vector<char*> argv;
+    argv.reserve(owned.size() + 1);
+    for (auto& a : owned) argv.push_back(a.data());
+    argv.push_back(nullptr);
+
+    int pfd[2] = {-1, -1};
+    if (::pipe(pfd) != 0) {
+        if (error_out) *error_out = std::strerror(errno);
+        return false;
+    }
+    ::fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        int err = errno;
+        ::close(pfd[0]);
+        ::close(pfd[1]);
+        if (error_out) *error_out = std::strerror(err);
+        return false;
+    }
+
+    if (pid == 0) {
+        ::close(pfd[0]);
+        ::setsid();
+        pid_t grandchild = ::fork();
+        if (grandchild < 0) {
+            int err = errno;
+            ssize_t wr = ::write(pfd[1], &err, sizeof(err));
+            (void)wr;
+            ::_exit(127);
+        }
+        if (grandchild > 0) {
+            ::_exit(0);
+        }
+        int devnull = ::open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            if (devnull > STDERR_FILENO) ::close(devnull);
+        }
+        ::execvp(argv[0], argv.data());
+        int err = errno;
+        ssize_t wr = ::write(pfd[1], &err, sizeof(err));
+        (void)wr;
+        ::_exit(127);
+    }
+
+    ::close(pfd[1]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    int child_err = 0;
+    ssize_t n = ::read(pfd[0], &child_err, sizeof(child_err));
+    ::close(pfd[0]);
+    if (n > 0) {
+        if (error_out) *error_out = std::strerror(child_err);
+        return false;
+    }
+    return true;
+}
+
+bool open_with_system_default(const std::string& path, std::string* error_out) {
+    if (path.empty()) {
+        if (error_out) *error_out = "No file path specified.";
+        return false;
+    }
+#if defined(__APPLE__)
+    return spawn_detached({"open", path}, error_out);
+#else
+    return spawn_detached({"xdg-open", path}, error_out);
+#endif
+}
+
+bool set_env(const char* name, const char* value) {
+    if (!name || !value) return false;
+    return ::setenv(name, value, 1) == 0;
+}
+
+void unset_env(const char* name) {
+    if (name) ::unsetenv(name);
 }
 
 uint64_t total_memory_bytes() {

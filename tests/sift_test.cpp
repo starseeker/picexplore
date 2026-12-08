@@ -23,7 +23,7 @@
  */
 
 #include "sift_feature.h"
-#include <unistd.h>
+#include "test_temp_dir.h"
 #include "database.h"
 #include <iostream>
 #include <vector>
@@ -461,10 +461,7 @@ void test_large_image_quantile_and_resolution_cache() {
     assert(extracted && !big_feat.keypoints.empty());
 
     // Verify 256px and 512px SIFT features coexist independently in LMDB v3 without overwriting.
-    char pattern[] = "/tmp/px-sift-db-XXXXXX";
-    char* tmp = mkdtemp(pattern);
-    assert(tmp);
-    const std::string db_dir(tmp);
+    const std::string db_dir = make_test_temp_dir("px-sift-db");
     {
         DatabaseManager db;
         assert(db.open(db_dir + "/sift.db"));

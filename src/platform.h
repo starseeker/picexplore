@@ -5,13 +5,23 @@
 #include <ctime>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Platform abstraction seam for OS-specific operations (directory iteration,
-// process IDs, thread-safe local time, glob expansion, memory queries, storage hints).
-// Currently implemented in platform_posix.cpp for Linux/macOS/POSIX;
-// Windows can provide platform_win32.cpp without touching core/GUI callers.
+// file stat/identity, process launching, process IDs, thread-safe local time,
+// glob expansion, wildcard matching, memory queries, storage hints).
+// Implemented in platform_posix.cpp (Linux/macOS/BSD) and platform_win32.cpp (Windows).
 namespace platform {
+
+struct RawFileStamp {
+    uint64_t device = 0;
+    uint64_t inode = 0;
+    uint64_t size = 0;
+    int64_t modified_ns = 0;
+    int64_t changed_ns = 0;
+    bool is_regular = false;
+};
 
 struct DirEntry {
     std::string name;
@@ -35,9 +45,18 @@ struct DeviceStorageInfo {
 
 uint64_t current_process_id();
 bool local_time(std::time_t t, std::tm& out);
+bool stat_file(const std::string& path, RawFileStamp& out);
 DirReadStatus read_directory(const std::string& dir_path, std::vector<DirEntry>& entries_out);
 bool expand_glob(const std::string& pattern, std::vector<std::string>& matches_out);
+bool wildcard_match(std::string_view pattern, std::string_view text);
 uint64_t total_memory_bytes();
+
+bool is_executable_file(const std::string& path);
+char path_list_separator();
+bool spawn_detached(const std::vector<std::string>& args, std::string* error_out = nullptr);
+bool open_with_system_default(const std::string& path, std::string* error_out = nullptr);
+bool set_env(const char* name, const char* value);
+void unset_env(const char* name);
 
 // Storage characteristics & rotational-HDD I/O helpers (cached per device_id).
 bool is_device_rotational(uint64_t device_id);

@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-gcc:
+    name: Linux (GCC + Full CTest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake build-essential pkg-config xvfb \
+            libfltk1.3-dev libjpeg-turbo8-dev libpng-dev \
+            libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev \
+            libavif-dev liblcms2-dev libarchive-dev
+
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build -j$(nproc)
+
+      - name: Run Tests
+        run: |
+          ctest --test-dir build --output-on-failure
+
+  linux-asan-ubsan:
+    name: Linux (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake build-essential pkg-config \
+            libfltk1.3-dev libjpeg-turbo8-dev libpng-dev \
+            libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev \
+            liblcms2-dev libarchive-dev
+
+      - name: Configure & Build (ASan + UBSan)
+        run: |
+          cmake -S . -B build-san \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-san -j$(nproc)
+
+      - name: Run Core Tests under ASan/UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ctest --test-dir build-san --output-on-failure -E "gui_session_test|sift_test"
+
+  macos:
+    name: macOS (Clang + Homebrew)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew install cmake pkg-config fltk jpeg-turbo libpng webp libtiff openjpeg libavif jpeg-xl little-cms2 libarchive
+
+      - name: Configure & Build
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:$(brew --prefix jpeg-turbo)/lib/pkgconfig:$(brew --prefix libarchive)/lib/pkgconfig:${PKG_CONFIG_PATH}"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix);$(brew --prefix jpeg-turbo);$(brew --prefix libarchive)"
+          cmake --build build -j$(sysctl -n hw.ncpu)
+
+      - name: Run Tests
+        run: |
+          ctest --test-dir build --output-on-failure -E "gui_session_test"
+
+  windows-msvc:
+    name: Windows (MSVC + vcpkg)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install vcpkg dependencies
+        shell: pwsh
+        run: |
+          vcpkg install --triplet x64-windows fltk libjpeg-turbo libpng libwebp tiff zlib openjpeg lcms
+
+      - name: Configure & Build
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DPICEXPLORE_ENABLE_LIBREOFFICE=OFF
+          cmake --build build --config Release --parallel
+
+      - name: Run Tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure -E "gui_session_test"

@@ -860,11 +860,8 @@ bool stream_jp2_to_pyramid(const std::string& path,
 
 TileManager::TileManager(moodycamel::ConcurrentQueue<UpdateEvent>& queue, uint64_t session)
     : publisher_(queue, session, &stop_) {
-#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
-    long pages = sysconf(_SC_PHYS_PAGES);
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (pages > 0 && page_size > 0) {
-        uint64_t total_ram = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_size);
+    const uint64_t total_ram = platform::total_memory_bytes();
+    if (total_ram > 0) {
         // With a multi-resolution mipmap pyramid, only ~15-30 tiles are visible at any zoom level.
         // 384-512 MB comfortably holds >512 tiles across all LOD levels without 1.25 GB bloat.
         if (total_ram >= 8ULL * 1024 * 1024 * 1024) {
@@ -875,7 +872,6 @@ TileManager::TileManager(moodycamel::ConcurrentQueue<UpdateEvent>& queue, uint64
             max_pending_reads_ = 768;
         }
     }
-#endif
     generator_ = std::thread(&TileManager::generate_worker, this);
     const int num_readers = std::min<int>(2, static_cast<int>(WorkPermit::limit()));
     for (int i = 0; i < num_readers; ++i) {

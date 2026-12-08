@@ -35,7 +35,7 @@
 #include <sstream>
 #include <unordered_set>
 #include <unordered_map>
-#include <sys/stat.h>
+#include "platform.h"
 
 #include "stb_image.h"
 #include "stb_image_resize2.h"
@@ -72,9 +72,9 @@ std::mutex environment_mutex;
 std::unordered_map<std::string, std::weak_ptr<DatabaseEnvironment>> environments;
 
 std::string database_identity(const std::string& path) {
-    struct stat status{};
-    if (stat(path.c_str(), &status) != 0) return "path:" + path;
-    return "inode:" + std::to_string(status.st_dev) + ":" + std::to_string(status.st_ino);
+    platform::RawFileStamp st;
+    if (!platform::stat_file(path, st)) return "path:" + path;
+    return "inode:" + std::to_string(st.device) + ":" + std::to_string(st.inode);
 }
 
 struct ReadTransaction {

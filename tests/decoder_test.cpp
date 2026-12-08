@@ -26,15 +26,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <unistd.h>
+#include "test_temp_dir.h"
 namespace fs = std::filesystem;
 static void write(const std::string& path, const std::vector<uint8_t>& bytes) {
     std::ofstream out(path, std::ios::binary);
     out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 int main() {
-    char pattern[] = "/tmp/px-decoder-XXXXXX";
-    const std::string root = mkdtemp(pattern);
+    const std::string root = make_test_temp_dir("px-decoder");
     const std::vector<std::vector<int>> expected = {
         {0,1,2,3,4,5}, {1,0,3,2,5,4}, {5,4,3,2,1,0}, {4,5,2,3,0,1},
         {0,2,4,1,3,5}, {4,2,0,5,3,1}, {5,3,1,4,2,0}, {1,3,5,0,2,4}

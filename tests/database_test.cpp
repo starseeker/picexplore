@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <tiffio.h>
 #include "database.h"
+#include "test_temp_dir.h"
 #include "sift_feature.h"
 #include "utils.h"
 #include "gui/update_events.h"
@@ -22,7 +23,8 @@ static FileStamp make_dummy_stamp(uint64_t ino) {
 }
 
 int main() {
-    std::string test_db = "/tmp/test_picexplore_dup.db";
+    const std::string tmp_root = make_test_temp_dir("px-db-test");
+    std::string test_db = tmp_root + "/test_picexplore_dup.db";
     if (fs::exists(test_db)) fs::remove(test_db);
     if (fs::exists(test_db + "-lock")) fs::remove(test_db + "-lock");
 
@@ -95,7 +97,7 @@ int main() {
 
     // 5. Legacy v1/v2 database schema rebuild on open
     {
-        std::string legacy_db = "/tmp/test_legacy_rebuild.db";
+        std::string legacy_db = tmp_root + "/test_legacy_rebuild.db";
         if (fs::exists(legacy_db)) fs::remove(legacy_db);
         if (fs::exists(legacy_db + "-lock")) fs::remove(legacy_db + "-lock");
 
@@ -123,7 +125,7 @@ int main() {
     }
 
     // 6. Parallel directory scanning with duplicate files and metadata caching
-    std::string test_dir = "/tmp/test_dup_scan_dir";
+    std::string test_dir = tmp_root + "/test_dup_scan_dir";
     fs::remove_all(test_dir);
     fs::create_directories(test_dir + "/sub1");
     fs::create_directories(test_dir + "/sub2");
@@ -140,7 +142,7 @@ int main() {
         f3.write(reinterpret_cast<const char*>(jpg_data.data()), jpg_data.size());
     }
 
-    std::string scan_db_path = "/tmp/test_dup_scan.db";
+    std::string scan_db_path = tmp_root + "/test_dup_scan.db";
     if (fs::exists(scan_db_path)) fs::remove(scan_db_path);
     if (fs::exists(scan_db_path + "-lock")) fs::remove(scan_db_path + "-lock");
 
@@ -186,7 +188,7 @@ int main() {
     fs::remove_all(test_dir);
 
     // 7. Unified Cache Parent/Child Sharing
-    std::string unified_dir = "/tmp/test_unified_dir";
+    std::string unified_dir = tmp_root + "/test_unified_dir";
     fs::remove_all(unified_dir);
     fs::create_directories(unified_dir + "/parent/child");
 
@@ -200,7 +202,7 @@ int main() {
         f2.write(reinterpret_cast<const char*>(jpg_data2.data()), jpg_data2.size());
     }
 
-    std::string unified_db_path = "/tmp/test_unified_cache.db";
+    std::string unified_db_path = tmp_root + "/test_unified_cache.db";
     if (fs::exists(unified_db_path)) fs::remove(unified_db_path);
     if (fs::exists(unified_db_path + "-lock")) fs::remove(unified_db_path + "-lock");
 
@@ -227,7 +229,7 @@ int main() {
     fs::remove_all(unified_dir);
 
     // 8. Batch Scanning of TIFF Files
-    std::string tiff_dir = "/tmp/test_tiff_scan_dir";
+    std::string tiff_dir = tmp_root + "/test_tiff_scan_dir";
     fs::remove_all(tiff_dir);
     fs::create_directories(tiff_dir);
     std::string tiff_file = tiff_dir + "/sample.tif";
@@ -247,7 +249,7 @@ int main() {
     }
     TIFFClose(tif);
 
-    std::string tiff_db_path = "/tmp/test_tiff_scan.db";
+    std::string tiff_db_path = tmp_root + "/test_tiff_scan.db";
     if (fs::exists(tiff_db_path)) fs::remove(tiff_db_path);
     if (fs::exists(tiff_db_path + "-lock")) fs::remove(tiff_db_path + "-lock");
 
@@ -284,7 +286,7 @@ int main() {
     assert(!is_square_quality(ThumbQuality::FULL));
 
     // 9. Concurrent Multi-Instance Open & Non-Blocking Read While Writer Is Active
-    std::string conc_db_path = "/tmp/test_concurrent_instance.db";
+    std::string conc_db_path = tmp_root + "/test_concurrent_instance.db";
     if (fs::exists(conc_db_path)) fs::remove(conc_db_path);
     if (fs::exists(conc_db_path + "-lock")) fs::remove(conc_db_path + "-lock");
 
@@ -308,7 +310,7 @@ int main() {
 
         {
             DatabaseManager alias;
-            assert(alias.open("/tmp/./test_concurrent_instance.db"));
+            assert(alias.open((tmp_root + "/./test_concurrent_instance.db")));
             assert(alias.get_env() == db_writer.get_env());
             alias.close();
         }
@@ -329,7 +331,7 @@ int main() {
     if (fs::exists(conc_db_path + "-lock")) fs::remove(conc_db_path + "-lock");
 
     // 10. Directory prefix query isolation
-    std::string filter_db_path = "/tmp/test_dir_filter.db";
+    std::string filter_db_path = tmp_root + "/test_dir_filter.db";
     if (fs::exists(filter_db_path)) fs::remove(filter_db_path);
     if (fs::exists(filter_db_path + "-lock")) fs::remove(filter_db_path + "-lock");
 
@@ -363,9 +365,9 @@ int main() {
     if (fs::exists(filter_db_path + "-lock")) fs::remove(filter_db_path + "-lock");
 
     // 11. Batched Garbage Collection & concurrent revival safety
-    std::string gc_db_path = "/tmp/test_picexplore_gc.db";
-    std::string gc_test_dir = "/tmp/test_picexplore_gc_files";
-    std::string gc_tile_dir = "/tmp/test_picexplore_gc_cache";
+    std::string gc_db_path = tmp_root + "/test_picexplore_gc.db";
+    std::string gc_test_dir = tmp_root + "/test_picexplore_gc_files";
+    std::string gc_tile_dir = tmp_root + "/test_picexplore_gc_cache";
     if (fs::exists(gc_db_path)) fs::remove(gc_db_path);
     if (fs::exists(gc_db_path + "-lock")) fs::remove(gc_db_path + "-lock");
     fs::remove_all(gc_test_dir);
@@ -449,7 +451,7 @@ int main() {
     fs::remove_all(gc_tile_dir);
 
     // 12. Rollback & multi-thread write contention
-    std::string tx_db_path = "/tmp/test_file_hash.db";
+    std::string tx_db_path = tmp_root + "/test_file_hash.db";
     if (fs::exists(tx_db_path)) fs::remove(tx_db_path);
     if (fs::exists(tx_db_path + "-lock")) fs::remove(tx_db_path + "-lock");
 
@@ -493,5 +495,7 @@ int main() {
     if (fs::exists(tx_db_path + "-lock")) fs::remove(tx_db_path + "-lock");
 
     std::cout << "All v3 database, concurrent transaction, SIFT resolution, schema upgrade, and batched GC tests passed!" << std::endl;
+    std::error_code rm_ec;
+    fs::remove_all(tmp_root, rm_ec);
     return 0;
 }

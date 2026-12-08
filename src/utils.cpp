@@ -391,24 +391,17 @@ bool compute_file_hash(const std::string& filepath, std::string& hash_out, const
 // ex: shiftwidth=4 tabstop=8 cino=N-s
 
 
-#include <sys/stat.h>
-
 bool read_file_stamp(const std::string& path, FileStamp& stamp) {
     stamp = {};
     const auto vp = parse_virtual_image_path(path);
     const std::string& target = vp.is_virtual ? vp.container_path : path;
-    struct stat info{};
-    if (stat(target.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return false;
-    stamp.device = info.st_dev;
-    stamp.inode = info.st_ino;
-    stamp.size = info.st_size;
-#if defined(__APPLE__)
-    stamp.modified_ns = int64_t(info.st_mtimespec.tv_sec) * 1000000000LL + info.st_mtimespec.tv_nsec;
-    stamp.changed_ns = int64_t(info.st_ctimespec.tv_sec) * 1000000000LL + info.st_ctimespec.tv_nsec;
-#else
-    stamp.modified_ns = int64_t(info.st_mtim.tv_sec) * 1000000000LL + info.st_mtim.tv_nsec;
-    stamp.changed_ns = int64_t(info.st_ctim.tv_sec) * 1000000000LL + info.st_ctim.tv_nsec;
-#endif
+    platform::RawFileStamp raw;
+    if (!platform::stat_file(target, raw) || !raw.is_regular) return false;
+    stamp.device = raw.device;
+    stamp.inode = raw.inode;
+    stamp.size = raw.size;
+    stamp.modified_ns = raw.modified_ns;
+    stamp.changed_ns = raw.changed_ns;
     stamp.valid = true;
     return true;
 }
@@ -431,30 +424,21 @@ bool path_is_within(const std::string& path, const std::string& directory) {
     return true;
 }
 
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <cerrno>
-#include <cstring>
-
 bool find_executable_in_path(const std::string& exe_name) {
     if (exe_name.empty()) return false;
     namespace fs = std::filesystem;
-    auto is_exec_file = [](const fs::path& p) {
-        std::error_code ec;
-        return fs::exists(p, ec) && !fs::is_directory(p, ec) && access(p.c_str(), X_OK) == 0;
-    };
-    if (exe_name.find('/') != std::string::npos) {
-        return is_exec_file(exe_name);
+    if (exe_name.find('/') != std::string::npos || exe_name.find('\\') != std::string::npos) {
+        return platform::is_executable_file(exe_name);
     }
-    const char* path_env = getenv("PATH");
+    const char* path_env = std::getenv("PATH");
     if (!path_env) return false;
     std::string_view sv(path_env);
+    const char sep = platform::path_list_separator();
     size_t start = 0;
     while (start <= sv.size()) {
-        size_t end = sv.find(':', start);
+        size_t end = sv.find(sep, start);
         std::string_view dir = (end == std::string_view::npos) ? sv.substr(start) : sv.substr(start, end - start);
-        if (!dir.empty() && is_exec_file(fs::path(dir) / exe_name)) {
+        if (!dir.empty() && platform::is_executable_file((fs::path(dir) / exe_name).string())) {
             return true;
         }
         if (end == std::string_view::npos) break;
@@ -559,77 +543,9 @@ bool launch_external_editor(const std::string& command_str, const std::string& f
         if (error_out) *error_out = "No editor command specified.";
         return false;
     }
-
-    // Build argv before fork() so the child performs no heap allocations (async-signal-safe).
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1);
-    for (auto& a : args) argv.push_back(a.data());
-    argv.push_back(nullptr);
-
-    int pfd[2] = {-1, -1};
-    if (pipe2(pfd, O_CLOEXEC) != 0) {
-        if (error_out) *error_out = std::strerror(errno);
-        return false;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        int err = errno;
-        close(pfd[0]);
-        close(pfd[1]);
-        if (error_out) *error_out = std::strerror(err);
-        return false;
-    }
-
-    if (pid == 0) {
-        close(pfd[0]);
-        setsid();
-        pid_t grandchild = fork();
-        if (grandchild < 0) {
-            int err = errno;
-            ssize_t wr = write(pfd[1], &err, sizeof(err));
-            (void)wr;
-            _exit(127);
-        }
-        if (grandchild > 0) {
-            _exit(0);
-        }
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        execvp(argv[0], argv.data());
-        int err = errno;
-        ssize_t wr = write(pfd[1], &err, sizeof(err));
-        (void)wr;
-        _exit(127);
-    }
-
-    close(pfd[1]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-
-    int child_err = 0;
-    ssize_t n = read(pfd[0], &child_err, sizeof(child_err));
-    close(pfd[0]);
-    if (n > 0) {
-        if (error_out) *error_out = std::strerror(child_err);
-        return false;
-    }
-    return true;
+    return platform::spawn_detached(args, error_out);
 }
 
 bool open_with_system_default(const std::string& filepath, std::string* error_out) {
-    if (filepath.empty()) {
-        if (error_out) *error_out = "No file path specified.";
-        return false;
-    }
-#if defined(__APPLE__)
-    return launch_external_editor("open", filepath, error_out);
-#elif defined(_WIN32)
-    return launch_external_editor("cmd /c start \"\"", filepath, error_out);
-#else
-    return launch_external_editor("xdg-open", filepath, error_out);
-#endif
+    return platform::open_with_system_default(filepath, error_out);
 }

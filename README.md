@@ -73,17 +73,21 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
 - **SIFT Visual Similarity Search**:
   - Embedded, zero-dependency C++ SIFT feature engine (derived from VLFeat) compiled directly into the executable.
   - **Fast Mode**: Instant whole-collection similarity ranking using 64-dimensional L2-normalized global embeddings (combining color, gradient-orientation, spatial, and aspect cues) with cosine distance (<5 ms for thousands of images).
-  - **High Accuracy Mode**: Keypoint matching on up to 48 salient 128-dimensional Root-SIFT descriptors per image using Lowe's ratio test.
+  - **High Accuracy Mode**: Two-stage coarse-to-fine search on large catalogs (>512 images): Stage 1 runs parallel 64-D global pre-filtering across the full collection to select the top-512 candidates, and Stage 2 performs parallel 128-D Root-SIFT keypoint matching (Lowe's ratio test) on those candidates. Small catalogs (≤512 images) run exact full matching across every image.
   - **Configurable Extraction Resolution**: Standard (256px) for fast general indexing or Fine Detail (512px) for intricate blueprints, drawings, and textures (cached independently per resolution in LMDB).
   - **Right-Click Instant Search**: Right-click any image in the collection to immediately sort the entire gallery by visual similarity.
 - **Triple Treemap Visual Styles**:
   - **All Thumbnails** *(Default)*: Center-cropped square thumbnail mosaic rendered across all tiles down to 1px with customizable hierarchy density thresholds (1px to 32px).
   - **Cushion Treemap**: 3D shaded cushion treemap based on the classic van Wijk & van de Wetering algorithm, accumulating multi-level parabolic height profiles down the directory tree with real-time Lambertian diffuse lighting.
   - **File Type Colors**: Categorical color-coded cards with file extension badges (JPG, PNG, WebP, AVIF, JXL, HEIC, GIF, TIFF, JP2, PSD, BMP, PDF, DJVU, RAW, SVG) and a live status-bar color key.
-- **Live Search, Format Filtering & Aspect-Ratio Sorting**:
-  - Compact toolbar search box (<kbd>Ctrl+F</kbd>) with multi-token case-insensitive filename/path matching, one-click format/state filter dropdown (`All types`, `JPG`, `PNG`, `WebP`, `TIFF`, `PDF`, `DjVu`, `JP2`, `AVIF`, `JXL`, `HEIC`, `GIF`, `PSD`, `BMP/PNM`, `RAW`, `SVG`, `Duplicates`, `Errors`), and `Sort` &rarr; `Aspect Ratio` (Portrait/Landscape First).
-- **Deep Zoom & LOD Tiling for Gigapixel Images**:
-  - Smooth single-image inspection mode with multi-resolution mipmap pyramid (`z0..z7`) JPEG tile streaming for PNG, JPEG, TIFF (including multi-page TIFF pages), WebP, JPEG 2000 (`.jp2`), DjVu (via bounded-memory banded IW44 wavelet reconstruction), uncompressed BMP, and large embedded PDF images (`DCTDecode`, `CCITTFaxDecode`, `FlateDecode`, `JBIG2Decode`, `JPXDecode`, and reassembled stripped/tiled page mosaics) at extreme resolutions (tested on 60,000+ pixel blueprints, 29,700×16,500 JP2 maps, 70+ MP PDF engineering foldouts, panoramas, and aerial scans).
+- **Live Search, Filtering, EXIF Capture-Date Sort & Multi-Select**:
+  - Compact toolbar search box (<kbd>Ctrl+F</kbd>) with multi-token case-insensitive filename/path matching, one-click format/state filter dropdown (`All types`, `JPG`, `PNG`, `WebP`, `TIFF`, `PDF`, `DjVu`, `JP2`, `AVIF`, `JXL`, `HEIC`, `GIF`, `PSD`, `BMP/PNM`, `RAW`, `SVG`, `Duplicates`, `Errors`), `Sort` &rarr; `Aspect Ratio` (Portrait/Landscape First), and `Sort` &rarr; `Date Taken (EXIF)` (indexed in LMDB with automatic filesystem mtime fallback).
+  - Full keyboard gallery navigation (<kbd>Arrows</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>, <kbd>Enter</kbd>/<kbd>Space</kbd>), multi-selection (<kbd>Ctrl+Click</kbd>, <kbd>Shift+Click</kbd>, <kbd>Shift+Arrows</kbd>, <kbd>Ctrl+A</kbd>, <kbd>Ctrl+C</kbd> to copy selected paths), and exporting either selected images or the current filtered view to PDF.
+- **Animated GIF & WebP Playback**:
+  - Multi-frame `.gif` and animated `.webp` files animate smoothly in single-image inspection mode with <kbd>Space</kbd> (Play/Pause) and <kbd>,</kbd>/<kbd>.</kbd> (frame step backward/forward) plus a live frame counter in the status bar.
+- **Deep Zoom, LOD Tiling & LRU Disk Cache Quota**:
+  - Smooth single-image inspection mode with multi-resolution mipmap pyramid (`z0..z7`) JPEG tile streaming for PNG, JPEG, Camera RAW embedded previews, TIFF (including multi-page TIFF pages), WebP, JPEG 2000 (`.jp2`), DjVu (via bounded-memory banded IW44 wavelet reconstruction), uncompressed BMP, and large embedded PDF images (`DCTDecode`, `CCITTFaxDecode`, `FlateDecode`, `JBIG2Decode`, `JPXDecode`, and reassembled stripped/tiled page mosaics) at extreme resolutions (tested on 60,000+ pixel blueprints, 29,700×16,500 JP2 maps, 70+ MP PDF engineering foldouts, panoramas, and aerial scans).
+  - Automatic LRU tile disk cache quota (`tile_cache_max_mb`, default 4 GB, configurable to 1 GB / 4 GB / 8 GB / Unlimited in `File` &rarr; `Tile Cache Limit`), plus `File` &rarr; `Cache Info...`, `File` &rarr; `Clear Tile Cache`, and CLI maintenance flags (`--cache-info`, `--prune-cache`, `--clear-tiles`).
   - Viewport-clipped tile rendering with instant coarse-level fallback, smooth fixed-point bilinear interpolation for base overviews, and anti-aliased $2\times 2$ box downsampling for tiles to keep fine lines, text, and hatches razor sharp.
   - Bounded in-memory tile cache (384 MB / 512 tiles in RAM) with multi-threaded `libjpeg-turbo` tile decoding.
   - Interactive minimap navigator with draggable viewport indicator box and bounded panning.
@@ -96,8 +100,8 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
   - Prioritizes uncompressed images first, documents (PDFs, Office/EPUB ZIPs, then legacy LibreOffice docs) second, and generic archives (`.zip`/`.cbz`, then sequential `.tar.*`/`.7z`) last in the background. Enabled by default with independent toggles in `View` (`Include Images Inside PDFs` / `Office Docs` / `Archives`) and CLI flags (`--no-pdfs`, `--no-office`, `--no-archives`, `--no-containers`).
   - Context menu actions for embedded container images include **Extract Image As...**, **Open Source PDF / Document / Archive**, and transparent temporary extraction for **Open in External Editor**; standalone files and embedded copies deduplicate byte-for-byte via XXH3-128 hashing.
 - **High-Performance LMDB Database**: Fast embedded LMDB storage (schema v4 with dedicated named sub-databases including PDF, DjVu, and archive container index caches plus indirect DjVu sibling deduplication) caches paths, hashes, versioned metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`sq128`, `sq64`), and resolution-tagged SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
-- **Optional ICC Color Management**: When built with MIT-licensed Little CMS 2 (`lcms2`), automatically converts embedded ICC RGB profiles (JPEG `APP2`, PNG `iCCP`, TIFF `ICCPROFILE`, WebP `ICCP`, AVIF, JPEG XL) to sRGB using a lock-free thread-local transform cache.
-- **Live Directory Watching**: Automatically detects added, deleted, or modified files in real time (via `inotify` on Linux).
+- **Optional ICC Color Management**: When built with MIT-licensed Little CMS 2 (`lcms2`), automatically converts embedded ICC RGB and CMYK profiles (JPEG `APP2`, PNG `iCCP`, TIFF `ICCPROFILE`, WebP `ICCP`, AVIF, JPEG XL) to sRGB across both overview decoding and gigapixel tile pyramid streaming using a lock-free thread-local transform cache.
+- **Cross-Platform Live Directory Watching**: Automatically detects added, deleted, or modified files in real time (`inotify` on Linux, `FSEvents` on macOS, `ReadDirectoryChangesW` on Windows).
 - **Metadata & EXIF Inspector**: Collapsible info panel displaying image dimensions, file size, timestamps, asynchronous background-loaded EXIF metadata, duplicate occurrences, customizable font sizes (11pt to 24pt, or custom), and clickable folder breadcrumbs for directory filtering.
 - **Comprehensive PDF Export**: Interactive dialog (<kbd>Ctrl+E</kbd>) and CLI exporter supporting Justified Grid, Flat Treemap, and Hierarchical Treemap layouts across diverse paper sizes (Letter, Legal, Tabloid, A4–A1), orientations, margins, print DPIs, and configurable compression (`DCTDecode`/JPEG by default for compact files, or lossless `FlateDecode`).
 
@@ -119,9 +123,11 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
 | **Navigate to Parent Directory** | `Left Click` on top parent bar | Zoom out to parent directory (`Ctrl` + `R` resets to root) |
 | **Scroll Gallery** | `Mouse Wheel` / `Scrollbar` | Smooth vertical scrolling through image rows (Grid mode) |
 | **Zoom Gallery Rows** | `Ctrl` + `Mouse Wheel` / `Ctrl` + `+` / `-` | Adjust row heights in Grid mode (`Ctrl` + `0` resets zoom) |
-| **Select Image** | `Left Click` on image | Select an image and display its metadata in Info Panel |
-| **Context Menu** | `Right Click` on image | Open menu: Show in Info Panel or Sort by SIFT Similarity |
-| **Open Full-Res View** | `Double Click` on image | Enter single-image deep zoom inspection mode |
+| **Select / Multi-Select** | `Left Click` / `Ctrl+Click` / `Shift+Click` / `Ctrl+A` | Select single, toggle, range-select, or select all visible images (`Ctrl+C` copies paths) |
+| **Gallery Keyboard Nav** | `Arrows` / `Home` / `End` / `Enter` or `Space` | Navigate grid/treemap items (`Shift+Arrows` extends selection; `Enter`/`Space` opens viewer) |
+| **Context Menu** | `Right Click` on image | Open menu: Show in Info Panel, External Editor, or Sort by SIFT Similarity |
+| **Open Full-Res View** | `Double Click` / `Enter` / `Space` | Enter single-image deep zoom inspection mode |
+| **Animated GIF / WebP** | `Space` / `,` / `.` | Play/pause animation (`Space`) or step previous/next frame (`,` / `.`) in single-image view |
 | **Zoom in Full View** | `Mouse Wheel` | Zoom in/out at mouse cursor position |
 | **Pan in Full View** | `Left Click + Drag` | Pan across zoomed image (or drag viewport box on minimap) |
 | **Previous / Next Image** | `Left Arrow` / `Right Arrow` | Navigate adjacent images in single-image mode |
@@ -171,6 +177,9 @@ Options:
   --layout-pad-bottom N        Layout padding bottom in pixels
   --layout-pad-left N          Layout padding left in pixels
   --layout-pad-right N         Layout padding right in pixels
+  --cache-info                 Display LMDB cache and tile cache disk usage statistics
+  --prune-cache                Garbage-collect stale LMDB entries and enforce tile cache disk quota
+  --clear-tiles                Remove all cached tile pyramids from disk
   -v, --verbose                Enable verbose output and performance metrics
 ```
 
@@ -240,6 +249,21 @@ sudo dnf install cmake gcc-c++ pkgconf-pkg-config \
 **Arch Linux:**
 ```bash
 sudo pacman -S cmake base-devel pkgconf fltk libjpeg-turbo libpng libwebp libtiff zlib openjpeg2
+```
+
+**macOS (Homebrew):**
+```bash
+brew install cmake pkg-config fltk jpeg-turbo libpng webp libtiff openjpeg libavif jpeg-xl little-cms2 libarchive
+export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:$(brew --prefix jpeg-turbo)/lib/pkgconfig:$(brew --prefix libarchive)/lib/pkgconfig:$PKG_CONFIG_PATH"
+```
+
+**Windows (MSVC + vcpkg):**
+```powershell
+vcpkg install --triplet x64-windows fltk libjpeg-turbo libpng libwebp tiff zlib openjpeg lcms
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+  -DVCPKG_TARGET_TRIPLET=x64-windows
+cmake --build build --config Release --parallel
 ```
 
 ### Build Steps

@@ -27,11 +27,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <string>
-#include <vector>
-
-#include <glob.h>
-#include <fnmatch.h>
 #include <unordered_set>
+#include <vector>
 
 namespace {
 bool has_glob_chars(const std::string& s) {
@@ -122,8 +119,8 @@ void expand_glob_pattern(const std::string& pattern, std::vector<std::string>& m
                 }
             }
             std::string rel = fs::path(full).lexically_relative(base_dir).string();
-            if (fnmatch(rel_pat.c_str(), rel.c_str(), 0) == 0 ||
-                fnmatch(zero_sub_pat.c_str(), rel.c_str(), 0) == 0) {
+            if (platform::wildcard_match(rel_pat, rel) ||
+                platform::wildcard_match(zero_sub_pat, rel)) {
                 matches.push_back(full);
             }
             it.increment(ec);

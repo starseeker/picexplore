@@ -15,7 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
-#include <unistd.h>
+#include "test_temp_dir.h"
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -178,8 +178,7 @@ int main() {
         return 0;
     }
 
-    char pattern[] = "/tmp/px-djvu-XXXXXX";
-    const std::string root = mkdtemp(pattern);
+    const std::string root = make_test_temp_dir("px-djvu");
 
     // --- Test A: IW44 Color Photo (c44 multi-slice progressive) ---
     const std::string color_djvu = root + "/color_iw44.djvu";

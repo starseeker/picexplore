@@ -1,4 +1,5 @@
 #include "archive_image_provider.h"
+#include "test_temp_dir.h"
 #include "database.h"
 #include "lok_bridge.h"
 #include "gui/scan_coordinator.h"
@@ -554,10 +555,7 @@ void test_legacy_lok_helper(const std::string& base) {
 } // namespace
 
 int main() {
-    char pattern[] = "/tmp/px-arc-reader-XXXXXX";
-    const char* tmp = mkdtemp(pattern);
-    assert(tmp);
-    const std::string base(tmp);
+    const std::string base = make_test_temp_dir("px-arc-reader");
 
     test_classification_and_virtual_paths();
     test_zip_office_and_libarchive(base);

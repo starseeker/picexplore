@@ -17,7 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <unistd.h>
+#include "test_temp_dir.h"
 
 namespace fs = std::filesystem;
 
@@ -76,8 +76,7 @@ bool write_test_tiff(const std::string& path, int w, int h, bool tiled) {
 } // namespace
 
 int main() {
-    char pattern[] = "/tmp/px-tiles-XXXXXX";
-    const std::string root = mkdtemp(pattern);
+    const std::string root = make_test_temp_dir("px-tiles");
     const std::string png_path = root + "/image.png";
     const std::string jpg_path = root + "/photo.jpg";
     const std::string tif_strip_path = root + "/strip.tif";

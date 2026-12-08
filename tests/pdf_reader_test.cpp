@@ -1,4 +1,5 @@
 #include "pdf_image_provider.h"
+#include "test_temp_dir.h"
 #include "database.h"
 #include "utils.h"
 #include "gui/scan_coordinator.h"
@@ -1511,10 +1512,7 @@ void test_pdf_mosaic_reassembly(const std::string& base) {
 } // namespace
 
 int main() {
-    char pattern[] = "/tmp/px-pdf-reader-XXXXXX";
-    const char* tmp = mkdtemp(pattern);
-    assert(tmp);
-    const std::string base(tmp);
+    const std::string base = make_test_temp_dir("px-pdf-reader");
 
     test_virtual_path_roundtrip();
     test_pdfimg_roundtrip(base);

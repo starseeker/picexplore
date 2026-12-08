@@ -5,7 +5,10 @@
 #include <fstream>
 #include <filesystem>
 #include <thread>
+#include "test_temp_dir.h"
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 static void write_jpeg(const std::string& path, int w, int h, uint8_t value) {
@@ -14,8 +17,7 @@ static void write_jpeg(const std::string& path, int w, int h, uint8_t value) {
     f.write(reinterpret_cast<char*>(jpeg.data()), jpeg.size());
 }
 int main() {
-    char pattern[] = "/tmp/px-reconcile-XXXXXX";
-    const std::string base = mkdtemp(pattern), root = base + "/photos", file = root + "/a.jpg";
+    const std::string base = make_test_temp_dir("px-reconcile"), root = base + "/photos", file = root + "/a.jpg";
     fs::create_directories(root);
     write_jpeg(file, 100, 80, 15);
     moodycamel::ConcurrentQueue<UpdateEvent> queue;
@@ -211,6 +213,7 @@ int main() {
         fs::remove(bracket_img);
     }
 
+#ifndef _WIN32
     // 6. Unreadable sibling subdirectory does not block scanning readable sibling folders
     if (geteuid() != 0) {
         const std::string blocked = root + "/aaa_blocked";
@@ -231,6 +234,7 @@ int main() {
         assert(catalog.find_by_filepath(readable + "/visible.jpg") != static_cast<size_t>(-1));
         fs::permissions(blocked, fs::perms::owner_all);
     }
+#endif
 
     // 7. Ignored metadata/cache directories (.git, .cache, .thumbnails, node_modules) are skipped
     {
