@@ -638,6 +638,7 @@ bool decode_image_impl(const uint8_t* data, size_t size, const Jb2Dict* shared_d
     if (page_px > RgbImage::MAX_PIXELS) return false;
 
     if (out_blit_map) shift = 0;
+    if (shift > 16u) return false;
     const uint32_t page_w = (shift == 0u)
                                 ? static_cast<uint32_t>(image_width)
                                 : static_cast<uint32_t>((static_cast<uint64_t>(image_width) + (1ULL << shift) - 1ULL) >> shift);

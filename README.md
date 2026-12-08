@@ -79,9 +79,11 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
 - **Triple Treemap Visual Styles**:
   - **All Thumbnails** *(Default)*: Center-cropped square thumbnail mosaic rendered across all tiles down to 1px with customizable hierarchy density thresholds (1px to 32px).
   - **Cushion Treemap**: 3D shaded cushion treemap based on the classic van Wijk & van de Wetering algorithm, accumulating multi-level parabolic height profiles down the directory tree with real-time Lambertian diffuse lighting.
-  - **File Type Colors**: Categorical color-coded cards with file extension badges (JPG, PNG, WebP, AVIF, JXL, HEIC, GIF, TIFF, JP2, PSD, BMP, PDF, DJVU, SVG) and a live status-bar color key.
+  - **File Type Colors**: Categorical color-coded cards with file extension badges (JPG, PNG, WebP, AVIF, JXL, HEIC, GIF, TIFF, JP2, PSD, BMP, PDF, DJVU, RAW, SVG) and a live status-bar color key.
+- **Live Search, Format Filtering & Aspect-Ratio Sorting**:
+  - Compact toolbar search box (<kbd>Ctrl+F</kbd>) with multi-token case-insensitive filename/path matching, one-click format/state filter dropdown (`All types`, `JPG`, `PNG`, `WebP`, `TIFF`, `PDF`, `DjVu`, `JP2`, `AVIF`, `JXL`, `HEIC`, `GIF`, `PSD`, `BMP/PNM`, `RAW`, `SVG`, `Duplicates`, `Errors`), and `Sort` &rarr; `Aspect Ratio` (Portrait/Landscape First).
 - **Deep Zoom & LOD Tiling for Gigapixel Images**:
-  - Smooth single-image inspection mode with multi-resolution mipmap pyramid (`z0..z7`) JPEG tile streaming for PNG, JPEG, TIFF, WebP, JPEG 2000 (`.jp2`), uncompressed BMP, and large embedded PDF images (`DCTDecode`, `CCITTFaxDecode`, `FlateDecode`, `JBIG2Decode`, `JPXDecode`, and reassembled stripped/tiled page mosaics) at extreme resolutions (tested on 60,000+ pixel blueprints, 29,700×16,500 JP2 maps, 70+ MP PDF engineering foldouts, panoramas, and aerial scans).
+  - Smooth single-image inspection mode with multi-resolution mipmap pyramid (`z0..z7`) JPEG tile streaming for PNG, JPEG, TIFF (including multi-page TIFF pages), WebP, JPEG 2000 (`.jp2`), DjVu (via bounded-memory banded IW44 wavelet reconstruction), uncompressed BMP, and large embedded PDF images (`DCTDecode`, `CCITTFaxDecode`, `FlateDecode`, `JBIG2Decode`, `JPXDecode`, and reassembled stripped/tiled page mosaics) at extreme resolutions (tested on 60,000+ pixel blueprints, 29,700×16,500 JP2 maps, 70+ MP PDF engineering foldouts, panoramas, and aerial scans).
   - Viewport-clipped tile rendering with instant coarse-level fallback, smooth fixed-point bilinear interpolation for base overviews, and anti-aliased $2\times 2$ box downsampling for tiles to keep fine lines, text, and hatches razor sharp.
   - Bounded in-memory tile cache (384 MB / 512 tiles in RAM) with multi-threaded `libjpeg-turbo` tile decoding.
   - Interactive minimap navigator with draggable viewport indicator box and bounded panning.
@@ -93,7 +95,8 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
   - Built-in MIT C++17 PDF XObject reader (`DCTDecode`, `FlateDecode` incl. >128 MB direct streaming, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, vendored BSD-3-Clause `JBIG2Decode`, `ASCIIHex`/`ASCII85`/`RunLength`, PNG/TIFF predictors, `/SMask` alpha compositing, stripped/tiled page mosaic reassembly, PDF 1.5+ xref/object streams, >2 GiB wrapped-xref recovery, empty-password permissions-only RC4/AES-128/AES-256 decryption, and optional BSD-2-Clause `libopenjp2` for `JPXDecode`), built-in MIT C++17 DjVu decoder (`third_party/djvu/`, translated from `matyushkin/djvu-rs`: ZP, BZZ, IFF85, IW44, JB2, FGbz, bundled & indirect `DJVM`), built-in MIT random-access ZIP/ZIP64 reader over `zlib`, optional BSD-2-Clause `libarchive` with single-pass bounded extraction caching for sequential compressed archives, and an optional isolated persistent LibreOfficeKit helper (`picexplore-lok-helper`, dynamically loading system LibreOffice via MPL-2.0 headers with automatic idle shutdown and crash isolation) — keeping PicExplore strictly free of GPL/AGPL dependencies (optional `libheif` is LGPL and strictly dynamically linked only, opt-out via `-DPICEXPLORE_ENABLE_LIBHEIF=OFF`).
   - Prioritizes uncompressed images first, documents (PDFs, Office/EPUB ZIPs, then legacy LibreOffice docs) second, and generic archives (`.zip`/`.cbz`, then sequential `.tar.*`/`.7z`) last in the background. Enabled by default with independent toggles in `View` (`Include Images Inside PDFs` / `Office Docs` / `Archives`) and CLI flags (`--no-pdfs`, `--no-office`, `--no-archives`, `--no-containers`).
   - Context menu actions for embedded container images include **Extract Image As...**, **Open Source PDF / Document / Archive**, and transparent temporary extraction for **Open in External Editor**; standalone files and embedded copies deduplicate byte-for-byte via XXH3-128 hashing.
-- **High-Performance LMDB Database**: Fast embedded LMDB storage (schema v4 with dedicated named sub-databases including a PDF container index cache) caches paths, hashes, versioned metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`sq128`, `sq64`), and resolution-tagged SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
+- **High-Performance LMDB Database**: Fast embedded LMDB storage (schema v4 with dedicated named sub-databases including PDF, DjVu, and archive container index caches plus indirect DjVu sibling deduplication) caches paths, hashes, versioned metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`sq128`, `sq64`), and resolution-tagged SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
+- **Optional ICC Color Management**: When built with MIT-licensed Little CMS 2 (`lcms2`), automatically converts embedded ICC RGB profiles (JPEG `APP2`, PNG `iCCP`, TIFF `ICCPROFILE`, WebP `ICCP`, AVIF, JPEG XL) to sRGB using a lock-free thread-local transform cache.
 - **Live Directory Watching**: Automatically detects added, deleted, or modified files in real time (via `inotify` on Linux).
 - **Metadata & EXIF Inspector**: Collapsible info panel displaying image dimensions, file size, timestamps, asynchronous background-loaded EXIF metadata, duplicate occurrences, customizable font sizes (11pt to 24pt, or custom), and clickable folder breadcrumbs for directory filtering.
 - **Comprehensive PDF Export**: Interactive dialog (<kbd>Ctrl+E</kbd>) and CLI exporter supporting Justified Grid, Flat Treemap, and Hierarchical Treemap layouts across diverse paper sizes (Letter, Legal, Tabloid, A4–A1), orientations, margins, print DPIs, and configurable compression (`DCTDecode`/JPEG by default for compact files, or lossless `FlateDecode`).
@@ -108,6 +111,7 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
 | **Switch to Flat Treemap** | `Ctrl` + `2` | Switch to flat squarified treemap collection view |
 | **Switch to Hierarchical Treemap** | `Ctrl` + `3` | Switch to nested directory hierarchy treemap view |
 | **Open Directory** | `Ctrl` + `O` | Open file chooser dialog to browse a new directory |
+| **Search / Filter Gallery** | `Ctrl` + `F` | Focus toolbar search box (`Escape` clears active search/filter) |
 | **Export as PDF** | `Ctrl` + `E` | Open interactive PDF export dialog |
 | **Rescan & Retry** | `F5` | Rescan directory, check timestamps, and reload missing tiles |
 | **Exit Application** | `Ctrl` + `Q` | Quit PicExplore |
@@ -179,14 +183,16 @@ Options:
 | **JPEG** | `.jpg`, `.jpeg` | `libjpeg-turbo` with DCT-domain downscaling, streaming tiling, and TinyEXIF orientation |
 | **PNG** | `.png` | Native `libpng` decoder with row-streaming downscaling and tiling |
 | **WebP** | `.webp` | Native `libwebp` + optional `libwebpdemux` (animated WebP first frame), banded tiling |
-| **TIFF** | `.tif`, `.tiff` | `libtiff` with streaming strip/tile/scanline downscaling and tiling |
+| **TIFF (Single & Multi-Page)** | `.tif`, `.tiff` | `libtiff` with streaming strip/tile/scanline downscaling, multi-page IFD expansion (skipping reduced-res pyramids), ICC color management, and tiling |
+| **Camera RAW (Previews)** | `.dng`, `.cr2`, `.cr3`, `.nef`, `.arw`, `.orf`, `.rw2`, `.pef`, `.srw`, `.raf` | Zero-dependency TIFF/IFD, Fuji RAF, and Canon CR3 embedded JPEG preview extractor with EXIF orientation and DCT-scaled `libjpeg-turbo` decoding |
+| **SVG** | `.svg` | Vendored zlib-licensed NanoSVG (`third_party/nanosvg/`) vector probing and scaled RGB rasterization |
 | **JPEG 2000 (Optional)** | `.jp2`, `.j2k`, `.j2c`, `.jpx` | `libopenjp2` (BSD-2-Clause) with wavelet `cp_reduce` downscaling and banded tiling |
-| **AVIF (Optional)** | `.avif` | `libavif` (BSD-2-Clause) with `irot`/`imir` transform handling |
-| **JPEG XL (Optional)** | `.jxl` | `libjxl` (BSD-3-Clause) with automatic orientation |
+| **AVIF (Optional)** | `.avif` | `libavif` (BSD-2-Clause) with `irot`/`imir` transform handling and ICC color management |
+| **JPEG XL (Optional)** | `.jxl` | `libjxl` (BSD-3-Clause) with automatic orientation and ICC color management |
 | **HEIF / HEIC (Optional)** | `.heic`, `.heif`, `.hif` | Dynamically linked shared `libheif` only (LGPL; disable with `-DPICEXPLORE_ENABLE_LIBHEIF=OFF`) |
 | **BMP** | `.bmp` | Streaming uncompressed BMP decoder + `stb_image` fallback, banded tiling |
 | **GIF / PNM / PSD / HDR / TGA** | `.gif`, `.ppm`, `.pgm`, `.pnm`, `.psd`, `.hdr`, `.tga` | Fast header probing + zero-dep `stb_image` decoding |
-| **DjVu** | `.djvu`, `.djv` | Built-in pure C++17 MIT decoder (`third_party/djvu/`: IW44, JB2, BZZ, FGbz, bundled & indirect `DJVM`) |
+| **DjVu** | `.djvu`, `.djv` | Built-in pure C++17 MIT decoder (`third_party/djvu/`: IW44, JB2, BZZ, FGbz, bundled & indirect `DJVM`) with LMDB index caching and bounded-memory banded IW44 tile-pyramid streaming |
 | **PDF (Embedded Images)** | `.pdf` | Built-in MIT PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode`, BSD `JBIG2Decode`, optional `JPXDecode`, strip/tile mosaic reassembly) with streaming row tiling |
 | **Office / EPUB / OOo 1.x** | `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.odg`, `.epub`, `.sxw`, `.sxi`, `.sxc`, `.sxd` | Built-in MIT random-access ZIP/ZIP64 reader over `zlib` with native format decoders and tiling |
 | **Legacy Office (Optional)** | `.doc`, `.ppt`, `.xls`, `.rtf`, `.wpd`, `.pub`, `.vsd`, `.pages`, `.key`, `.cdr`, `.abw`, ... | Optional isolated persistent `picexplore-lok-helper` (runtime `dlopen` of system LibreOfficeKit) converting to cached ODF ZIP |
@@ -220,9 +226,9 @@ sudo apt-get update
 sudo apt-get install cmake build-essential pkg-config \
     libfltk1.3-dev libjpeg-turbo8-dev libpng-dev \
     libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev \
-    libavif-dev libjxl-dev libheif-dev libarchive-dev libreofficekit-dev
+    libavif-dev libjxl-dev libheif-dev liblcms2-dev libarchive-dev libreofficekit-dev
 ```
-*(Note: `libopenjp2-7-dev`, `libavif-dev`, `libjxl-dev`, `libheif-dev`, `libarchive-dev`, and `libreofficekit-dev` are all optional — `libheif` is linked strictly as a shared library and can be opted out via `-DPICEXPLORE_ENABLE_LIBHEIF=OFF`; LibreOfficeKit can be disabled via `-DPICEXPLORE_ENABLE_LIBREOFFICE=OFF`.)*
+*(Note: `libopenjp2-7-dev`, `libavif-dev`, `libjxl-dev`, `libheif-dev`, `liblcms2-dev`, `libarchive-dev`, and `libreofficekit-dev` are all optional — `libheif` is linked strictly as a shared library and can be opted out via `-DPICEXPLORE_ENABLE_LIBHEIF=OFF`; LibreOfficeKit can be disabled via `-DPICEXPLORE_ENABLE_LIBREOFFICE=OFF`.)*
 
 **Fedora / RHEL:**
 ```bash
