@@ -37,6 +37,8 @@ enum class MenuAction : uintptr_t {
     SORT_SIZE_DESC,
     SORT_DATE_ASC,
     SORT_DATE_DESC,
+    SORT_EXIF_DATE_ASC,
+    SORT_EXIF_DATE_DESC,
     SORT_AREA_ASC,
     SORT_AREA_DESC,
     SORT_ASPECT_ASC,
@@ -440,6 +442,38 @@ MainWindow::MainWindow(int w, int h, const char* title, const std::string& direc
 
     viewport_->on_escape_pressed = [this]() {
         handle_escape();
+    };
+
+    viewport_->on_selection_changed = [this]() {
+        size_t sel = viewport_->get_selected_image();
+        if (sel != static_cast<size_t>(-1) && store_.contains(sel)) {
+            const auto& entry = store_.get(sel);
+            current_selected_filepath_ = entry.filepath;
+            if (info_panel_visible_) {
+                info_panel_->display_info(entry, store_.get_filepaths_for_hash(entry.content_hash, entry.filepath));
+            }
+        } else {
+            current_selected_filepath_.clear();
+            if (info_panel_visible_) {
+                info_panel_->clear_info();
+            }
+        }
+        update_statusbar();
+    };
+
+    viewport_->on_animation_state_changed = [this](size_t frame_idx, size_t total_frames, bool playing) {
+        if (viewport_->current_mode() != VirtualViewport::ViewMode::SINGLE_IMAGE) return;
+        const size_t idx = viewport_->current_single_image();
+        std::string filename = store_.contains(idx)
+            ? std::filesystem::path(store_.get(idx).filepath).filename().string()
+            : "Image";
+        std::string label = "  Viewing: " + filename + "  [Frame " +
+            std::to_string(frame_idx + 1) + "/" + std::to_string(total_frames) +
+            (playing ? " - Playing]" : " - Paused]");
+        statusbar_->copy_label(label.c_str());
+        statusbar_->redraw();
+        statusbar_hint_->copy_label("Space: Play/Pause  |  ,/.: Step  |  Esc: Exit  ");
+        statusbar_hint_->redraw();
     };
 
     viewport_->on_context_menu = [this](int sx, int sy, const std::string& hit_image, const std::string& hit_dir) {
@@ -916,12 +950,13 @@ void MainWindow::handle_escape() {
         viewport_->take_focus();
     } else if (!directory_filter_.empty()) {
         navigate_to_parent_directory();
-    } else if (viewport_->get_selected_image() != (size_t)-1) {
-        viewport_->set_selected_image((size_t)-1);
+    } else if (viewport_->selected_count() > 0 || viewport_->get_selected_image() != (size_t)-1) {
+        viewport_->clear_selection();
         current_selected_filepath_.clear();
         if (info_panel_visible_) {
             info_panel_->clear_info();
         }
+        update_statusbar();
     }
 }
 
@@ -1512,6 +1547,10 @@ void MainWindow::update_statusbar() {
         label += "   |   Scanning...";
     }
     
+    if (viewport_->selected_count() > 1) {
+        label += "   |   Selected: " + std::to_string(viewport_->selected_count());
+    }
+
     if (current_sort_criteria_ == ImageStore::SortCriteria::SIMILARITY_FAST ||
         current_sort_criteria_ == ImageStore::SortCriteria::SIMILARITY_ACCURATE) {
         std::string mode_str = (current_sort_criteria_ == ImageStore::SortCriteria::SIMILARITY_ACCURATE) ? "High Accuracy" : "Fast";
@@ -1627,6 +1666,8 @@ void MainWindow::rebuild_menu() {
         int val_ard = (current_sort_criteria_ == ImageStore::SortCriteria::ASPECT_RATIO   && !sort_ascending_) ? FL_MENU_VALUE : 0;
         int val_do  = (current_sort_criteria_ == ImageStore::SortCriteria::TIMESTAMP      && sort_ascending_)  ? FL_MENU_VALUE : 0;
         int val_dn  = (current_sort_criteria_ == ImageStore::SortCriteria::TIMESTAMP      && !sort_ascending_) ? FL_MENU_VALUE : 0;
+        int val_edo = (current_sort_criteria_ == ImageStore::SortCriteria::EXIF_DATE      && sort_ascending_)  ? FL_MENU_VALUE : 0;
+        int val_edn = (current_sort_criteria_ == ImageStore::SortCriteria::EXIF_DATE      && !sort_ascending_) ? FL_MENU_VALUE : 0;
         int val_simf = (current_sort_criteria_ == ImageStore::SortCriteria::SIMILARITY_FAST)                    ? FL_MENU_VALUE : 0;
         int val_sima = (current_sort_criteria_ == ImageStore::SortCriteria::SIMILARITY_ACCURATE)                ? FL_MENU_VALUE : 0;
 
@@ -1645,6 +1686,8 @@ void MainWindow::rebuild_menu() {
         menubar_->add("Sort/Aspect Ratio (Landscape First)", 0, menu_cb, menu_action_data(MenuAction::SORT_ASPECT_DESC),FL_MENU_RADIO | val_ard);
         menubar_->add("Sort/Date (Oldest)",                 0, menu_cb, menu_action_data(MenuAction::SORT_DATE_ASC),   FL_MENU_RADIO | val_do);
         menubar_->add("Sort/Date (Newest)",                 0, menu_cb, menu_action_data(MenuAction::SORT_DATE_DESC),  FL_MENU_RADIO | val_dn);
+        menubar_->add("Sort/Date Taken (EXIF) (Oldest)",    0, menu_cb, menu_action_data(MenuAction::SORT_EXIF_DATE_ASC),  FL_MENU_RADIO | val_edo);
+        menubar_->add("Sort/Date Taken (EXIF) (Newest)",    0, menu_cb, menu_action_data(MenuAction::SORT_EXIF_DATE_DESC), FL_MENU_RADIO | val_edn);
         menubar_->add("Sort/SIFT Similarity (Fast)",          0, menu_cb, menu_action_data(MenuAction::SORT_SIFT_FAST), FL_MENU_RADIO | val_simf);
         menubar_->add("Sort/SIFT Similarity (High Accuracy)", 0, menu_cb, menu_action_data(MenuAction::SORT_SIFT_ACCURATE), FL_MENU_RADIO | val_sima);
         menubar_->add("Sort/SIFT Resolution/Standard (256px)",   0, menu_cb, menu_action_data(MenuAction::SIFT_RES_256), FL_MENU_RADIO | val_s256);
@@ -1728,7 +1771,8 @@ void MainWindow::poll_events() {
             size_t idx = store_.add_image(ev.image.filepath, ev.image.aspect_ratio,
                                           ev.image.width, ev.image.height,
                                           ev.image.file_size, ev.image.file_timestamp,
-                                          ev.image.content_hash, ev.image.stamp);
+                                          ev.image.content_hash, ev.image.stamp,
+                                          ev.image.exif_timestamp);
             auto& entry = store_.get(idx);
             // Never downgrade best_quality on an existing entry whose revision didn't change.
             if (prev_rev == 0 || entry.revision != prev_rev ||
@@ -1780,6 +1824,12 @@ void MainWindow::poll_events() {
                     layout_dirty_ = true;
                 }
             }
+            if (ev.thumb_rgb.exif_timestamp > 0 && entry.exif_timestamp == 0) {
+                entry.exif_timestamp = ev.thumb_rgb.exif_timestamp;
+                if (current_sort_criteria_ == ImageStore::SortCriteria::EXIF_DATE) {
+                    layout_dirty_ = true;
+                }
+            }
             if ((hash_newly_known || dims_newly_known) && current_selected_filepath_ == entry.filepath && info_panel_visible_) {
                 info_panel_->display_info(entry, store_.get_filepaths_for_hash(entry.content_hash, entry.filepath));
             }
@@ -1809,12 +1859,17 @@ void MainWindow::poll_events() {
             if (viewport_->current_mode() == VirtualViewport::ViewMode::SINGLE_IMAGE &&
                 viewport_->current_single_image() == ev.full_res.image_index) {
                 if (ev.full_res.rgb_data.empty() || ev.full_res.width <= 0 || ev.full_res.height <= 0) continue;
-                viewport_->set_full_res_image(std::move(ev.full_res.rgb_data), ev.full_res.width, ev.full_res.height);
-                
-                std::string filename = std::filesystem::path(ev.full_res.filepath).filename().string();
-                std::string label = "  Viewing: " + filename;
-                statusbar_->copy_label(label.c_str());
-                statusbar_->redraw();
+                if (ev.full_res.anim_frames.size() > 1) {
+                    viewport_->set_animation_frames(std::move(ev.full_res.anim_frames),
+                                                    std::move(ev.full_res.anim_delays_ms),
+                                                    ev.full_res.width, ev.full_res.height);
+                } else {
+                    viewport_->set_full_res_image(std::move(ev.full_res.rgb_data), ev.full_res.width, ev.full_res.height);
+                    std::string filename = std::filesystem::path(ev.full_res.filepath).filename().string();
+                    std::string label = "  Viewing: " + filename;
+                    statusbar_->copy_label(label.c_str());
+                    statusbar_->redraw();
+                }
             }
         } else if (ev.type == UpdateEvent::Type::FULL_RES_FAILED) {
             background_error_ = ev.message + "  (F5 to retry)";
@@ -2282,8 +2337,10 @@ void MainWindow::menu_cb(Fl_Widget* w, void* data) {
         case MenuAction::SORT_ALPHA_DESC: criteria = ImageStore::SortCriteria::ALPHABETICAL;    ascending = false; apply_sort = true; break;
         case MenuAction::SORT_SIZE_ASC:   criteria = ImageStore::SortCriteria::FILE_SIZE;       ascending = true;  apply_sort = true; break;
         case MenuAction::SORT_SIZE_DESC:  criteria = ImageStore::SortCriteria::FILE_SIZE;       ascending = false; apply_sort = true; break;
-        case MenuAction::SORT_DATE_ASC:   criteria = ImageStore::SortCriteria::TIMESTAMP;       ascending = true;  apply_sort = true; break;
-        case MenuAction::SORT_DATE_DESC:  criteria = ImageStore::SortCriteria::TIMESTAMP;       ascending = false; apply_sort = true; break;
+        case MenuAction::SORT_DATE_ASC:      criteria = ImageStore::SortCriteria::TIMESTAMP;       ascending = true;  apply_sort = true; break;
+        case MenuAction::SORT_DATE_DESC:     criteria = ImageStore::SortCriteria::TIMESTAMP;       ascending = false; apply_sort = true; break;
+        case MenuAction::SORT_EXIF_DATE_ASC: criteria = ImageStore::SortCriteria::EXIF_DATE;       ascending = true;  apply_sort = true; break;
+        case MenuAction::SORT_EXIF_DATE_DESC:criteria = ImageStore::SortCriteria::EXIF_DATE;       ascending = false; apply_sort = true; break;
         case MenuAction::SORT_AREA_ASC:   criteria = ImageStore::SortCriteria::PIXEL_AREA;      ascending = true;  apply_sort = true; break;
         case MenuAction::SORT_AREA_DESC:  criteria = ImageStore::SortCriteria::PIXEL_AREA;      ascending = false; apply_sort = true; break;
         case MenuAction::SORT_ASPECT_ASC: criteria = ImageStore::SortCriteria::ASPECT_RATIO;    ascending = true;  apply_sort = true; break;
@@ -2696,6 +2753,29 @@ void MainWindow::start_garbage_collection() {
 }
 
 void MainWindow::open_pdf_export_dialog() {
+    if (viewport_->selected_count() > 1) {
+        const auto selected_ids = viewport_->get_selected_images();
+        const int choice = fl_choice(
+            "Export %zu selected images or the current view to PDF?",
+            "Cancel", "Selected Images", "Current View", selected_ids.size());
+        if (choice == 0) return;
+        if (choice == 1) {
+            ImageStore subset = store_.snapshot_subset(selected_ids);
+            PDFExportDialog::show_dialog(subset, db_path_, active_layout_, treemap_metric_,
+                                         directory_, "", false);
+            return;
+        }
+    }
+    if (!active_filter_.empty()) {
+        auto filtered = store_.get_filtered_aspects(directory_filter_, false, &active_filter_);
+        std::vector<size_t> ids;
+        ids.reserve(filtered.size());
+        for (const auto& p : filtered) ids.push_back(p.first);
+        ImageStore subset = store_.snapshot_subset(ids);
+        PDFExportDialog::show_dialog(subset, db_path_, active_layout_, treemap_metric_,
+                                     directory_, directory_filter_, deduplicate_flat_views_);
+        return;
+    }
     PDFExportDialog::show_dialog(store_, db_path_, active_layout_, treemap_metric_,
                                  directory_, directory_filter_, deduplicate_flat_views_);
 }
@@ -2774,6 +2854,8 @@ std::string MainWindow::get_sort_order_string() const {
             return sort_ascending_ ? "file-size-asc" : "file-size-desc";
         case ImageStore::SortCriteria::TIMESTAMP:
             return sort_ascending_ ? "date-asc" : "date-desc";
+        case ImageStore::SortCriteria::EXIF_DATE:
+            return sort_ascending_ ? "exif-date-asc" : "exif-date-desc";
         case ImageStore::SortCriteria::PIXEL_AREA:
             return sort_ascending_ ? "pixel-area-asc" : "pixel-area-desc";
         case ImageStore::SortCriteria::ASPECT_RATIO:
@@ -2802,6 +2884,12 @@ void MainWindow::apply_sort_order_string(const std::string& order_str) {
         sort_ascending_ = true;
     } else if (s == "date-desc" || s == "timestamp-desc" || s == "date" || s == "timestamp" || s == "newest") {
         current_sort_criteria_ = ImageStore::SortCriteria::TIMESTAMP;
+        sort_ascending_ = false;
+    } else if (s == "exif-date-asc" || s == "date-taken-asc") {
+        current_sort_criteria_ = ImageStore::SortCriteria::EXIF_DATE;
+        sort_ascending_ = true;
+    } else if (s == "exif-date-desc" || s == "exif-date" || s == "date-taken-desc" || s == "date-taken") {
+        current_sort_criteria_ = ImageStore::SortCriteria::EXIF_DATE;
         sort_ascending_ = false;
     } else if (s == "pixel-area-asc" || s == "area-asc") {
         current_sort_criteria_ = ImageStore::SortCriteria::PIXEL_AREA;

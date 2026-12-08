@@ -141,6 +141,26 @@ int main() {
         assert(fstore.order().front() == p2 && fstore.order().back() == p3);
         fstore.sort_entries(ImageStore::SortCriteria::ASPECT_RATIO, false);
         assert(fstore.order().front() == p3 && fstore.order().back() == p2);
+
+        // EXIF capture timestamp parsing, EXIF_DATE sort (with mtime fallback), and snapshot_subset
+        const int64_t t2020 = parse_exif_datetime_to_epoch("2020:06:15 12:30:00");
+        const int64_t t2024 = parse_exif_datetime_to_epoch("2024:01:02 08:00:00");
+        assert(t2020 > 1590000000LL && t2024 > t2020);
+        assert(parse_exif_datetime_to_epoch("invalid") == 0);
+
+        ImageStore estore;
+        const auto e_new_exif = estore.add_image("/cam/a.jpg", 1.5, 300, 200, 100, 1000, "ha", {}, t2024);
+        const auto e_old_exif = estore.add_image("/cam/b.jpg", 1.5, 300, 200, 100, 9999999999ULL, "hb", {}, t2020);
+        const auto e_no_exif  = estore.add_image("/cam/c.png", 1.0, 200, 200, 100, static_cast<uintmax_t>(t2020 + 100), "hc", {}, 0);
+        estore.sort_entries(ImageStore::SortCriteria::EXIF_DATE, true);
+        assert(estore.order()[0] == e_old_exif && estore.order()[1] == e_no_exif && estore.order()[2] == e_new_exif);
+        estore.sort_entries(ImageStore::SortCriteria::EXIF_DATE, false);
+        assert(estore.order()[0] == e_new_exif && estore.order()[2] == e_old_exif);
+
+        auto sub = estore.snapshot_subset({e_new_exif, e_old_exif});
+        assert(sub.size() == 2);
+        assert(sub.contains(e_new_exif) && sub.contains(e_old_exif) && !sub.contains(e_no_exif));
+        assert(sub.get(e_new_exif).exif_timestamp == t2024);
     }
 
     LayoutEngine engine;

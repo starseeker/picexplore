@@ -29,6 +29,7 @@ struct ImageEntry {
     bool metadata_known = false;
     uintmax_t file_size = 0;
     uintmax_t file_timestamp = 0;
+    int64_t exif_timestamp = 0;
     int duplicate_count = 1;
 
     // SIFT Visual Similarity
@@ -99,7 +100,8 @@ public:
     size_t add_image(std::string filepath, double aspect_ratio,
                      int width = 0, int height = 0,
                      uintmax_t file_size = 0, uintmax_t file_timestamp = 0,
-                     std::string hash = "", FileStamp stamp = {});
+                     std::string hash = "", FileStamp stamp = {},
+                     int64_t exif_timestamp = 0);
 
     // Remove an image (e.g. from file deletion)
     void remove_image(std::string filepath);
@@ -143,6 +145,7 @@ public:
         ALPHABETICAL,
         FILE_SIZE,
         TIMESTAMP,
+        EXIF_DATE,
         PIXEL_AREA,
         ASPECT_RATIO,
         DUPLICATE_COUNT,
@@ -159,6 +162,7 @@ public:
 
     // Detached metadata snapshots are safe inputs for background analysis/export.
     ImageStore snapshot() const;
+    ImageStore snapshot_subset(const std::vector<size_t>& ids) const;
     bool apply_similarity(const ImageStore& result, size_t query_id);
 
     // Memory management: Evict unused RGB and scaled data

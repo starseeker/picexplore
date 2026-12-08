@@ -94,6 +94,7 @@ struct UpdateEvent {
         double aspect_ratio;
         uintmax_t file_size;
         uintmax_t file_timestamp;
+        int64_t exif_timestamp;
         ThumbQuality best_quality;
         std::vector<uint8_t> jpeg_data;
         int thumb_width;
@@ -121,6 +122,7 @@ struct UpdateEvent {
         int height;
         int orig_width;
         int orig_height;
+        int64_t exif_timestamp;
         uint64_t generation;
     } thumb_rgb;
 
@@ -129,6 +131,8 @@ struct UpdateEvent {
         size_t image_index;
         std::string filepath;
         std::vector<uint8_t> rgb_data;
+        std::vector<std::vector<uint8_t>> anim_frames;
+        std::vector<int> anim_delays_ms;
         int width;
         int height;
     } full_res;
@@ -268,7 +272,7 @@ struct UpdateEvent {
     static UpdateEvent make_thumb_rgb_ready(
         size_t index, const std::string& filepath, const std::string& hash,
         ThumbQuality q, const std::vector<uint8_t>& rgb, int w, int h, uint64_t generation,
-        int orig_w = 0, int orig_h = 0) {
+        int orig_w = 0, int orig_h = 0, int64_t exif_ts = 0) {
         UpdateEvent ev{};
         ev.type = Type::THUMB_RGB_READY;
         ev.thumb_rgb.image_index = index;
@@ -280,6 +284,7 @@ struct UpdateEvent {
         ev.thumb_rgb.height = h;
         ev.thumb_rgb.orig_width = orig_w;
         ev.thumb_rgb.orig_height = orig_h;
+        ev.thumb_rgb.exif_timestamp = exif_ts;
         ev.thumb_rgb.generation = generation;
         return ev;
     }

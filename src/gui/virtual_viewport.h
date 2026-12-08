@@ -3,6 +3,7 @@
 #include <FL/Fl_Widget.H>
 #include <FL/Fl_Scrollbar.H>
 #include <functional>
+#include <unordered_set>
 #include <vector>
 #include <string>
 #include "image_store.h"
@@ -41,16 +42,30 @@ public:
     size_t current_single_image() const { return single_idx_; }
     
     void set_full_res_image(std::vector<uint8_t> rgb, int w, int h);
+    void set_animation_frames(std::vector<std::vector<uint8_t>> frames, std::vector<int> delays_ms, int w, int h);
+    void toggle_animation_play();
+    void step_animation_frame(int delta);
+    bool is_animated() const { return anim_frames_.size() > 1; }
+    bool is_animation_playing() const { return anim_playing_; }
+    size_t animation_frame_index() const { return anim_frame_idx_; }
+    size_t animation_frame_count() const { return anim_frames_.size(); }
     void set_load_error(const std::string& message) { load_error_ = message; redraw(); }
     void mark_full_res_ready();
     void set_tile_manager(class TileManager* tm, const std::string& hash, int orig_w, int orig_h);
 
     int scroll_to_image(size_t raw_idx);
-    bool gallery_key(int key);
+    bool gallery_key(int key, bool extend_selection = false);
     std::function<void(int)> on_gallery_scroll;
 
     void set_selected_image(size_t raw_idx);
+    void toggle_selected_image(size_t raw_idx);
+    void select_range_to(size_t raw_idx);
+    void select_all_visible();
+    void clear_selection();
+    bool is_image_selected(size_t raw_idx) const { return selected_indices_.count(raw_idx) != 0; }
     size_t get_selected_image() const { return selected_idx_; }
+    size_t selected_count() const { return selected_indices_.size(); }
+    std::vector<size_t> get_selected_images() const;
 
     void apply_updates(const std::vector<size_t>& changed_indices);
 
@@ -84,6 +99,8 @@ public:
     std::function<void()> on_exit_single_image;
     std::function<void(int)> on_navigate_single_image;
     std::function<void()> on_escape_pressed;
+    std::function<void()> on_selection_changed;
+    std::function<void(size_t frame_idx, size_t total_frames, bool playing)> on_animation_state_changed;
     std::function<void(int screen_x, int screen_y, const std::string& hit_image, const std::string& hit_dir)> on_context_menu;
 
     void resize(int x, int y, int w, int h) override;
@@ -99,6 +116,8 @@ private:
     int scroll_offset_ = 0;
 
     size_t selected_idx_ = (size_t)-1;
+    size_t selection_anchor_ = (size_t)-1;
+    std::unordered_set<size_t> selected_indices_;
 
     ViewMode view_mode_ = ViewMode::GRID;
     TreemapRenderStyle treemap_render_style_ = TreemapRenderStyle::ALL_THUMBNAILS;
@@ -111,6 +130,15 @@ private:
     int      full_res_w_ = 0, full_res_h_ = 0;
     bool     full_res_ready_ = false;
     std::string load_error_;
+
+    // Multi-frame animation state (animated GIF / WebP)
+    std::vector<std::vector<uint8_t>> anim_frames_;
+    std::vector<int> anim_delays_ms_;
+    size_t anim_frame_idx_ = 0;
+    bool anim_playing_ = false;
+    void stop_animation();
+    void show_animation_frame(size_t idx);
+    static void anim_timer_cb(void* data);
 
     // Used for panning
     int last_drag_x_ = 0;

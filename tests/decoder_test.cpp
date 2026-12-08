@@ -994,5 +994,67 @@ int main() {
         UpdateEvent event;
         assert(!queue.try_dequeue(event));
     }
+    // Animated GIF multi-frame decode (2x2, 2 frames: red 150ms -> blue 250ms)
+    {
+        auto pack_gif_lzw_4px = [](uint8_t sym) -> std::vector<uint8_t> {
+            // min_code_size=2 (clear=4, eoi=5, avail=6, codesize=3):
+            // 4 (clear), sym (1px), sym (2px, defines 6=sym+sym), 6 (2px, defines 7 -> codesize=4), 5 (eoi, 4 bits)
+            uint32_t bits = 0;
+            int nbits = 0;
+            auto push = [&](uint32_t code, int width) {
+                bits |= (code << nbits);
+                nbits += width;
+            };
+            push(4, 3);
+            push(sym, 3);
+            push(sym, 3);
+            push(6, 3);
+            push(5, 4);
+            std::vector<uint8_t> out;
+            while (nbits > 0) {
+                out.push_back(static_cast<uint8_t>(bits & 0xFF));
+                bits >>= 8;
+                nbits -= 8;
+            }
+            return out;
+        };
+        std::vector<uint8_t> gif = {
+            'G','I','F','8','9','a',
+            2,0, 2,0,
+            0x80, 0, 0,
+            240,10,10, 10,10,240
+        };
+        auto append_frame = [&](uint8_t sym, uint16_t delay_cs) {
+            gif.insert(gif.end(), {0x21, 0xF9, 0x04, 0x00,
+                                   static_cast<uint8_t>(delay_cs & 0xFF),
+                                   static_cast<uint8_t>(delay_cs >> 8), 0x00, 0x00});
+            gif.insert(gif.end(), {0x2C, 0,0, 0,0, 2,0, 2,0, 0x00, 2});
+            auto blk = pack_gif_lzw_4px(sym);
+            gif.push_back(static_cast<uint8_t>(blk.size()));
+            gif.insert(gif.end(), blk.begin(), blk.end());
+            gif.push_back(0x00);
+        };
+        append_frame(0, 15);
+        append_frame(1, 25);
+        gif.push_back(0x3B);
+
+        const std::string gif_path = root + "/anim.gif";
+        {
+            std::ofstream gf(gif_path, std::ios::binary | std::ios::trunc);
+            gf.write(reinterpret_cast<const char*>(gif.data()), static_cast<std::streamsize>(gif.size()));
+        }
+        AnimatedImageData anim;
+        assert(decode_animation_frames(gif_path, anim) && anim);
+        assert(anim.width == 2 && anim.height == 2);
+        assert(anim.frames_rgb.size() == 2 && anim.delays_ms.size() == 2);
+        assert(anim.delays_ms[0] == 150 && anim.delays_ms[1] == 250);
+        assert(anim.frames_rgb[0][0] == 240 && anim.frames_rgb[0][2] == 10); // Frame 0 red
+        assert(anim.frames_rgb[1][0] == 10 && anim.frames_rgb[1][2] == 240); // Frame 1 blue
+
+        // Static JPEG must return false quickly
+        AnimatedImageData not_anim;
+        assert(!decode_animation_frames(root + "/pixels.jpg", not_anim));
+    }
+
     fs::remove_all(root);
 }

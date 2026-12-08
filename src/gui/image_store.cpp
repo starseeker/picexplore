@@ -69,7 +69,7 @@ std::vector<std::string> ImageStore::get_filepaths_for_hash(const std::string& h
 size_t ImageStore::add_image(std::string filepath, double aspect_ratio,
                              int width, int height, uintmax_t file_size,
                              uintmax_t file_timestamp, std::string hash,
-                             FileStamp stamp) {
+                             FileStamp stamp, int64_t exif_timestamp) {
     size_t idx = find_by_filepath(filepath);
     if (idx == static_cast<size_t>(-1)) {
         idx = next_id_++;
@@ -103,6 +103,7 @@ size_t ImageStore::add_image(std::string filepath, double aspect_ratio,
     entry.metadata_known = width > 0 && height > 0;
     entry.file_size = file_size;
     entry.file_timestamp = file_timestamp;
+    if (exif_timestamp > 0) entry.exif_timestamp = exif_timestamp;
     if (stamp.valid) entry.file_stamp = stamp;
     if (!hash.empty()) set_content_hash(idx, hash);
     return idx;
@@ -450,6 +451,13 @@ void ImageStore::sort_entries(SortCriteria criteria, bool ascending) {
                 return ascending ? (a.file_timestamp < b.file_timestamp) : (a.file_timestamp > b.file_timestamp);
             }
             return a.filepath < b.filepath;
+        } else if (criteria == SortCriteria::EXIF_DATE) {
+            const int64_t ta = (a.exif_timestamp > 0) ? a.exif_timestamp : static_cast<int64_t>(a.file_timestamp);
+            const int64_t tb = (b.exif_timestamp > 0) ? b.exif_timestamp : static_cast<int64_t>(b.file_timestamp);
+            if (ta != tb) {
+                return ascending ? (ta < tb) : (ta > tb);
+            }
+            return a.filepath < b.filepath;
         } else if (criteria == SortCriteria::PIXEL_AREA) {
             long long area_a = (long long)a.original_width * a.original_height;
             long long area_b = (long long)b.original_width * b.original_height;
@@ -726,10 +734,47 @@ ImageStore ImageStore::snapshot() const {
         entry.metadata_known = source.metadata_known;
         entry.file_size = source.file_size;
         entry.file_timestamp = source.file_timestamp;
+        entry.exif_timestamp = source.exif_timestamp;
         entry.duplicate_count = source.duplicate_count;
         entry.sift_global_vector = source.sift_global_vector;
         entry.sift_vector_loaded = source.sift_vector_loaded;
         entry.similarity_score = source.similarity_score;
+        copy.entries_.emplace(id, std::move(entry));
+    }
+    return copy;
+}
+
+ImageStore ImageStore::snapshot_subset(const std::vector<size_t>& ids) const {
+    ImageStore copy;
+    copy.next_id_ = next_id_;
+    std::unordered_set<size_t> seen;
+    seen.reserve(ids.size());
+    copy.order_.reserve(ids.size());
+    for (size_t id : ids) {
+        if (!contains(id) || !seen.insert(id).second) continue;
+        const auto& source = get(id);
+        ImageEntry entry;
+        entry.index = id;
+        entry.revision = source.revision;
+        entry.file_stamp = source.file_stamp;
+        entry.filepath = source.filepath;
+        entry.content_hash = source.content_hash;
+        entry.original_width = source.original_width;
+        entry.original_height = source.original_height;
+        entry.aspect_ratio = source.aspect_ratio;
+        entry.metadata_known = source.metadata_known;
+        entry.file_size = source.file_size;
+        entry.file_timestamp = source.file_timestamp;
+        entry.exif_timestamp = source.exif_timestamp;
+        entry.duplicate_count = source.duplicate_count;
+        entry.sift_global_vector = source.sift_global_vector;
+        entry.sift_vector_loaded = source.sift_vector_loaded;
+        entry.similarity_score = source.similarity_score;
+        copy.path_to_index_[entry.filepath] = id;
+        if (!entry.content_hash.empty()) {
+            copy.hash_to_ids_[entry.content_hash].insert(id);
+        }
+        copy.order_.push_back(id);
         copy.entries_.emplace(id, std::move(entry));
     }
     return copy;

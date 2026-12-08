@@ -165,10 +165,24 @@ struct ImageProbe {
     ImageFormat format = ImageFormat::UNKNOWN;
     int width = 0, height = 0, orientation = 1;
     uint64_t encoded_size = 0; // Optional stream size for embedded container images (0 = use file size)
+    int64_t exif_timestamp = 0; // Unix epoch seconds from EXIF DateTimeOriginal/DateTimeDigitized (0 = unknown)
     bool supports_tiles = false;
     std::string error;
     explicit operator bool() const { return width > 0 && height > 0 && error.empty(); }
 };
+int64_t parse_exif_datetime_to_epoch(const std::string& dt);
+
+struct AnimatedImageData {
+    int width = 0;
+    int height = 0;
+    std::vector<std::vector<uint8_t>> frames_rgb;
+    std::vector<int> delays_ms;
+    explicit operator bool() const { return width > 0 && height > 0 && frames_rgb.size() > 1; }
+};
+bool decode_animation_frames(const std::string& path, AnimatedImageData& out,
+                             size_t max_frames = 256,
+                             uint64_t max_total_bytes = 96ULL * 1024 * 1024,
+                             const std::atomic<bool>* cancelled = nullptr);
 enum class DecodeStatus { READY, FAILED, CANCELLED, TOO_LARGE, SOURCE_CHANGED };
 struct DecodeResult {
     DecodeStatus status = DecodeStatus::FAILED;

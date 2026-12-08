@@ -107,6 +107,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         FileStamp before;
         int width = 0;
         int height = 0;
+        int64_t exif_timestamp = 0;
         bool identified = false;
     };
     std::vector<UncachedFile> uncached_batch;
@@ -129,7 +130,11 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
 
         if (uncached_batch.size() == 1) {
             auto& item = uncached_batch[0];
-            item.identified = get_image_info(item.path, &item.width, &item.height);
+            auto probe = probe_image(item.path);
+            item.identified = bool(probe);
+            item.width = probe.width;
+            item.height = probe.height;
+            item.exif_timestamp = probe.exif_timestamp;
         } else {
             const size_t num_workers = std::min<size_t>(WorkPermit::limit(), uncached_batch.size());
             std::atomic<size_t> next_idx{0};
@@ -141,7 +146,11 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                         size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
                         if (idx >= uncached_batch.size()) break;
                         auto& item = uncached_batch[idx];
-                        item.identified = get_image_info(item.path, &item.width, &item.height);
+                        auto probe = probe_image(item.path);
+                        item.identified = bool(probe);
+                        item.width = probe.width;
+                        item.height = probe.height;
+                        item.exif_timestamp = probe.exif_timestamp;
                     }
                 });
             }
@@ -184,6 +193,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                     record.width, record.height, record.height > 0 ? double(record.width) / record.height : 1.0,
                     item.before.size, item.before.modified_ns / 1000000000,
                     ok ? ThumbQuality::NONE : ThumbQuality::FAILED);
+                event.image.exif_timestamp = item.exif_timestamp;
                 event.image.stamp = item.before;
                 update_queue_.enqueue(std::move(event));
             }
@@ -232,6 +242,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                         record.width, record.height, record.height > 0 ? double(record.width) / record.height : 1.0,
                         before.size, before.modified_ns / 1000000000,
                         best_thumb_size > 0 ? canonical_thumb_quality(best_thumb_size) : ThumbQuality::NONE);
+                    event.image.exif_timestamp = cached_meta.exif_timestamp;
                     event.image.stamp = before;
                     update_queue_.enqueue(std::move(event));
                 }

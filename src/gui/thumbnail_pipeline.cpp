@@ -137,7 +137,8 @@ void ThumbnailPipeline::db_writer_thread() {
                 if (item.has_meta) {
                     ImageMetadata existing{};
                     bool exists = transaction.get_image_metadata(item.hash, existing);
-                    if (!exists || item.meta.orig_width > existing.orig_width || item.meta.orig_height > existing.orig_height) {
+                    if (!exists || item.meta.orig_width > existing.orig_width || item.meta.orig_height > existing.orig_height ||
+                        (item.meta.exif_timestamp != 0 && existing.exif_timestamp == 0)) {
                         if (!transaction.store_image_metadata(item.hash, item.meta)) { ok = false; break; }
                     }
                 }
@@ -492,7 +493,8 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
         update_queue_.enqueue(UpdateEvent::make_thumb_rgb_ready(
             req.image_index, req.filepath, hash, req.target_quality,
             std::move(display_rgb), disp_w, disp_h, req.generation,
-            (orig_w > 0) ? orig_w : w, (orig_h > 0) ? orig_h : h
+            (orig_w > 0) ? orig_w : w, (orig_h > 0) ? orig_h : h,
+            decoded.source.exif_timestamp
         ), req.token);
 
         if (db_.is_open() && !hash.empty() && !jpeg_data_out.empty()) {
@@ -509,6 +511,7 @@ bool ThumbnailPipeline::process_request(const ThumbRequest& req, bool is_upgrade
             pw.meta.file_timestamp = static_cast<uint64_t>(before.modified_ns / 1000000000);
             pw.meta.orig_width = (orig_w > 0) ? orig_w : w;
             pw.meta.orig_height = (orig_h > 0) ? orig_h : h;
+            pw.meta.exif_timestamp = decoded.source.exif_timestamp;
             pw.has_meta = true;
             enqueue_db_write(std::move(pw));
         }

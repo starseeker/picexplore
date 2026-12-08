@@ -63,7 +63,8 @@ namespace {
 
 constexpr uint32_t META_MAGIC = 0x4154454D; // 'META'
 constexpr uint32_t META_VERSION = 1;
-constexpr size_t META_WIRE_SIZE = 32;
+constexpr size_t META_WIRE_SIZE_V1 = 32;
+constexpr size_t META_WIRE_SIZE = 40;
 constexpr uint32_t PDFC_MAGIC = 0x43464450; // 'PDFC'
 constexpr uint32_t PDFC_VERSION = 2;
 
@@ -120,17 +121,19 @@ std::vector<uint8_t> serialize_metadata(const ImageMetadata& meta) {
     write_le64(buf.data() + 16, meta.file_timestamp);
     write_le32(buf.data() + 24, static_cast<uint32_t>(meta.orig_width));
     write_le32(buf.data() + 28, static_cast<uint32_t>(meta.orig_height));
+    write_le64(buf.data() + 32, static_cast<uint64_t>(meta.exif_timestamp));
     return buf;
 }
 
 bool deserialize_metadata(const void* data, size_t size, ImageMetadata& out) {
-    if (!data || size < META_WIRE_SIZE) return false;
+    if (!data || size < META_WIRE_SIZE_V1) return false;
     const auto* p = static_cast<const uint8_t*>(data);
     if (read_le32(p + 0) != META_MAGIC || read_le32(p + 4) != META_VERSION) return false;
     out.file_size = read_le64(p + 8);
     out.file_timestamp = read_le64(p + 16);
     out.orig_width = static_cast<int32_t>(read_le32(p + 24));
     out.orig_height = static_cast<int32_t>(read_le32(p + 28));
+    out.exif_timestamp = (size >= META_WIRE_SIZE) ? static_cast<int64_t>(read_le64(p + 32)) : 0;
     return true;
 }
 
@@ -446,6 +449,7 @@ bool load_image_info_in_txn(MDB_txn* txn, const DatabaseEnvironment& env,
             info.aspect_ratio = static_cast<double>(meta.orig_width) / meta.orig_height;
             info.file_size = meta.file_size;
             info.file_timestamp = meta.file_timestamp;
+            info.exif_timestamp = meta.exif_timestamp;
             info.thumb_width = meta.orig_width;
             info.thumb_height = meta.orig_height;
             info.best_thumb_size = 0;
@@ -1280,7 +1284,8 @@ bool DatabaseManager::process_image_file(const std::string& filepath,
             decoded.source.encoded_size > 0 ? decoded.source.encoded_size : before.size,
             static_cast<uint64_t>(before.modified_ns / 1000000000),
             decoded.source.width,
-            decoded.source.height
+            decoded.source.height,
+            decoded.source.exif_timestamp
         };
         write_tasks.push_back(std::move(meta_task));
     }

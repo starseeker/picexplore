@@ -14,7 +14,9 @@ VirtualViewport::VirtualViewport(int x, int y, int w, int h, ImageStore& store)
     : Fl_Widget(x, y, w, h), store_(store) {
 }
 
-VirtualViewport::~VirtualViewport() {}
+VirtualViewport::~VirtualViewport() {
+    stop_animation();
+}
 
 void VirtualViewport::set_layout(const LayoutEngine::LayoutResult* layout) {
     layout_ = layout;
@@ -33,10 +35,103 @@ void VirtualViewport::apply_updates(const std::vector<size_t>& changed_indices) 
 }
 
 void VirtualViewport::set_selected_image(size_t raw_idx) {
-    if (selected_idx_ != raw_idx) {
-        selected_idx_ = raw_idx;
-        redraw();
+    selected_indices_.clear();
+    selected_idx_ = raw_idx;
+    selection_anchor_ = raw_idx;
+    if (raw_idx != static_cast<size_t>(-1)) {
+        selected_indices_.insert(raw_idx);
     }
+    redraw();
+}
+
+void VirtualViewport::toggle_selected_image(size_t raw_idx) {
+    if (raw_idx == static_cast<size_t>(-1)) return;
+    if (selected_indices_.count(raw_idx)) {
+        selected_indices_.erase(raw_idx);
+        if (selected_idx_ == raw_idx) {
+            selected_idx_ = selected_indices_.empty() ? static_cast<size_t>(-1) : *selected_indices_.begin();
+        }
+    } else {
+        selected_indices_.insert(raw_idx);
+        selected_idx_ = raw_idx;
+        selection_anchor_ = raw_idx;
+    }
+    redraw();
+}
+
+void VirtualViewport::select_range_to(size_t raw_idx) {
+    if (raw_idx == static_cast<size_t>(-1)) return;
+    if (!layout_ || layout_->boxes.empty() || selection_anchor_ == static_cast<size_t>(-1)) {
+        set_selected_image(raw_idx);
+        return;
+    }
+    size_t pos_a = static_cast<size_t>(-1);
+    size_t pos_b = static_cast<size_t>(-1);
+    for (size_t i = 0; i < layout_->boxes.size(); ++i) {
+        if (layout_->boxes[i].image_index == selection_anchor_) pos_a = i;
+        if (layout_->boxes[i].image_index == raw_idx) pos_b = i;
+    }
+    if (pos_a == static_cast<size_t>(-1) || pos_b == static_cast<size_t>(-1)) {
+        set_selected_image(raw_idx);
+        return;
+    }
+    if (pos_a > pos_b) std::swap(pos_a, pos_b);
+    selected_indices_.clear();
+    for (size_t i = pos_a; i <= pos_b; ++i) {
+        selected_indices_.insert(layout_->boxes[i].image_index);
+    }
+    selected_idx_ = raw_idx;
+    redraw();
+}
+
+void VirtualViewport::select_all_visible() {
+    selected_indices_.clear();
+    if (!layout_) {
+        selected_idx_ = static_cast<size_t>(-1);
+        selection_anchor_ = static_cast<size_t>(-1);
+        redraw();
+        return;
+    }
+    for (const auto& box : layout_->boxes) {
+        if (store_.contains(box.image_index)) {
+            selected_indices_.insert(box.image_index);
+        }
+    }
+    if (!layout_->boxes.empty()) {
+        if (selected_idx_ == static_cast<size_t>(-1) || !selected_indices_.count(selected_idx_)) {
+            selected_idx_ = layout_->boxes.front().image_index;
+        }
+        if (selection_anchor_ == static_cast<size_t>(-1)) {
+            selection_anchor_ = layout_->boxes.front().image_index;
+        }
+    }
+    redraw();
+}
+
+void VirtualViewport::clear_selection() {
+    if (selected_indices_.empty() && selected_idx_ == static_cast<size_t>(-1)) return;
+    selected_indices_.clear();
+    selected_idx_ = static_cast<size_t>(-1);
+    selection_anchor_ = static_cast<size_t>(-1);
+    redraw();
+}
+
+std::vector<size_t> VirtualViewport::get_selected_images() const {
+    std::vector<size_t> out;
+    if (selected_indices_.empty()) return out;
+    out.reserve(selected_indices_.size());
+    if (layout_) {
+        for (const auto& box : layout_->boxes) {
+            if (selected_indices_.count(box.image_index) && store_.contains(box.image_index)) {
+                out.push_back(box.image_index);
+            }
+        }
+        if (!out.empty()) return out;
+    }
+    for (size_t id : selected_indices_) {
+        if (store_.contains(id)) out.push_back(id);
+    }
+    return out;
 }
 
 std::vector<LayoutEngine::LayoutResult::Box> VirtualViewport::get_visible_boxes(int margin_y) const {
@@ -355,9 +450,9 @@ void VirtualViewport::draw_grid() {
         int draw_w = static_cast<int>(box.w);
         int draw_h = static_cast<int>(box.h);
 
-        bool is_selected = (box.image_index == selected_idx_);
+        bool is_selected = is_image_selected(box.image_index);
         if (is_selected) {
-            fl_color(fl_rgb_color(60, 160, 255));
+            fl_color(box.image_index == selected_idx_ ? fl_rgb_color(60, 160, 255) : fl_rgb_color(45, 120, 200));
             fl_rectf(draw_x - 3, draw_y - 3, draw_w + 6, draw_h + 6);
         }
 
@@ -583,7 +678,7 @@ void VirtualViewport::draw_treemap() {
 
         if (draw_w <= 0 || draw_h <= 0) continue;
 
-        bool is_selected = (box.image_index == selected_idx_);
+        bool is_selected = is_image_selected(box.image_index);
         if (!store_.contains(box.image_index)) continue;
         auto& entry = store_.get(box.image_index);
 
@@ -997,6 +1092,15 @@ int VirtualViewport::handle(int event) {
                 } else if (Fl::event_key() == FL_Right) {
                     if (on_navigate_single_image) on_navigate_single_image(1);
                     return 1;
+                } else if (is_animated() && Fl::event_key() == ' ') {
+                    toggle_animation_play();
+                    return 1;
+                } else if (is_animated() && Fl::event_key() == ',') {
+                    step_animation_frame(-1);
+                    return 1;
+                } else if (is_animated() && Fl::event_key() == '.') {
+                    step_animation_frame(1);
+                    return 1;
                 }
                 return Fl_Widget::handle(event);
             default:
@@ -1079,15 +1183,25 @@ int VirtualViewport::handle(int event) {
                         if (const auto* box = find_box_at(mx, my)) {
                             if (store_.contains(box->image_index)) {
                                 const auto& entry = store_.get(box->image_index);
-                                if (Fl::event_clicks() > 0 && on_image_double_clicked) {
+                                const bool ctrl = (Fl::event_state() & FL_CTRL) != 0;
+                                const bool shift = (Fl::event_state() & FL_SHIFT) != 0;
+                                if (Fl::event_clicks() > 0 && !ctrl && !shift && on_image_double_clicked) {
                                     on_image_double_clicked(entry.filepath);
+                                } else if (ctrl) {
+                                    toggle_selected_image(box->image_index);
+                                    if (on_selection_changed) on_selection_changed();
+                                } else if (shift) {
+                                    select_range_to(box->image_index);
+                                    if (on_selection_changed) on_selection_changed();
                                 } else {
                                     on_image_clicked(entry.filepath);
                                 }
                             }
                             return 1;
                         }
+                        clear_selection();
                         on_image_clicked("");
+                        if (on_selection_changed) on_selection_changed();
                     }
                 }
                 return 1; // Consume clicks so they don't propagate incorrectly
@@ -1118,15 +1232,37 @@ int VirtualViewport::handle(int event) {
                     }
                 }
                 return 1;
-            case FL_KEYDOWN:
-                if (!(Fl::event_state() & (FL_CTRL | FL_ALT)) && gallery_key(Fl::event_key())) return 1;
-                if (Fl::event_key() == FL_Escape) {
+            case FL_KEYDOWN: {
+                const int key = Fl::event_key();
+                const int mods = Fl::event_state();
+                if ((mods & FL_CTRL) && !(mods & FL_ALT)) {
+                    if (key == 'a' || key == 'A') {
+                        select_all_visible();
+                        if (on_selection_changed) on_selection_changed();
+                        return 1;
+                    }
+                    if (key == 'c' || key == 'C') {
+                        auto sel = get_selected_images();
+                        if (!sel.empty()) {
+                            std::string joined;
+                            for (size_t i = 0; i < sel.size(); ++i) {
+                                if (i > 0) joined += "\n";
+                                joined += store_.get(sel[i]).filepath;
+                            }
+                            Fl::copy(joined.c_str(), static_cast<int>(joined.size()), 1);
+                            return 1;
+                        }
+                    }
+                }
+                if (!(mods & (FL_CTRL | FL_ALT)) && gallery_key(key, (mods & FL_SHIFT) != 0)) return 1;
+                if (key == FL_Escape) {
                     if (on_escape_pressed) {
                         on_escape_pressed();
                         return 1;
                     }
                 }
                 return Fl_Widget::handle(event);
+            }
             case FL_MOUSEWHEEL:
                 return 0; 
             default:
@@ -1136,6 +1272,7 @@ int VirtualViewport::handle(int event) {
 }
 
 void VirtualViewport::enter_single_image(size_t raw_idx) {
+    stop_animation();
     view_mode_ = ViewMode::SINGLE_IMAGE;
     single_idx_ = raw_idx;
     zoom_ = 0.0f;
@@ -1155,6 +1292,7 @@ void VirtualViewport::enter_single_image(size_t raw_idx) {
 }
 
 void VirtualViewport::exit_single_image() {
+    stop_animation();
     view_mode_ = ViewMode::GRID;
     minimap_dragging_ = false;
     full_res_ready_ = false;
@@ -1248,11 +1386,79 @@ void VirtualViewport::zoom_actual_size() {
 
 void VirtualViewport::set_full_res_image(std::vector<uint8_t> rgb, int w, int h) {
     if (view_mode_ != ViewMode::SINGLE_IMAGE) return;
+    stop_animation();
     full_res_rgb_ = std::move(rgb);
     full_res_w_ = w;
     full_res_h_ = h;
     full_res_ready_ = true;
     redraw();
+}
+
+void VirtualViewport::stop_animation() {
+    Fl::remove_timeout(anim_timer_cb, this);
+    anim_playing_ = false;
+    anim_frame_idx_ = 0;
+    std::vector<std::vector<uint8_t>>().swap(anim_frames_);
+    std::vector<int>().swap(anim_delays_ms_);
+}
+
+void VirtualViewport::show_animation_frame(size_t idx) {
+    if (anim_frames_.empty()) return;
+    anim_frame_idx_ = idx % anim_frames_.size();
+    full_res_rgb_ = anim_frames_[anim_frame_idx_];
+    full_res_ready_ = true;
+    redraw();
+    if (on_animation_state_changed) {
+        on_animation_state_changed(anim_frame_idx_, anim_frames_.size(), anim_playing_);
+    }
+}
+
+void VirtualViewport::anim_timer_cb(void* data) {
+    auto* self = static_cast<VirtualViewport*>(data);
+    if (!self || !self->anim_playing_ || self->view_mode_ != ViewMode::SINGLE_IMAGE || self->anim_frames_.size() < 2) {
+        return;
+    }
+    self->show_animation_frame((self->anim_frame_idx_ + 1) % self->anim_frames_.size());
+    const int delay_ms = (self->anim_frame_idx_ < self->anim_delays_ms_.size())
+        ? std::clamp(self->anim_delays_ms_[self->anim_frame_idx_], 20, 10000) : 100;
+    Fl::repeat_timeout(static_cast<double>(delay_ms) / 1000.0, anim_timer_cb, self);
+}
+
+void VirtualViewport::set_animation_frames(std::vector<std::vector<uint8_t>> frames,
+                                           std::vector<int> delays_ms, int w, int h) {
+    if (view_mode_ != ViewMode::SINGLE_IMAGE || frames.size() < 2 || w <= 0 || h <= 0) return;
+    stop_animation();
+    anim_frames_ = std::move(frames);
+    anim_delays_ms_ = std::move(delays_ms);
+    full_res_w_ = w;
+    full_res_h_ = h;
+    anim_playing_ = true;
+    show_animation_frame(0);
+    const int delay_ms = anim_delays_ms_.empty() ? 100 : std::clamp(anim_delays_ms_[0], 20, 10000);
+    Fl::add_timeout(static_cast<double>(delay_ms) / 1000.0, anim_timer_cb, this);
+}
+
+void VirtualViewport::toggle_animation_play() {
+    if (anim_frames_.size() < 2 || view_mode_ != ViewMode::SINGLE_IMAGE) return;
+    anim_playing_ = !anim_playing_;
+    Fl::remove_timeout(anim_timer_cb, this);
+    if (anim_playing_) {
+        const int delay_ms = (anim_frame_idx_ < anim_delays_ms_.size())
+            ? std::clamp(anim_delays_ms_[anim_frame_idx_], 20, 10000) : 100;
+        Fl::add_timeout(static_cast<double>(delay_ms) / 1000.0, anim_timer_cb, this);
+    }
+    if (on_animation_state_changed) {
+        on_animation_state_changed(anim_frame_idx_, anim_frames_.size(), anim_playing_);
+    }
+}
+
+void VirtualViewport::step_animation_frame(int delta) {
+    if (anim_frames_.size() < 2 || view_mode_ != ViewMode::SINGLE_IMAGE) return;
+    Fl::remove_timeout(anim_timer_cb, this);
+    anim_playing_ = false;
+    const size_t n = anim_frames_.size();
+    const size_t next = (delta >= 0) ? ((anim_frame_idx_ + 1) % n) : ((anim_frame_idx_ + n - 1) % n);
+    show_animation_frame(next);
 }
 
 void VirtualViewport::mark_full_res_ready() {
@@ -1608,9 +1814,9 @@ void VirtualViewport::draw_minimap(float target_orig_w, float target_orig_h, con
     fl_line_style(0); // Reset line style
 }
 
-bool VirtualViewport::gallery_key(int key) {
+bool VirtualViewport::gallery_key(int key, bool extend_selection) {
     if (!layout_ || layout_->boxes.empty() || view_mode_ != ViewMode::GRID) return false;
-    if (key == FL_Enter || key == FL_KP_Enter) {
+    if (key == FL_Enter || key == FL_KP_Enter || key == ' ') {
         if (store_.contains(selected_idx_) && on_image_double_clicked) on_image_double_clicked(store_.get(selected_idx_).filepath);
         return true;
     }
@@ -1638,8 +1844,14 @@ bool VirtualViewport::gallery_key(int key) {
     }
     if (next && next->image_index != selected_idx_) {
         const auto id = next->image_index;
-        if (on_image_clicked) on_image_clicked(store_.get(id).filepath);
-        set_selected_image(id);
+        if (extend_selection) {
+            select_range_to(id);
+            if (on_selection_changed) on_selection_changed();
+        } else {
+            if (on_image_clicked) on_image_clicked(store_.get(id).filepath);
+            set_selected_image(id);
+            if (on_selection_changed) on_selection_changed();
+        }
         if (layout_->layout_type == LayoutEngine::LayoutType::JUSTIFIED) {
             int offset = scroll_offset_;
             if (next->y < offset) offset = int(next->y);

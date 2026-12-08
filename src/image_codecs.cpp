@@ -2223,6 +2223,22 @@ static bool has_unique_raw_magic(const uint8_t* data, size_t size) {
     return false;
 }
 
+static int64_t extract_exif_timestamp(const TinyEXIF::EXIFInfo& exif) {
+    if (!exif.DateTimeOriginal.empty()) {
+        int64_t ts = ::parse_exif_datetime_to_epoch(exif.DateTimeOriginal);
+        if (ts > 0) return ts;
+    }
+    if (!exif.DateTimeDigitized.empty()) {
+        int64_t ts = ::parse_exif_datetime_to_epoch(exif.DateTimeDigitized);
+        if (ts > 0) return ts;
+    }
+    if (!exif.DateTime.empty()) {
+        int64_t ts = ::parse_exif_datetime_to_epoch(exif.DateTime);
+        if (ts > 0) return ts;
+    }
+    return 0;
+}
+
 static bool probe_raw_jpeg_bytes(const uint8_t* jpg, size_t jlen, int raw_orient, ImageProbe& out) {
     int w = 0, h = 0;
     if (!parse_jpeg_sof_dimensions(jpg, jlen, w, h)) {
@@ -2237,11 +2253,10 @@ static bool probe_raw_jpeg_bytes(const uint8_t* jpg, size_t jlen, int raw_orient
     out.height = h;
     out.supports_tiles = true;
     int orient = raw_orient;
-    if (orient <= 1) {
-        TinyEXIF::EXIFInfo exif(jpg, static_cast<unsigned>(std::min<size_t>(jlen, 256 * 1024)));
-        if (exif.Orientation >= 1 && exif.Orientation <= 8) orient = exif.Orientation;
-    }
+    TinyEXIF::EXIFInfo exif(jpg, static_cast<unsigned>(std::min<size_t>(jlen, 256 * 1024)));
+    if (orient <= 1 && exif.Orientation >= 1 && exif.Orientation <= 8) orient = exif.Orientation;
     out.orientation = (orient >= 1 && orient <= 8) ? orient : 1;
+    out.exif_timestamp = extract_exif_timestamp(exif);
     return true;
 }
 
@@ -2433,6 +2448,44 @@ static bool load_svg_file(const std::string& path, int target_w, int target_h,
 
 } // namespace
 
+int64_t parse_exif_datetime_to_epoch(const std::string& dt) {
+    // Parse "YYYY:MM:DD HH:MM:SS" (also tolerating '-' date separators or 'T' delimiter).
+    if (dt.size() < 19) return 0;
+    auto digit = [&](size_t idx) -> int {
+        char c = dt[idx];
+        return (c >= '0' && c <= '9') ? (c - '0') : -1;
+    };
+    auto parse_n = [&](size_t pos, size_t n) -> int {
+        int v = 0;
+        for (size_t i = 0; i < n; ++i) {
+            int d = digit(pos + i);
+            if (d < 0) return -1;
+            v = v * 10 + d;
+        }
+        return v;
+    };
+    const int year = parse_n(0, 4);
+    const int mon  = parse_n(5, 2);
+    const int day  = parse_n(8, 2);
+    const int hour = parse_n(11, 2);
+    const int min  = parse_n(14, 2);
+    const int sec  = parse_n(17, 2);
+    if (year < 1970 || year > 2200 || mon < 1 || mon > 12 || day < 1 || day > 31 ||
+        hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 60) {
+        return 0;
+    }
+    // Portable civil-date to days-since-1970-01-01 (Howard Hinnant algorithm).
+    int64_t y = year - (mon <= 2 ? 1 : 0);
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const uint64_t yoe = static_cast<uint64_t>(y - era * 400);
+    const uint64_t doy = (153ULL * static_cast<uint64_t>(mon + (mon > 2 ? -3 : 9)) + 2) / 5 + static_cast<uint64_t>(day) - 1;
+    const uint64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = era * 146097 + static_cast<int64_t>(doe) - 719468;
+    const int64_t epoch = days * 86400LL + static_cast<int64_t>(hour) * 3600LL +
+                          static_cast<int64_t>(min) * 60LL + static_cast<int64_t>(std::min(sec, 59));
+    return epoch > 0 ? epoch : 0;
+}
+
 ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::string& ext_hint) {
     ImageProbe result;
     if (!data || size < 8) {
@@ -2462,6 +2515,7 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
         result.supports_tiles = true;
         TinyEXIF::EXIFInfo exif(data, static_cast<unsigned>(std::min<size_t>(size, 256 * 1024)));
         if (exif.Orientation >= 1 && exif.Orientation <= 8) result.orientation = exif.Orientation;
+        result.exif_timestamp = extract_exif_timestamp(exif);
     } else if (size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
         result.format = ImageFormat::WEBP;
         WebPBitstreamFeatures feat{};
@@ -2484,6 +2538,10 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
             TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
             TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
             TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
+            char* dt_str = nullptr;
+            if (TIFFGetField(tif, TIFFTAG_DATETIME, &dt_str) && dt_str) {
+                result.exif_timestamp = parse_exif_datetime_to_epoch(dt_str);
+            }
             TIFFClose(tif);
             if (w <= INT_MAX && h <= INT_MAX) {
                 result.width = static_cast<int>(w);
@@ -2815,6 +2873,7 @@ ImageProbe probe_image(const std::string& path) {
         result.supports_tiles = true;
         TinyEXIF::EXIFInfo exif(header, static_cast<unsigned>(size));
         if (exif.Orientation >= 1 && exif.Orientation <= 8) result.orientation = exif.Orientation;
+        result.exif_timestamp = extract_exif_timestamp(exif);
         parse_jpeg_sof_dimensions(header, size, result.width, result.height);
     } else if (size >= 12 && !memcmp(header, "RIFF", 4) && !memcmp(header + 8, "WEBP", 4)) {
         result.format = ImageFormat::WEBP;
@@ -2835,6 +2894,10 @@ ImageProbe probe_image(const std::string& path) {
             TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
             TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
             TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
+            char* dt_str = nullptr;
+            if (TIFFGetField(tif, TIFFTAG_DATETIME, &dt_str) && dt_str) {
+                result.exif_timestamp = parse_exif_datetime_to_epoch(dt_str);
+            }
             TIFFClose(tif);
             if (w <= INT_MAX && h <= INT_MAX) {
                 result.width = w;
@@ -3223,4 +3286,169 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
         }
     } catch (const std::exception& e) { result.rgb.clear(); result.error = e.what(); }
     return result;
+}
+
+static void composite_rgba_to_rgb(const uint8_t* rgba, int w, int h, std::vector<uint8_t>& rgb_out) {
+    constexpr uint8_t bg_r = 28, bg_g = 28, bg_b = 28;
+    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+    rgb_out.resize(pixels * 3);
+    for (size_t i = 0; i < pixels; ++i) {
+        const uint8_t a = rgba[i * 4 + 3];
+        if (a == 255) {
+            rgb_out[i * 3 + 0] = rgba[i * 4 + 0];
+            rgb_out[i * 3 + 1] = rgba[i * 4 + 1];
+            rgb_out[i * 3 + 2] = rgba[i * 4 + 2];
+        } else if (a == 0) {
+            rgb_out[i * 3 + 0] = bg_r;
+            rgb_out[i * 3 + 1] = bg_g;
+            rgb_out[i * 3 + 2] = bg_b;
+        } else {
+            const uint32_t inv = 255u - a;
+            rgb_out[i * 3 + 0] = static_cast<uint8_t>((rgba[i * 4 + 0] * a + bg_r * inv + 127u) / 255u);
+            rgb_out[i * 3 + 1] = static_cast<uint8_t>((rgba[i * 4 + 1] * a + bg_g * inv + 127u) / 255u);
+            rgb_out[i * 3 + 2] = static_cast<uint8_t>((rgba[i * 4 + 2] * a + bg_b * inv + 127u) / 255u);
+        }
+    }
+}
+
+bool decode_animation_frames(const std::string& path, AnimatedImageData& out,
+                             size_t max_frames, uint64_t max_total_bytes,
+                             const std::atomic<bool>* cancelled) {
+    out = AnimatedImageData{};
+    if (path.empty() || max_frames < 2) return false;
+    auto stopped = [&] { return cancelled && cancelled->load(std::memory_order_relaxed); };
+    if (stopped()) return false;
+
+    const auto vp = parse_virtual_image_path(path);
+    std::vector<uint8_t> bytes;
+    if (vp.is_virtual) {
+        if (vp.kind == ContainerKind::Pdf || vp.kind == ContainerKind::Djvu || vp.kind == ContainerKind::MultiTiff) {
+            return false;
+        }
+        const std::string ext = lower_ext_no_dot(vp.ext.empty() ? vp.member_path : vp.ext);
+        if (ext != "gif" && ext != "webp") return false;
+        if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes) || bytes.size() < 12) {
+            return false;
+        }
+    } else {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        uint8_t hdr[16]{};
+        f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        const size_t got = static_cast<size_t>(std::max<std::streamsize>(0, f.gcount()));
+        if (got < 12) return false;
+        const bool is_gif = (std::memcmp(hdr, "GIF87a", 6) == 0 || std::memcmp(hdr, "GIF89a", 6) == 0);
+        const bool is_webp = (std::memcmp(hdr, "RIFF", 4) == 0 && std::memcmp(hdr + 8, "WEBP", 4) == 0);
+        if (!is_gif && !is_webp) return false;
+
+        f.seekg(0, std::ios::end);
+        const std::streamoff fsz = f.tellg();
+        if (fsz <= 12 || static_cast<uint64_t>(fsz) > 64ULL * 1024 * 1024) return false;
+        bytes.resize(static_cast<size_t>(fsz));
+        f.seekg(0, std::ios::beg);
+        if (!f.read(reinterpret_cast<char*>(bytes.data()), fsz)) return false;
+    }
+
+    if (stopped() || bytes.size() < 12) return false;
+
+    // 1. Animated GIF via stb_image
+    if (std::memcmp(bytes.data(), "GIF87a", 6) == 0 || std::memcmp(bytes.data(), "GIF89a", 6) == 0) {
+        if (bytes.size() > static_cast<size_t>(INT_MAX)) return false;
+        int w = 0, h = 0, z = 0, comp = 0;
+        int* delays = nullptr;
+        stbi_uc* rgba = stbi_load_gif_from_memory(bytes.data(), static_cast<int>(bytes.size()),
+                                                  &delays, &w, &h, &z, &comp, 4);
+        if (!rgba) {
+            if (delays) stbi_image_free(delays);
+            return false;
+        }
+        struct GifGuard {
+            stbi_uc* px;
+            int* d;
+            ~GifGuard() {
+                if (px) stbi_image_free(px);
+                if (d) stbi_image_free(d);
+            }
+        } guard{rgba, delays};
+
+        if (w <= 0 || h <= 0 || z <= 1 || static_cast<uint64_t>(w) * h > 16000000ULL) return false;
+        const uint64_t frame_rgb_bytes = static_cast<uint64_t>(w) * h * 3;
+        if (frame_rgb_bytes == 0 || frame_rgb_bytes * 2 > max_total_bytes) return false;
+
+        const size_t frame_count = std::min<size_t>(
+            static_cast<size_t>(z),
+            std::min<size_t>(max_frames, static_cast<size_t>(max_total_bytes / frame_rgb_bytes)));
+        if (frame_count < 2) return false;
+
+        out.width = w;
+        out.height = h;
+        out.frames_rgb.reserve(frame_count);
+        out.delays_ms.reserve(frame_count);
+        const size_t frame_rgba_stride = static_cast<size_t>(w) * h * 4;
+        for (size_t i = 0; i < frame_count; ++i) {
+            if (stopped()) { out = AnimatedImageData{}; return false; }
+            std::vector<uint8_t> rgb;
+            composite_rgba_to_rgb(rgba + i * frame_rgba_stride, w, h, rgb);
+            out.frames_rgb.push_back(std::move(rgb));
+            int delay = delays ? delays[i] : 100;
+            if (delay <= 10) delay = 100; // Standard browser GIF timing for 0/10ms frames
+            out.delays_ms.push_back(std::clamp(delay, 20, 10000));
+        }
+        return out.frames_rgb.size() > 1;
+    }
+
+    // 2. Animated WebP via libwebpdemux WebPAnimDecoder
+#ifdef PICEXPLORE_HAVE_WEBPDEMUX
+    if (std::memcmp(bytes.data(), "RIFF", 4) == 0 && std::memcmp(bytes.data() + 8, "WEBP", 4) == 0) {
+        WebPBitstreamFeatures feat{};
+        if (WebPGetFeatures(bytes.data(), bytes.size(), &feat) != VP8_STATUS_OK || !feat.has_animation) {
+            return false;
+        }
+        WebPAnimDecoderOptions dec_opts;
+        if (!WebPAnimDecoderOptionsInit(&dec_opts)) return false;
+        dec_opts.color_mode = MODE_RGBA;
+        WebPData wp_data{bytes.data(), bytes.size()};
+        WebPAnimDecoder* dec = WebPAnimDecoderNew(&wp_data, &dec_opts);
+        if (!dec) return false;
+        struct WebpGuard {
+            WebPAnimDecoder* d;
+            ~WebpGuard() { if (d) WebPAnimDecoderDelete(d); }
+        } guard{dec};
+
+        WebPAnimInfo info{};
+        if (!WebPAnimDecoderGetInfo(dec, &info) || info.frame_count < 2 ||
+            info.canvas_width == 0 || info.canvas_height == 0 ||
+            static_cast<uint64_t>(info.canvas_width) * info.canvas_height > 16000000ULL) {
+            return false;
+        }
+        const int w = static_cast<int>(info.canvas_width);
+        const int h = static_cast<int>(info.canvas_height);
+        const uint64_t frame_rgb_bytes = static_cast<uint64_t>(w) * h * 3;
+        if (frame_rgb_bytes == 0 || frame_rgb_bytes * 2 > max_total_bytes) return false;
+        const size_t limit = std::min<size_t>(
+            static_cast<size_t>(info.frame_count),
+            std::min<size_t>(max_frames, static_cast<size_t>(max_total_bytes / frame_rgb_bytes)));
+
+        out.width = w;
+        out.height = h;
+        out.frames_rgb.reserve(limit);
+        out.delays_ms.reserve(limit);
+        int prev_ts = 0;
+        while (WebPAnimDecoderHasMoreFrames(dec) && out.frames_rgb.size() < limit) {
+            if (stopped()) { out = AnimatedImageData{}; return false; }
+            uint8_t* rgba = nullptr;
+            int ts = 0;
+            if (!WebPAnimDecoderGetNext(dec, &rgba, &ts) || !rgba) break;
+            std::vector<uint8_t> rgb;
+            composite_rgba_to_rgb(rgba, w, h, rgb);
+            out.frames_rgb.push_back(std::move(rgb));
+            int delay = ts - prev_ts;
+            prev_ts = ts;
+            if (delay <= 10) delay = 100;
+            out.delays_ms.push_back(std::clamp(delay, 20, 10000));
+        }
+        return out.frames_rgb.size() > 1;
+    }
+#endif
+    return false;
 }

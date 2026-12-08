@@ -47,6 +47,7 @@ struct ImageMetadata {
     uint64_t file_timestamp = 0;
     int32_t orig_width = 0;
     int32_t orig_height = 0;
+    int64_t exif_timestamp = 0; // Unix epoch seconds from EXIF DateTimeOriginal/DateTimeDigitized (0 = unknown)
 };
 
 // Image information structure
@@ -60,6 +61,7 @@ struct ImageInfo {
     int thumb_height = 0;
     uintmax_t file_size = 0;
     uintmax_t file_timestamp = 0;
+    int64_t exif_timestamp = 0;
     int orig_width = 0;
     int orig_height = 0;
 };
