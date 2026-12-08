@@ -50,6 +50,7 @@ else()
         pkg_check_modules(LIBARCHIVE libarchive)
         pkg_check_modules(AVIF libavif)
         pkg_check_modules(JXL libjxl)
+        pkg_check_modules(LCMS2 lcms2)
         option(PICEXPLORE_ENABLE_LIBHEIF "Enable optional shared-library-only HEIF/HEIC support via LGPL libheif" ON)
         if(PICEXPLORE_ENABLE_LIBHEIF)
             pkg_check_modules(HEIF libheif)
@@ -162,6 +163,7 @@ target_compile_options(djvu_decode PRIVATE -g -O2 -Wall -Wextra -Wno-unused-para
 # Core non-GUI library (shared by CLI, GUI, and unit tests)
 add_library(picexplore_core STATIC
     src/archive_image_reader.cpp
+    src/color_management.cpp
     src/database.cpp
     src/djvu_image_reader.cpp
     src/file_discovery.cpp
@@ -231,6 +233,11 @@ if(JXL_FOUND)
     target_include_directories(picexplore_core SYSTEM PUBLIC ${JXL_INCLUDE_DIRS})
     target_link_libraries(picexplore_core PUBLIC ${JXL_LIBRARIES})
     target_compile_definitions(picexplore_core PUBLIC PICEXPLORE_HAVE_JXL=1)
+endif()
+if(LCMS2_FOUND)
+    target_include_directories(picexplore_core SYSTEM PUBLIC ${LCMS2_INCLUDE_DIRS})
+    target_link_libraries(picexplore_core PUBLIC ${LCMS2_LIBRARIES})
+    target_compile_definitions(picexplore_core PUBLIC PICEXPLORE_HAVE_LCMS2=1)
 endif()
 if(PICEXPLORE_USE_LIBHEIF)
     target_include_directories(picexplore_core SYSTEM PUBLIC ${HEIF_INCLUDE_DIRS})

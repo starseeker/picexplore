@@ -98,12 +98,14 @@ enum class ContainerKind {
     None,
     Pdf,        // .pdf
     Djvu,       // .djvu, .djv
+    MultiTiff,  // multi-page .tif / .tiff
     OfficeZip,  // .odt, .odp, .ods, .odg, .docx, .pptx, .xlsx, .epub
     Archive,    // .zip, .cbz, .tar, .tar.gz, .tgz, .tar.bz2, .tbz2, .tar.xz, .txz, .tar.zst, .tzst, .7z, .cbt
     LegacyDoc   // Reserved for optional LibreOffice legacy docs (.doc, .ppt, .xls, .rtf, ...)
 };
 
 bool is_image_file(const std::string& filepath);
+bool is_tiff_file(const std::string& filepath);
 ContainerKind classify_container_file(const std::string& filepath);
 bool is_pdf_file(const std::string& filepath);
 bool is_djvu_file(const std::string& filepath);
@@ -127,15 +129,19 @@ struct VirtualImagePath {
 };
 std::string make_virtual_pdf_path(const std::string& pdf_path, int page, int obj_num, const std::string& ext);
 std::string make_virtual_djvu_path(const std::string& djvu_path, int page);
+std::string make_virtual_tiff_path(const std::string& tiff_path, int page);
 std::string make_virtual_archive_path(const std::string& container_path, const std::string& member_path);
 VirtualImagePath parse_virtual_image_path(const std::string& filepath);
+int count_tiff_pages(const std::string& filepath);
+bool compute_tiff_page_hash(const std::string& tiff_path, int page_1based, std::string& hash_out,
+                            const std::atomic<bool>* cancelled = nullptr);
 
 std::string get_picexplore_cache_dir(bool create_if_missing = false);
 bool is_cache_or_db_path(const std::string& path, const std::string& db_path = "");
 bool is_ignored_directory_name(std::string_view dir_name);
 bool get_image_info(const std::string& filepath, int* width, int* height);
 bool load_webp_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w = nullptr, int* orig_h = nullptr);
-bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w = nullptr, int* orig_h = nullptr, const std::atomic<bool>* cancelled = nullptr);
+bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w = nullptr, int* orig_h = nullptr, const std::atomic<bool>* cancelled = nullptr, int page_1based = 1);
 bool load_png_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w = nullptr, int* orig_h = nullptr, const std::atomic<bool>* cancelled = nullptr);
 bool compute_file_hash(const std::string& filepath, std::string& hash_out, const std::atomic<bool>* cancelled = nullptr);
 // Single-read helper for regular files <= 32 MB and virtual archive/office members:

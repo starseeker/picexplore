@@ -143,6 +143,12 @@ bool is_djvu_file(const std::string& filepath) {
     return classify_container_file(filepath) == ContainerKind::Djvu;
 }
 
+bool is_tiff_file(const std::string& filepath) {
+    std::string_view p(filepath);
+    while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.remove_suffix(1);
+    return ends_with_ci(p, ".tif") || ends_with_ci(p, ".tiff");
+}
+
 bool is_office_container_file(const std::string& filepath) {
     const ContainerKind ck = classify_container_file(filepath);
     return ck == ContainerKind::OfficeZip || ck == ContainerKind::LegacyDoc;
@@ -215,6 +221,16 @@ std::string make_virtual_djvu_path(const std::string& djvu_path, int page) {
     }
     char leaf[32];
     snprintf(leaf, sizeof(leaf), "/p%04d.djvu", std::max(1, page));
+    return base + leaf;
+}
+
+std::string make_virtual_tiff_path(const std::string& tiff_path, int page) {
+    std::string base = tiff_path;
+    while (base.size() > 1 && (base.back() == '/' || base.back() == '\\')) {
+        base.pop_back();
+    }
+    char leaf[32];
+    snprintf(leaf, sizeof(leaf), "/p%04d.tif", std::max(1, page));
     return base + leaf;
 }
 
@@ -311,6 +327,30 @@ VirtualImagePath parse_virtual_image_path(const std::string& filepath) {
                     out.container_path.assign(parent.data(), parent.size());
                     out.page = page;
                     out.ext = "djvu";
+                    return out;
+                }
+            }
+        } else if (ends_with_ci(parent, ".tif") || ends_with_ci(parent, ".tiff")) {
+            std::string_view leaf = sv.substr(last_slash + 1);
+            if (leaf.size() >= 6 && leaf[0] == 'p' && ends_with_ci(leaf, ".tif")) {
+                const size_t dot_pos = leaf.size() - 4;
+                int page = 0;
+                size_t digits = 0;
+                bool all_digits = true;
+                for (size_t i = 1; i < dot_pos; ++i) {
+                    if (!std::isdigit(static_cast<unsigned char>(leaf[i])) || digits > 7) {
+                        all_digits = false;
+                        break;
+                    }
+                    page = page * 10 + (leaf[i] - '0');
+                    ++digits;
+                }
+                if (all_digits && digits > 0 && page > 0) {
+                    out.is_virtual = true;
+                    out.kind = ContainerKind::MultiTiff;
+                    out.container_path.assign(parent.data(), parent.size());
+                    out.page = page;
+                    out.ext = "tif";
                     return out;
                 }
             }

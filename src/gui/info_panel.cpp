@@ -235,6 +235,10 @@ std::string InfoPanel::format_exif_summary(const std::string& filepath) {
                 }
             }
             prefix << "\n";
+        } else if (vp.kind == ContainerKind::MultiTiff) {
+            prefix << "=== Multi-Page TIFF Page ===\n";
+            prefix << "Source TIFF: " << vp.container_path << "\n";
+            prefix << "Page: " << vp.page << "\n\n";
         } else if (vp.kind == ContainerKind::Djvu) {
             prefix << "=== DjVu Document Page ===\n";
             prefix << "Source DjVu: " << vp.container_path << "\n";

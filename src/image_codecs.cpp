@@ -25,6 +25,7 @@
 #include "utils.h"
 #include "platform.h"
 #include "archive_image_provider.h"
+#include "color_management.h"
 #include "djvu_image_reader.h"
 #include "djvu_document.h"
 #include "pdf_image_provider.h"
@@ -43,6 +44,7 @@
 #include <setjmp.h>
 #include <png.h>
 #include <jpeglib.h>
+#include <xxhash.h>
 #include "TinyEXIF.h"
 
 /* Implementation sections for stb libraries */
@@ -273,6 +275,20 @@ static bool decode_webp_buffer_scaled(const uint8_t* data, size_t size, int targ
     const bool ok = (WebPDecode(data, size, &config) == VP8_STATUS_OK);
     WebPFreeDecBuffer(&config.output);
     if (!ok) { rgb_out.clear(); return false; }
+#if defined(PICEXPLORE_HAVE_WEBPDEMUX) && defined(PICEXPLORE_HAVE_LCMS2)
+    if (size >= 21 && std::memcmp(data + 12, "VP8X", 4) == 0 && (data[20] & 0x20) != 0) {
+        WebPData wp_data{data, size};
+        if (WebPDemuxer* dm = WebPDemux(&wp_data)) {
+            WebPChunkIterator icc_it{};
+            if (WebPDemuxGetChunk(dm, "ICCP", 1, &icc_it) && icc_it.chunk.bytes && icc_it.chunk.size > 0) {
+                apply_icc_profile_to_srgb(icc_it.chunk.bytes, icc_it.chunk.size,
+                                          rgb_out.data(), static_cast<size_t>(tw) * th);
+            }
+            WebPDemuxReleaseChunkIterator(&icc_it);
+            WebPDemuxDelete(dm);
+        }
+    }
+#endif
     out_w = tw;
     out_h = th;
     return true;
@@ -419,7 +435,139 @@ static bool load_tiff_scaled_streaming(TIFF* tif, uint32_t w, uint32_t h,
     return true;
 }
 
-bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w, int* orig_h, const std::atomic<bool>* cancelled) {
+static bool seek_tiff_logical_page(TIFF* tif, int page_1based) {
+    if (!tif) return false;
+    if (page_1based <= 1) return true;
+    int logical = 0;
+    int guard = 0;
+    do {
+        uint32_t subfiletype = 0;
+        TIFFGetFieldDefaulted(tif, TIFFTAG_SUBFILETYPE, &subfiletype);
+        if ((subfiletype & FILETYPE_REDUCEDIMAGE) == 0 || logical == 0) {
+            ++logical;
+            if (logical == page_1based) return true;
+        }
+        if (++guard > 10000) return false;
+    } while (TIFFReadDirectory(tif));
+    return false;
+}
+
+int count_tiff_pages(const std::string& filepath) {
+    static std::once_flag tiff_count_silent_once;
+    std::call_once(tiff_count_silent_once, [] {
+        TIFFSetWarningHandler(nullptr);
+        TIFFSetErrorHandler(nullptr);
+    });
+    TIFF* tif = TIFFOpen(filepath.c_str(), "r");
+    if (!tif) return 0;
+    int logical = 0;
+    int guard = 0;
+    do {
+        uint32_t subfiletype = 0;
+        TIFFGetFieldDefaulted(tif, TIFFTAG_SUBFILETYPE, &subfiletype);
+        if ((subfiletype & FILETYPE_REDUCEDIMAGE) == 0 || logical == 0) {
+            ++logical;
+        }
+        if (++guard >= 10000) break;
+    } while (TIFFReadDirectory(tif));
+    TIFFClose(tif);
+    return logical;
+}
+
+bool compute_tiff_page_hash(const std::string& tiff_path, int page_1based, std::string& hash_out,
+                            const std::atomic<bool>* cancelled) {
+    hash_out.clear();
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+    static std::once_flag tiff_hash_silent_once;
+    std::call_once(tiff_hash_silent_once, [] {
+        TIFFSetWarningHandler(nullptr);
+        TIFFSetErrorHandler(nullptr);
+    });
+    TIFF* tif = TIFFOpen(tiff_path.c_str(), "r");
+    if (!tif) return false;
+    if (!seek_tiff_logical_page(tif, page_1based)) {
+        TIFFClose(tif);
+        return false;
+    }
+    XXH3_state_t* state = XXH3_createState();
+    if (!state) {
+        TIFFClose(tif);
+        return false;
+    }
+    XXH3_128bits_reset(state);
+
+    uint32_t w = 0, h = 0;
+    uint16_t bps = 0, spp = 0, photo = 0, comp = 0, orient = 0;
+    TIFFGetFieldDefaulted(tif, TIFFTAG_IMAGEWIDTH, &w);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_IMAGELENGTH, &h);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_PHOTOMETRIC, &photo);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_COMPRESSION, &comp);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_ORIENTATION, &orient);
+    uint32_t meta[7] = {w, h, bps, spp, photo, comp, orient};
+    XXH3_128bits_update(state, meta, sizeof(meta));
+
+    bool ok = true;
+    std::vector<uint8_t> raw_buf;
+    if (TIFFIsTiled(tif)) {
+        const uint32_t ntiles = TIFFNumberOfTiles(tif);
+        for (uint32_t t = 0; t < ntiles; ++t) {
+            if ((t & 31) == 0 && cancelled && cancelled->load(std::memory_order_relaxed)) {
+                ok = false;
+                break;
+            }
+            const tmsize_t tsz = TIFFTileSize(tif);
+            if (tsz <= 0 || tsz > 128 * 1024 * 1024) continue;
+            if (raw_buf.size() < static_cast<size_t>(tsz) * 2) raw_buf.resize(static_cast<size_t>(tsz) * 2);
+            const tmsize_t got = TIFFReadRawTile(tif, t, raw_buf.data(), static_cast<tmsize_t>(raw_buf.size()));
+            if (got > 0) XXH3_128bits_update(state, raw_buf.data(), static_cast<size_t>(got));
+        }
+    } else {
+        const uint32_t nstrips = TIFFNumberOfStrips(tif);
+        for (uint32_t s = 0; s < nstrips; ++s) {
+            if ((s & 31) == 0 && cancelled && cancelled->load(std::memory_order_relaxed)) {
+                ok = false;
+                break;
+            }
+            const tmsize_t ssz = TIFFRawStripSize(tif, s);
+            if (ssz <= 0 || ssz > 128 * 1024 * 1024) continue;
+            if (raw_buf.size() < static_cast<size_t>(ssz)) raw_buf.resize(static_cast<size_t>(ssz));
+            const tmsize_t got = TIFFReadRawStrip(tif, s, raw_buf.data(), ssz);
+            if (got > 0) XXH3_128bits_update(state, raw_buf.data(), static_cast<size_t>(got));
+        }
+    }
+
+    if (ok) {
+        const XXH128_hash_t hash = XXH3_128bits_digest(state);
+        char hash_str[33];
+        snprintf(hash_str, sizeof(hash_str), "%016llx%016llx",
+                 static_cast<unsigned long long>(hash.high64),
+                 static_cast<unsigned long long>(hash.low64));
+        hash_out = hash_str;
+    }
+    XXH3_freeState(state);
+    TIFFClose(tif);
+    return ok && !hash_out.empty();
+}
+
+static std::vector<uint8_t> read_tiff_icc_profile(TIFF* tif) {
+    std::vector<uint8_t> icc;
+#ifdef PICEXPLORE_HAVE_LCMS2
+    uint32_t icc_len = 0;
+    void* icc_ptr = nullptr;
+    if (tif && TIFFGetField(tif, TIFFTAG_ICCPROFILE, &icc_len, &icc_ptr) && icc_ptr &&
+        icc_len >= 128 && icc_len <= 16U * 1024U * 1024U) {
+        const auto* p = static_cast<const uint8_t*>(icc_ptr);
+        icc.assign(p, p + icc_len);
+    }
+#else
+    (void)tif;
+#endif
+    return icc;
+}
+
+bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_out, int& out_w, int& out_h, int* orig_w, int* orig_h, const std::atomic<bool>* cancelled, int page_1based) {
     static std::once_flag tiff_silent_once;
     std::call_once(tiff_silent_once, [] {
         TIFFSetWarningHandler(nullptr);
@@ -427,10 +575,15 @@ bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std
     });
     TIFF* tif = TIFFOpen(filepath.c_str(), "r");
     if (!tif) return false;
+    if (!seek_tiff_logical_page(tif, page_1based)) {
+        TIFFClose(tif);
+        return false;
+    }
 
     uint32_t w = 0, h = 0;
     TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
     TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+    const std::vector<uint8_t> icc_profile = read_tiff_icc_profile(tif);
 
     if (orig_w) *orig_w = static_cast<int>(w);
     if (orig_h) *orig_h = static_cast<int>(h);
@@ -443,6 +596,10 @@ bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std
     if (target_w > 0 && target_h > 0 && (w > static_cast<uint32_t>(target_w) || h > static_cast<uint32_t>(target_h))) {
         if (load_tiff_scaled_streaming(tif, w, h, target_w, target_h, rgb_out, out_w, out_h, cancelled)) {
             TIFFClose(tif);
+            if (!icc_profile.empty()) {
+                apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                          rgb_out.data(), static_cast<size_t>(out_w) * out_h);
+            }
             return true;
         }
         if (cancelled && cancelled->load(std::memory_order_relaxed)) {
@@ -615,6 +772,10 @@ bool load_tiff_file(const std::string& filepath, int target_w, int target_h, std
         out_h = static_cast<int>(h);
     }
 
+    if (!icc_profile.empty()) {
+        apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                  rgb_out.data(), static_cast<size_t>(out_w) * out_h);
+    }
     return true;
 }
 
@@ -627,13 +788,25 @@ bool load_png_file(const std::string& filepath, int target_w, int target_h, std:
     png_infop info = png_create_info_struct(png);
     if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); fclose(fp); return false; }
     // Keep owning C++ objects outside the libpng longjmp region.
-    std::vector<uint8_t> row, full;
+    std::vector<uint8_t> row, full, icc_profile;
     std::vector<png_bytep> rows;
     std::vector<uint64_t> sums;
     auto close = [&] { png_destroy_read_struct(&png, &info, nullptr); fclose(fp); };
     if (setjmp(png_jmpbuf(png))) { close(); rgb_out.clear(); return false; }
     png_init_io(png, fp);
     png_read_info(png, info);
+#ifdef PICEXPLORE_HAVE_LCMS2
+    {
+        png_charp icc_name = nullptr;
+        int comp_type = 0;
+        png_bytep icc_ptr = nullptr;
+        png_uint_32 icc_len = 0;
+        if (png_get_iCCP(png, info, &icc_name, &comp_type, &icc_ptr, &icc_len) == PNG_INFO_iCCP &&
+            icc_ptr && icc_len >= 128 && icc_len <= 16U * 1024U * 1024U) {
+            icc_profile.assign(icc_ptr, icc_ptr + icc_len);
+        }
+    }
+#endif
     const int width = png_get_image_width(png, info), height = png_get_image_height(png, info);
     if (width <= 0 || height <= 0 || width > 1000000 || height > 1000000) { close(); return false; }
     if (orig_w) *orig_w = width;
@@ -691,6 +864,10 @@ bool load_png_file(const std::string& filepath, int target_w, int target_h, std:
     }
     png_read_end(png, info);
     close();
+    if (!icc_profile.empty()) {
+        apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                  rgb_out.data(), static_cast<size_t>(out_w) * out_h);
+    }
     return true;
 }
 
@@ -723,6 +900,40 @@ static void decoder_jpeg_message(j_common_ptr cinfo) {
     }
 }
 
+static void extract_jpeg_icc_profile(const jpeg_decompress_struct& cinfo, std::vector<uint8_t>& icc_out) {
+    icc_out.clear();
+#ifdef PICEXPLORE_HAVE_LCMS2
+    constexpr char kSig[12] = {'I','C','C','_','P','R','O','F','I','L','E','\0'};
+    int total_chunks = 0;
+    std::vector<std::vector<uint8_t>> chunks;
+    for (jpeg_saved_marker_ptr m = cinfo.marker_list; m; m = m->next) {
+        if (m->marker != JPEG_APP0 + 2 || m->data_length <= 14) continue;
+        if (std::memcmp(m->data, kSig, 12) != 0) continue;
+        const int seq = m->data[12];
+        const int cnt = m->data[13];
+        if (seq < 1 || cnt < 1 || seq > cnt || cnt > 255) continue;
+        if (total_chunks == 0) {
+            total_chunks = cnt;
+            chunks.resize(static_cast<size_t>(cnt));
+        } else if (total_chunks != cnt) {
+            return;
+        }
+        chunks[static_cast<size_t>(seq - 1)].assign(m->data + 14, m->data + m->data_length);
+    }
+    if (total_chunks == 0) return;
+    size_t total_len = 0;
+    for (const auto& c : chunks) {
+        if (c.empty()) return;
+        total_len += c.size();
+        if (total_len > 16ULL * 1024 * 1024) return;
+    }
+    icc_out.reserve(total_len);
+    for (const auto& c : chunks) icc_out.insert(icc_out.end(), c.begin(), c.end());
+#else
+    (void)cinfo;
+#endif
+}
+
 bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, std::vector<uint8_t>& rgb_data, int& out_w, int& out_h, int* orig_w, int* orig_h) {
     FILE* infile = fopen(filepath.c_str(), "rb");
     if (!infile) return false;
@@ -742,6 +953,7 @@ bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, s
     jerr.pub.error_exit = decoder_jpeg_error;
     jerr.pub.output_message = decoder_jpeg_message;
 
+    std::vector<uint8_t> icc_profile;
     // Simple setjmp error handling to avoid exit() on corruption
     if (setjmp(jerr.setjmp_buffer)) {
         jpeg_destroy_decompress(&cinfo);
@@ -751,7 +963,11 @@ bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, s
 
     jpeg_create_decompress(&cinfo);
     jpeg_stdio_src(&cinfo, infile);
+#ifdef PICEXPLORE_HAVE_LCMS2
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 2, 0xFFFF);
+#endif
     jpeg_read_header(&cinfo, TRUE);
+    extract_jpeg_icc_profile(cinfo, icc_profile);
 
     if (orig_w) *orig_w = cinfo.image_width;
     if (orig_h) *orig_h = cinfo.image_height;
@@ -822,6 +1038,11 @@ bool load_jpeg_scaled(const std::string& filepath, int target_w, int target_h, s
             rgb_converted[i * 3 + 2] = g;
         }
         rgb_data = std::move(rgb_converted);
+    }
+
+    if (!icc_profile.empty() && !is_cmyk) {
+        apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                  rgb_data.data(), static_cast<size_t>(out_w) * out_h);
     }
 
     return true;
@@ -919,16 +1140,21 @@ bool load_jpeg_memory_scaled(const uint8_t* data, size_t size, int target_w, int
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = decoder_jpeg_error;
     jerr.pub.output_message = decoder_jpeg_message;
+    std::vector<uint8_t> icc_profile;
     if (setjmp(jerr.setjmp_buffer)) {
         jpeg_destroy_decompress(&cinfo);
         return false;
     }
     jpeg_create_decompress(&cinfo);
     jpeg_mem_src(&cinfo, data, size);
+#ifdef PICEXPLORE_HAVE_LCMS2
+    jpeg_save_markers(&cinfo, JPEG_APP0 + 2, 0xFFFF);
+#endif
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
         jpeg_destroy_decompress(&cinfo);
         return false;
     }
+    extract_jpeg_icc_profile(cinfo, icc_profile);
     if (target_w <= 0) target_w = static_cast<int>(cinfo.image_width);
     if (target_h <= 0) target_h = static_cast<int>(cinfo.image_height);
     unsigned int scale = 1;
@@ -983,6 +1209,10 @@ bool load_jpeg_memory_scaled(const uint8_t* data, size_t size, int target_w, int
         }
         rgb_data = std::move(rgb);
     }
+    if (!icc_profile.empty() && !is_cmyk) {
+        apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                  rgb_data.data(), static_cast<size_t>(out_w) * out_h);
+    }
     return true;
 }
 
@@ -996,13 +1226,25 @@ bool load_png_memory(const uint8_t* data, size_t size, int target_w, int target_
     if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); return false; }
 
     PngMemReadBuf buf{data, size, 0};
-    std::vector<uint8_t> row_buf;
+    std::vector<uint8_t> row_buf, icc_profile;
     if (setjmp(png_jmpbuf(png))) {
         png_destroy_read_struct(&png, &info, nullptr);
         return false;
     }
     png_set_read_fn(png, &buf, png_mem_read_fn);
     png_read_info(png, info);
+#ifdef PICEXPLORE_HAVE_LCMS2
+    {
+        png_charp icc_name = nullptr;
+        int comp_type = 0;
+        png_bytep icc_ptr = nullptr;
+        png_uint_32 icc_len = 0;
+        if (png_get_iCCP(png, info, &icc_name, &comp_type, &icc_ptr, &icc_len) == PNG_INFO_iCCP &&
+            icc_ptr && icc_len >= 128 && icc_len <= 16U * 1024U * 1024U) {
+            icc_profile.assign(icc_ptr, icc_ptr + icc_len);
+        }
+    }
+#endif
 
     const int w = static_cast<int>(png_get_image_width(png, info));
     const int h = static_cast<int>(png_get_image_height(png, info));
@@ -1074,6 +1316,10 @@ bool load_png_memory(const uint8_t* data, size_t size, int target_w, int target_
         png_destroy_read_struct(&png, &info, nullptr);
         out_w = tw;
         out_h = th;
+        if (!icc_profile.empty()) {
+            apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                      rgb_out.data(), static_cast<size_t>(out_w) * out_h);
+        }
         return true;
     }
 
@@ -1089,6 +1335,10 @@ bool load_png_memory(const uint8_t* data, size_t size, int target_w, int target_
     png_destroy_read_struct(&png, &info, nullptr);
     out_w = w;
     out_h = h;
+    if (!icc_profile.empty()) {
+        apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                  rgb_out.data(), static_cast<size_t>(out_w) * out_h);
+    }
     return true;
 }
 
@@ -1108,6 +1358,7 @@ bool load_tiff_memory(const uint8_t* data, size_t size, int target_w, int target
     uint32_t w = 0, h = 0;
     TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
     TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+    const std::vector<uint8_t> icc_profile = read_tiff_icc_profile(tif);
     if (w == 0 || h == 0) {
         TIFFClose(tif);
         return false;
@@ -1115,6 +1366,10 @@ bool load_tiff_memory(const uint8_t* data, size_t size, int target_w, int target
     if (target_w > 0 && target_h > 0 && (w > static_cast<uint32_t>(target_w) || h > static_cast<uint32_t>(target_h))) {
         if (load_tiff_scaled_streaming(tif, w, h, target_w, target_h, rgb_out, out_w, out_h, cancelled)) {
             TIFFClose(tif);
+            if (!icc_profile.empty()) {
+                apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                          rgb_out.data(), static_cast<size_t>(out_w) * out_h);
+            }
             return true;
         }
         if (cancelled && cancelled->load(std::memory_order_relaxed)) {
@@ -1139,6 +1394,10 @@ bool load_tiff_memory(const uint8_t* data, size_t size, int target_w, int target
         rgb_out[i * 3 + 0] = static_cast<uint8_t>(TIFFGetR(px));
         rgb_out[i * 3 + 1] = static_cast<uint8_t>(TIFFGetG(px));
         rgb_out[i * 3 + 2] = static_cast<uint8_t>(TIFFGetB(px));
+    }
+    if (!icc_profile.empty()) {
+        apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                  rgb_out.data(), static_cast<size_t>(out_w) * out_h);
     }
     return true;
 }
@@ -1700,6 +1959,10 @@ static bool decode_avif_decoder(avifDecoder* dec, std::vector<uint8_t>& rgb_out,
         rgb_out.clear();
         return false;
     }
+    if (dec->image->icc.data && dec->image->icc.size > 0) {
+        apply_icc_profile_to_srgb(dec->image->icc.data, dec->image->icc.size,
+                                  rgb_out.data(), static_cast<size_t>(w) * h);
+    }
     int fw = w, fh = h;
     apply_avif_transforms(dec->image, rgb_out, fw, fh);
     out_w = fw;
@@ -1770,7 +2033,8 @@ static bool load_jxl_memory(const uint8_t* data, size_t size,
     JxlDecoder* dec = JxlDecoderCreate(nullptr);
     if (!dec) return false;
     bool ok = false;
-    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) == JXL_DEC_SUCCESS) {
+    std::vector<uint8_t> icc_profile;
+    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FULL_IMAGE) == JXL_DEC_SUCCESS) {
         JxlDecoderSetKeepOrientation(dec, JXL_FALSE);
         JxlDecoderSetInput(dec, data, size);
         JxlDecoderCloseInput(dec);
@@ -1784,6 +2048,18 @@ static bool load_jxl_memory(const uint8_t* data, size_t size,
                     static_cast<uint64_t>(info.xsize) * info.ysize > 64000000ULL) {
                     break;
                 }
+            } else if (status == JXL_DEC_COLOR_ENCODING) {
+#ifdef PICEXPLORE_HAVE_LCMS2
+                size_t icc_sz = 0;
+                if (JxlDecoderGetICCProfileSize(dec, JXL_COLOR_PROFILE_TARGET_DATA, &icc_sz) == JXL_DEC_SUCCESS &&
+                    icc_sz >= 128 && icc_sz <= 16ULL * 1024 * 1024) {
+                    icc_profile.resize(icc_sz);
+                    if (JxlDecoderGetColorAsICCProfile(dec, JXL_COLOR_PROFILE_TARGET_DATA,
+                                                       icc_profile.data(), icc_sz) != JXL_DEC_SUCCESS) {
+                        icc_profile.clear();
+                    }
+                }
+#endif
             } else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
                 size_t buf_sz = 0;
                 if (JxlDecoderImageOutBufferSize(dec, &fmt, &buf_sz) != JXL_DEC_SUCCESS) break;
@@ -1804,7 +2080,12 @@ static bool load_jxl_memory(const uint8_t* data, size_t size,
         }
     }
     JxlDecoderDestroy(dec);
-    if (!ok) rgb_out.clear();
+    if (!ok) {
+        rgb_out.clear();
+    } else if (!icc_profile.empty()) {
+        apply_icc_profile_to_srgb(icc_profile.data(), icc_profile.size(),
+                                  rgb_out.data(), static_cast<size_t>(out_w) * out_h);
+    }
     return ok;
 }
 
@@ -2448,6 +2729,27 @@ ImageProbe probe_image(const std::string& path) {
             }
             return result;
         }
+        if (vp.kind == ContainerKind::MultiTiff) {
+            silence_libtiff_once();
+            TIFF* tif = TIFFOpen(vp.container_path.c_str(), "r");
+            if (tif && seek_tiff_logical_page(tif, vp.page)) {
+                uint32_t w = 0, h = 0;
+                uint16_t planar = PLANARCONFIG_CONTIG;
+                TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
+                TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+                TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
+                if (w > 0 && h > 0 && w <= 1000000 && h <= 1000000) {
+                    result.format = ImageFormat::TIFF;
+                    result.width = static_cast<int>(w);
+                    result.height = static_cast<int>(h);
+                    result.orientation = 1;
+                    result.supports_tiles = (planar == PLANARCONFIG_CONTIG);
+                }
+            }
+            if (tif) TIFFClose(tif);
+            if (!result) result.error = "Cannot identify TIFF page: " + path;
+            return result;
+        }
         std::vector<uint8_t> bytes;
         if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes) || bytes.empty()) {
             result.error = "Cannot extract embedded image: " + path;
@@ -2651,7 +2953,8 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     if (!result.source) { result.error = result.source.error; return result; }
     const auto& source = result.source;
     const auto vp = parse_virtual_image_path(path);
-    if (vp.is_virtual) {
+    const bool is_multi_tiff = vp.is_virtual && vp.kind == ContainerKind::MultiTiff;
+    if (vp.is_virtual && !is_multi_tiff) {
         if (vp.kind == ContainerKind::Djvu) {
             const uint64_t pixels = uint64_t(source.width) * source.height;
             const bool scaled = max_w > 0 && max_h > 0;
@@ -2841,7 +3144,11 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
         case ImageFormat::JPEG: ok = load_jpeg_scaled(path, tw, th, result.rgb, result.width, result.height); break;
         case ImageFormat::PNG: ok = load_png_file(path, tw, th, result.rgb, result.width, result.height, nullptr, nullptr, cancelled); break;
         case ImageFormat::WEBP: ok = load_webp_file(path, tw, th, result.rgb, result.width, result.height); break;
-        case ImageFormat::TIFF: ok = load_tiff_file(path, tw, th, result.rgb, result.width, result.height, nullptr, nullptr, cancelled); break;
+        case ImageFormat::TIFF:
+            ok = load_tiff_file(is_multi_tiff ? vp.container_path : path, tw, th,
+                                result.rgb, result.width, result.height, nullptr, nullptr, cancelled,
+                                is_multi_tiff ? vp.page : 1);
+            break;
 #ifdef PICEXPLORE_HAVE_OPENJPEG
         case ImageFormat::JP2:  ok = load_jp2_file(path, tw, th, result.rgb, result.width, result.height, cancelled); break;
 #endif

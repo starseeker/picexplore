@@ -619,6 +619,20 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
         }
     };
 
+    auto process_image_or_multitiff = [&](const std::string& p, bool is_explicit) -> bool {
+        if (!parse_virtual_image_path(p).is_virtual && is_tiff_file(p)) {
+            const int npages = count_tiff_pages(p);
+            if (npages > 1) {
+                for (int pg = 1; pg <= npages; ++pg) {
+                    if (stop_requested_) return false;
+                    if (!process_file(make_virtual_tiff_path(p, pg), is_explicit)) return false;
+                }
+                return true;
+            }
+        }
+        return process_file(p, is_explicit);
+    };
+
     size_t found = 0;
     if (has_explicit_files_) {
         for (const auto& raw_path : explicit_files_) {
@@ -626,7 +640,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
             const std::string path = normalize_path(raw_path);
             if (!is_cache_or_db_path(path, db_path_)) {
                 if (is_image_file(path)) {
-                    if (!process_file(path, true)) break;
+                    if (!process_image_or_multitiff(path, true)) break;
                 } else {
                     const ContainerKind ck = classify_container_file(path);
                     if (ck != ContainerKind::None) enqueue_container(path, ck, true);
@@ -710,7 +724,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                     }
                 } else if (is_reg) {
                     if (is_image_file(child)) {
-                        if (!process_file(child, false)) {
+                        if (!process_image_or_multitiff(child, false)) {
                             break;
                         }
                     } else {

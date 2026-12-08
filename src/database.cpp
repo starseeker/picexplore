@@ -1490,6 +1490,15 @@ int DatabaseManager::scan_directory_parallel(const std::string& directory, Timer
     auto push_path = [&](std::string path) {
         if (is_cache_or_db_path(path)) return;
         if (is_image_file(path)) {
+            if (!parse_virtual_image_path(path).is_virtual && is_tiff_file(path)) {
+                const int npages = count_tiff_pages(path);
+                if (npages > 1) {
+                    for (int pg = 1; pg <= npages; ++pg) {
+                        regular_files.push_back(make_virtual_tiff_path(path, pg));
+                    }
+                    return;
+                }
+            }
             regular_files.push_back(std::move(path));
             return;
         }
@@ -1794,6 +1803,9 @@ int DatabaseManager::garbage_collect(const std::string& tile_cache_dir,
                         FileStamp c_stamp;
                         if (!read_file_stamp(vp.container_path, c_stamp)) {
                             missing = true;
+                        } else if (vp.kind == ContainerKind::MultiTiff) {
+                            const int npages = count_tiff_pages(vp.container_path);
+                            missing = (vp.page < 1 || vp.page > npages);
                         } else if (vp.kind == ContainerKind::Djvu) {
                             CachedDjvuContainer cached;
                             if (tx.get_djvu_container(vp.container_path, cached) && cached.stamp == c_stamp) {

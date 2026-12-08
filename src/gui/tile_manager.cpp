@@ -335,9 +335,27 @@ bool stream_jpeg_to_pyramid(const std::string& path, int orientation, StreamingP
 
 bool stream_tiff_to_pyramid(const std::string& path, StreamingPyramidBuilder& builder,
                             const std::function<bool()>& keep_going,
-                            const std::function<void(int, int)>& on_stripe_progress) {
+                            const std::function<void(int, int)>& on_stripe_progress,
+                            int page_1based = 1) {
     TIFF* tif = TIFFOpen(path.c_str(), "r");
     if (!tif) return false;
+    if (page_1based > 1) {
+        int logical = 0, guard = 0;
+        bool found_pg = false;
+        do {
+            uint32_t subfiletype = 0;
+            TIFFGetFieldDefaulted(tif, TIFFTAG_SUBFILETYPE, &subfiletype);
+            if ((subfiletype & FILETYPE_REDUCEDIMAGE) == 0 || logical == 0) {
+                ++logical;
+                if (logical == page_1based) { found_pg = true; break; }
+            }
+            if (++guard > 10000) break;
+        } while (TIFFReadDirectory(tif));
+        if (!found_pg) {
+            TIFFClose(tif);
+            return false;
+        }
+    }
 
     uint32_t w = 0, h = 0;
     TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
@@ -1027,8 +1045,12 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
         }
     } else {
         std::string stream_path = req.path;
+        int tiff_page = 1;
         if (vp.is_virtual) {
-            if (!default_archive_image_provider().materialize_member_file(
+            if (vp.kind == ContainerKind::MultiTiff) {
+                stream_path = vp.container_path;
+                tiff_page = vp.page;
+            } else if (!default_archive_image_provider().materialize_member_file(
                     vp.container_path, vp.member_path, stream_path, &stop_) || stream_path.empty()) {
                 return false;
             }
@@ -1041,7 +1063,7 @@ bool TileManager::generate_tiles(const Request& req, const ImageProbe& probe, in
                 built = stream_jpeg_to_pyramid(stream_path, probe.orientation, builder, keep_going, on_progress, &stop_);
                 break;
             case ImageFormat::TIFF:
-                built = stream_tiff_to_pyramid(stream_path, builder, keep_going, on_progress);
+                built = stream_tiff_to_pyramid(stream_path, builder, keep_going, on_progress, tiff_page);
                 break;
             case ImageFormat::WEBP:
                 built = stream_webp_to_pyramid(stream_path, builder, keep_going, on_progress);

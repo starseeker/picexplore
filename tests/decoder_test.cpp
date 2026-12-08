@@ -1,7 +1,12 @@
 #include "platform.h"
 #include "utils.h"
 #include <tiffio.h>
+#include <png.h>
+#include <jpeglib.h>
 #include <webp/encode.h>
+#ifdef PICEXPLORE_HAVE_LCMS2
+#include <lcms2.h>
+#endif
 #ifdef PICEXPLORE_HAVE_OPENJPEG
 #include <openjpeg.h>
 #endif
@@ -716,6 +721,181 @@ int main() {
                                           svg_xml.size(), "svg", 400, 400);
         assert(sd_mem && sd_mem.width == 400 && sd_mem.height == 200);
     }
+    // Multi-page TIFF expansion + reduced-resolution IFD skipping + distinct page hashes
+    {
+        const std::string mtif_path = root + "/multi.tif";
+        TIFF* tif = TIFFOpen(mtif_path.c_str(), "w");
+        assert(tif != nullptr);
+        struct PageSpec { uint32_t w, h; uint8_t r, g, b; uint32_t subfiletype; };
+        const PageSpec pages[4] = {
+            {80, 40, 220, 20, 20, 0},
+            {20, 10, 128, 128, 128, FILETYPE_REDUCEDIMAGE}, // should be skipped as reduced-res pyramid
+            {60, 90, 20, 210, 20, 0},
+            {100, 50, 20, 20, 230, 0},
+        };
+        for (int p = 0; p < 4; ++p) {
+            TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, pages[p].w);
+            TIFFSetField(tif, TIFFTAG_IMAGELENGTH, pages[p].h);
+            TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
+            TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 8);
+            TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+            TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+            TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+            TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, pages[p].h);
+            if (pages[p].subfiletype != 0) {
+                TIFFSetField(tif, TIFFTAG_SUBFILETYPE, pages[p].subfiletype);
+            }
+            std::vector<uint8_t> row(pages[p].w * 3);
+            for (uint32_t x = 0; x < pages[p].w; ++x) {
+                row[x * 3 + 0] = pages[p].r;
+                row[x * 3 + 1] = pages[p].g;
+                row[x * 3 + 2] = pages[p].b;
+            }
+            for (uint32_t y = 0; y < pages[p].h; ++y) {
+                assert(TIFFWriteScanline(tif, row.data(), y, 0) >= 0);
+            }
+            assert(TIFFWriteDirectory(tif) == 1);
+        }
+        TIFFClose(tif);
+
+        assert(count_tiff_pages(mtif_path) == 3);
+        const std::string p1 = make_virtual_tiff_path(mtif_path, 1);
+        const std::string p2 = make_virtual_tiff_path(mtif_path, 2);
+        const std::string p3 = make_virtual_tiff_path(mtif_path, 3);
+        const auto vp2 = parse_virtual_image_path(p2);
+        assert(vp2.is_virtual && vp2.kind == ContainerKind::MultiTiff && vp2.page == 2 && vp2.container_path == mtif_path);
+
+        const auto pr1 = probe_image(p1), pr2 = probe_image(p2), pr3 = probe_image(p3);
+        assert(pr1 && pr1.format == ImageFormat::TIFF && pr1.width == 80 && pr1.height == 40);
+        assert(pr2 && pr2.format == ImageFormat::TIFF && pr2.width == 60 && pr2.height == 90);
+        assert(pr3 && pr3.format == ImageFormat::TIFF && pr3.width == 100 && pr3.height == 50);
+
+        const auto d1 = decode_image(p1);
+        const auto d2 = decode_image(p2);
+        const auto d3 = decode_image(p3, 50, 50);
+        assert(d1 && d1.width == 80 && d1.height == 40 && d1.rgb[0] == 220 && d1.rgb[1] == 20 && d1.rgb[2] == 20);
+        assert(d2 && d2.width == 60 && d2.height == 90 && d2.rgb[0] == 20 && d2.rgb[1] == 210 && d2.rgb[2] == 20);
+        assert(d3 && d3.width == 50 && d3.height == 25 && d3.rgb[0] == 20 && d3.rgb[1] == 20 && d3.rgb[2] == 230);
+
+        std::string h1, h2, h3;
+        assert(compute_file_hash(p1, h1) && compute_file_hash(p2, h2) && compute_file_hash(p3, h3));
+        assert(!h1.empty() && h1 != h2 && h2 != h3 && h1 != h3);
+    }
+#ifdef PICEXPLORE_HAVE_LCMS2
+    // ICC color management verification (custom R<->B swapped sRGB-primaries ICC profile in PNG, TIFF, JPEG)
+    {
+        cmsCIExyY d65 = {0.3127, 0.3290, 1.0};
+        // Swap Red (0.64, 0.33) and Blue (0.15, 0.06) primaries so pure Red input maps to pure Blue in sRGB
+        cmsCIExyYTRIPLE swapped_primaries = {
+            {0.1500, 0.0600, 1.0}, // R primary -> sRGB Blue
+            {0.3000, 0.6000, 1.0}, // G primary -> sRGB Green
+            {0.6400, 0.3300, 1.0}  // B primary -> sRGB Red
+        };
+        cmsToneCurve* gamma = cmsBuildGamma(nullptr, 2.2);
+        cmsToneCurve* curves[3] = {gamma, gamma, gamma};
+        cmsHPROFILE swapped = cmsCreateRGBProfile(&d65, &swapped_primaries, curves);
+        cmsFreeToneCurve(gamma);
+        assert(swapped != nullptr);
+
+        cmsUInt32Number icc_len = 0;
+        assert(cmsSaveProfileToMem(swapped, nullptr, &icc_len) && icc_len >= 128);
+        std::vector<uint8_t> icc_bytes(icc_len);
+        assert(cmsSaveProfileToMem(swapped, icc_bytes.data(), &icc_len));
+        cmsCloseProfile(swapped);
+
+        const int IW = 32, IH = 32;
+        std::vector<uint8_t> red_rgb(IW * IH * 3);
+        for (size_t i = 0; i < size_t(IW) * IH; ++i) {
+            red_rgb[i * 3 + 0] = 240;
+            red_rgb[i * 3 + 1] = 10;
+            red_rgb[i * 3 + 2] = 10;
+        }
+
+        // 1) PNG with iCCP
+        const std::string icc_png = root + "/icc_swapped.png";
+        {
+            FILE* fp = fopen(icc_png.c_str(), "wb");
+            assert(fp != nullptr);
+            png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+            png_infop info = png_create_info_struct(png);
+            assert(png && info);
+            png_init_io(png, fp);
+            png_set_IHDR(png, info, IW, IH, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+                         PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+            png_set_iCCP(png, info, "SwappedRB", PNG_COMPRESSION_TYPE_BASE,
+                         icc_bytes.data(), static_cast<png_uint_32>(icc_bytes.size()));
+            png_write_info(png, info);
+            for (int y = 0; y < IH; ++y) png_write_row(png, red_rgb.data() + size_t(y) * IW * 3);
+            png_write_end(png, nullptr);
+            png_destroy_write_struct(&png, &info);
+            fclose(fp);
+
+            auto d = decode_image(icc_png);
+            assert(d && d.width == IW && d.height == IH);
+            const size_t mid = (16 * IW + 16) * 3;
+            assert(d.rgb[mid + 2] > 180 && d.rgb[mid + 0] < 60);
+        }
+
+        // 2) TIFF with TIFFTAG_ICCPROFILE
+        const std::string icc_tif = root + "/icc_swapped.tif";
+        {
+            TIFF* tif = TIFFOpen(icc_tif.c_str(), "w");
+            assert(tif != nullptr);
+            TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, IW);
+            TIFFSetField(tif, TIFFTAG_IMAGELENGTH, IH);
+            TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
+            TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 8);
+            TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+            TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+            TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+            TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, IH);
+            TIFFSetField(tif, TIFFTAG_ICCPROFILE, static_cast<uint32_t>(icc_bytes.size()), icc_bytes.data());
+            for (int y = 0; y < IH; ++y) assert(TIFFWriteScanline(tif, red_rgb.data() + size_t(y) * IW * 3, y, 0) >= 0);
+            TIFFClose(tif);
+
+            auto d = decode_image(icc_tif);
+            assert(d && d.width == IW && d.height == IH);
+            const size_t mid = (16 * IW + 16) * 3;
+            assert(d.rgb[mid + 2] > 180 && d.rgb[mid + 0] < 60);
+        }
+
+        // 3) JPEG with APP2 ICC_PROFILE marker
+        const std::string icc_jpg = root + "/icc_swapped.jpg";
+        {
+            FILE* fp = fopen(icc_jpg.c_str(), "wb");
+            assert(fp != nullptr);
+            jpeg_compress_struct cinfo{};
+            jpeg_error_mgr jerr{};
+            cinfo.err = jpeg_std_error(&jerr);
+            jpeg_create_compress(&cinfo);
+            jpeg_stdio_dest(&cinfo, fp);
+            cinfo.image_width = IW;
+            cinfo.image_height = IH;
+            cinfo.input_components = 3;
+            cinfo.in_color_space = JCS_RGB;
+            jpeg_set_defaults(&cinfo);
+            jpeg_set_quality(&cinfo, 95, TRUE);
+            jpeg_start_compress(&cinfo, TRUE);
+            std::vector<uint8_t> marker(14 + icc_bytes.size());
+            std::memcpy(marker.data(), "ICC_PROFILE\0", 12);
+            marker[12] = 1; marker[13] = 1;
+            std::memcpy(marker.data() + 14, icc_bytes.data(), icc_bytes.size());
+            jpeg_write_marker(&cinfo, JPEG_APP0 + 2, marker.data(), static_cast<unsigned int>(marker.size()));
+            for (int y = 0; y < IH; ++y) {
+                JSAMPROW row = red_rgb.data() + size_t(y) * IW * 3;
+                jpeg_write_scanlines(&cinfo, &row, 1);
+            }
+            jpeg_finish_compress(&cinfo);
+            jpeg_destroy_compress(&cinfo);
+            fclose(fp);
+
+            auto d = decode_image(icc_jpg);
+            assert(d && d.width == IW && d.height == IH);
+            const size_t mid = (16 * IW + 16) * 3;
+            assert(d.rgb[mid + 2] > 180 && d.rgb[mid + 0] < 60);
+        }
+    }
+#endif
     moodycamel::ConcurrentQueue<UpdateEvent> queue;
     {
         FullResLoader loader(queue, 4);

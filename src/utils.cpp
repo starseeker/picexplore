@@ -267,7 +267,8 @@ bool read_and_hash_image_bytes(const std::string& filepath, std::vector<uint8_t>
 
     const auto vp = parse_virtual_image_path(filepath);
     if (vp.is_virtual) {
-        if (vp.kind == ContainerKind::Pdf || vp.kind == ContainerKind::Djvu) return false;
+        if (vp.kind == ContainerKind::Pdf || vp.kind == ContainerKind::Djvu ||
+            vp.kind == ContainerKind::MultiTiff) return false;
         if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes_out, cancelled) ||
             bytes_out.empty()) {
             bytes_out.clear();
@@ -327,6 +328,9 @@ bool compute_file_hash(const std::string& filepath, std::string& hash_out, const
         }
         if (vp.kind == ContainerKind::Djvu) {
             return default_djvu_image_provider().compute_page_hash(vp.container_path, vp.page, hash_out, cancelled);
+        }
+        if (vp.kind == ContainerKind::MultiTiff) {
+            return compute_tiff_page_hash(vp.container_path, vp.page, hash_out, cancelled);
         }
         std::vector<uint8_t> bytes;
         if (!default_archive_image_provider().extract_member(vp.container_path, vp.member_path, bytes, cancelled) ||

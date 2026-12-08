@@ -952,6 +952,22 @@ void MainWindow::open_in_external_editor(const std::string& command_str, const s
             default_leaf = is_pdf_mosaic_id(vp.obj_num)
                 ? ("p" + std::to_string(vp.page) + "_mosaic" + std::to_string(pdf_mosaic_group(vp.obj_num) + 1) + "." + ext)
                 : ("p" + std::to_string(vp.page) + "_obj" + std::to_string(vp.obj_num) + "." + ext);
+        } else if (vp.kind == ContainerKind::MultiTiff) {
+            std::vector<uint8_t> rgb;
+            int rw = 0, rh = 0;
+            if (!load_tiff_file(vp.container_path, 0, 0, rgb, rw, rh, nullptr, nullptr, nullptr, vp.page) ||
+                rw <= 0 || rh <= 0) {
+                fl_alert("Could not decode TIFF page %d from %s", vp.page, vp.container_path.c_str());
+                return;
+            }
+            auto png_cb = [](void* ctx, void* data, int size) {
+                auto* out = static_cast<std::vector<uint8_t>*>(ctx);
+                const auto* p = static_cast<const uint8_t*>(data);
+                out->insert(out->end(), p, p + size);
+            };
+            stbi_write_png_to_func(png_cb, &bytes, rw, rh, 3, rgb.data(), rw * 3);
+            ext = "png";
+            default_leaf = "p" + std::to_string(vp.page) + ".png";
         } else if (vp.kind == ContainerKind::Djvu) {
             std::vector<uint8_t> rgb;
             int rw = 0, rh = 0;
@@ -1029,6 +1045,24 @@ void MainWindow::extract_pdf_image_dialog(const std::string& virtual_path) {
             : ("_obj" + std::to_string(vp.obj_num));
         default_path = fs::path(vp.container_path).parent_path() /
             (stem + "_p" + std::to_string(vp.page) + tag + "." + ext);
+    } else if (vp.kind == ContainerKind::MultiTiff) {
+        std::vector<uint8_t> rgb;
+        int rw = 0, rh = 0;
+        if (!load_tiff_file(vp.container_path, 0, 0, rgb, rw, rh, nullptr, nullptr, nullptr, vp.page) ||
+            rw <= 0 || rh <= 0) {
+            fl_alert("Could not decode TIFF page %d from %s", vp.page, vp.container_path.c_str());
+            return;
+        }
+        auto png_cb = [](void* ctx, void* data, int size) {
+            auto* out = static_cast<std::vector<uint8_t>*>(ctx);
+            const auto* p = static_cast<const uint8_t*>(data);
+            out->insert(out->end(), p, p + size);
+        };
+        stbi_write_png_to_func(png_cb, &bytes, rw, rh, 3, rgb.data(), rw * 3);
+        ext = "png";
+        std::string stem = fs::path(vp.container_path).stem().string();
+        default_path = fs::path(vp.container_path).parent_path() /
+            (stem + "_p" + std::to_string(vp.page) + ".png");
     } else if (vp.kind == ContainerKind::Djvu) {
         std::vector<uint8_t> rgb;
         int rw = 0, rh = 0;
