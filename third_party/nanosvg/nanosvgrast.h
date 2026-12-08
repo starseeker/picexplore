@@ -83,6 +83,8 @@ void nsvgDeleteRasterizer(NSVGrasterizer*);
 #ifdef NANOSVGRAST_IMPLEMENTATION
 
 #include <math.h>
+#include <float.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -90,6 +92,12 @@ void nsvgDeleteRasterizer(NSVGrasterizer*);
 #define NSVG__FIXSHIFT		10
 #define NSVG__FIX			(1 << NSVG__FIXSHIFT)
 #define NSVG__FIXMASK		(NSVG__FIX-1)
+#define NSVG__MAX_CURVE_DIVS	1024
+#define NSVG__MAX_DASH_SEGMENTS	100000
+#define NSVG__MAX_DASH_ITERS	16384
+#define NSVG__MAX_EDGES		2000000
+#define NSVG__FIX_CLAMP		268435456
+#define NSVG__FIX_STEP_CLAMP	536870912
 #define NSVG__MEMPAGE_SIZE	1024
 
 typedef struct NSVGedge {
@@ -294,14 +302,18 @@ static void nsvg__duplicatePoints(NSVGrasterizer* r)
 	r->npoints2 = r->npoints;
 }
 
+static int nsvg__rastIsFiniteFloat(float x) { return x <= FLT_MAX && x >= -FLT_MAX; }
+static int nsvg__rastIsFiniteDouble(double x) { return x <= DBL_MAX && x >= -DBL_MAX; }
+
 static void nsvg__addEdge(NSVGrasterizer* r, float x0, float y0, float x1, float y1)
 {
 	NSVGedge* e;
 
 	// Reject non-finite coordinates and skip horizontal edges
-	if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || y0 == y1)
+	if (!nsvg__rastIsFiniteFloat(x0) || !nsvg__rastIsFiniteFloat(y0) ||
+		!nsvg__rastIsFiniteFloat(x1) || !nsvg__rastIsFiniteFloat(y1) || y0 == y1)
 		return;
-	if (r->nedges >= 2000000)
+	if (r->nedges >= NSVG__MAX_EDGES)
 		return;
 
 	if (r->nedges+1 > r->cedges) {
@@ -342,7 +354,14 @@ static float nsvg__normalize(float *x, float* y)
 }
 
 static float nsvg__absf(float x) { return x < 0 ? -x : x; }
-static float nsvg__roundf(float x) { return (x >= 0) ? floorf(x + 0.5) : ceilf(x - 0.5); }
+static double nsvg__round(double x) { return (x >= 0.0) ? floor(x + 0.5) : ceil(x - 0.5); }
+
+static int nsvg__saturatingAdd(int a, int b)
+{
+	if (b > 0 && a > INT_MAX - b) return INT_MAX;
+	if (b < 0 && a < INT_MIN - b) return INT_MIN;
+	return a + b;
+}
 
 static void nsvg__flattenCubicBez(NSVGrasterizer* r,
 								  float x1, float y1, float x2, float y2,
@@ -568,7 +587,7 @@ static void nsvg__roundJoin(NSVGrasterizer* r, NSVGpoint* left, NSVGpoint* right
 	float da = a1 - a0;
 	float lx, ly, rx, ry;
 
-	if (!isfinite(da)) return;
+	if (!nsvg__rastIsFiniteFloat(da)) return;
 	if (da < -NSVG_PI) da += NSVG_PI*2;
 	if (da > NSVG_PI) da -= NSVG_PI*2;
 
@@ -616,17 +635,57 @@ static int nsvg__curveDivs(float r, float arc, float tol)
 {
 	// CVE-2026-88367: Guard against huge/non-finite radius or tiny da causing int overflow / DoS.
 	double ratio, da, divs;
-	if (!isfinite(r) || !isfinite(arc) || !isfinite(tol) || r <= 0.0f || arc <= 0.0f || tol <= 0.0f)
+	if (!nsvg__rastIsFiniteFloat(r) || !nsvg__rastIsFiniteFloat(arc) || !nsvg__rastIsFiniteFloat(tol) ||
+		r <= 0.0f || arc <= 0.0f || tol <= 0.0f)
 		return 2;
 	ratio = (double)r / ((double)r + (double)tol);
-	if (ratio >= 1.0) return 1024;
+	if (ratio >= 1.0) return NSVG__MAX_CURVE_DIVS;
 	if (ratio < -1.0) ratio = -1.0;
 	da = acos(ratio) * 2.0;
-	if (!isfinite(da) || da <= 1e-6) return 1024;
+	if (!nsvg__rastIsFiniteDouble(da) || da <= 1e-6) return NSVG__MAX_CURVE_DIVS;
 	divs = ceil((double)arc / da);
-	if (!isfinite(divs) || divs < 2.0) return 2;
-	if (divs > 1024.0) return 1024;
+	if (!nsvg__rastIsFiniteDouble(divs) || divs < 2.0) return 2;
+	if (divs > (double)NSVG__MAX_CURVE_DIVS) return NSVG__MAX_CURVE_DIVS;
 	return (int)divs;
+}
+
+static int nsvg__dashPatternIsBounded(NSVGrasterizer* r, NSVGshape* shape, float scale, int closed)
+{
+	float allDashLen = 0.0f;
+	float dashLength = 0.0f;
+	float pathLength = 0.0f;
+	float segmentCount;
+	int i;
+
+	if (!nsvg__rastIsFiniteFloat(scale) || scale <= 0.0f)
+		return 0;
+	for (i = 0; i < shape->strokeDashCount; i++) {
+		float d = shape->strokeDashArray[i];
+		if (!nsvg__rastIsFiniteFloat(d) || d < 0.0f)
+			return 0;
+		allDashLen += d;
+	}
+	if (shape->strokeDashCount & 1)
+		allDashLen *= 2.0f;
+	if (!nsvg__rastIsFiniteFloat(allDashLen) || allDashLen <= 1e-6f)
+		return 0;
+	dashLength = allDashLen * scale;
+	if (!nsvg__rastIsFiniteFloat(dashLength) || dashLength <= 0.0f)
+		return 0;
+	for (i = 1; i < r->npoints; i++) {
+		float dx = r->points[i].x - r->points[i-1].x;
+		float dy = r->points[i].y - r->points[i-1].y;
+		pathLength += sqrtf(dx*dx + dy*dy);
+	}
+	if (closed) {
+		float dx = r->points[0].x - r->points[r->npoints-1].x;
+		float dy = r->points[0].y - r->points[r->npoints-1].y;
+		pathLength += sqrtf(dx*dx + dy*dy);
+	}
+	if (!nsvg__rastIsFiniteFloat(pathLength))
+		return 0;
+	segmentCount = pathLength / dashLength * (float)shape->strokeDashCount;
+	return nsvg__rastIsFiniteFloat(segmentCount) && segmentCount <= (float)NSVG__MAX_DASH_SEGMENTS;
 }
 
 static void nsvg__expandStroke(NSVGrasterizer* r, NSVGpoint* points, int npoints, int closed, int lineJoin, int lineCap, float lineWidth)
@@ -636,7 +695,7 @@ static void nsvg__expandStroke(NSVGrasterizer* r, NSVGpoint* points, int npoints
 	NSVGpoint* p0, *p1;
 	int j, s, e;
 
-	if (npoints < 2 || !isfinite(lineWidth) || lineWidth <= 0.0f)
+	if (npoints < 2 || !nsvg__rastIsFiniteFloat(lineWidth) || lineWidth <= 0.0f)
 		return;
 	ncap = nsvg__curveDivs(lineWidth*0.5f, NSVG_PI, r->tessTol);	// Calculate divisions per half circle.
 
@@ -795,26 +854,12 @@ static void nsvg__flattenShapeStroke(NSVGrasterizer* r, NSVGshape* shape, float 
 			closed = 1;
 		}
 
-		if (shape->strokeDashCount > 0) {
+		if (shape->strokeDashCount > 0 && nsvg__dashPatternIsBounded(r, shape, scale, closed)) {
 			int idash = 0, dashState = 1;
 			float totalDist = 0, dashLen, allDashLen, dashOffset;
 			NSVGpoint cur;
 			int dashGuard = 0;
 			int dashIters = 0;
-			const int maxDashIters = 16384;
-
-			// Figure out dash offset first; fall back to solid stroke if degenerate.
-			allDashLen = 0;
-			for (j = 0; j < shape->strokeDashCount; j++)
-				allDashLen += shape->strokeDashArray[j];
-			if (shape->strokeDashCount & 1)
-				allDashLen *= 2.0f;
-
-			if (!isfinite(allDashLen) || allDashLen <= 1e-6f || !isfinite(scale) || scale <= 0.0f) {
-				nsvg__prepareStroke(r, miterLimit, lineJoin);
-				nsvg__expandStroke(r, r->points, r->npoints, closed, lineJoin, lineCap, lineWidth);
-				continue;
-			}
 
 			if (closed)
 				nsvg__appendPathPoint(r, r->points[0]);
@@ -827,9 +872,15 @@ static void nsvg__flattenShapeStroke(NSVGrasterizer* r, NSVGshape* shape, float 
 			cur = r->points2[0];
 			nsvg__appendPathPoint(r, cur);
 
+			// Figure out dash offset.
+			allDashLen = 0;
+			for (j = 0; j < shape->strokeDashCount; j++)
+				allDashLen += shape->strokeDashArray[j];
+			if (shape->strokeDashCount & 1)
+				allDashLen *= 2.0f;
 			// Find location inside pattern
 			dashOffset = fmodf(shape->strokeDashOffset, allDashLen);
-			if (!isfinite(dashOffset)) dashOffset = 0.0f;
+			if (!nsvg__rastIsFiniteFloat(dashOffset)) dashOffset = 0.0f;
 			if (dashOffset < 0.0f)
 				dashOffset += allDashLen;
 
@@ -838,20 +889,20 @@ static void nsvg__flattenShapeStroke(NSVGrasterizer* r, NSVGshape* shape, float 
 				idash = (idash + 1) % shape->strokeDashCount;
 			}
 			dashLen = (shape->strokeDashArray[idash] - dashOffset) * scale;
-			if (!isfinite(dashLen) || dashLen < 0.0f) dashLen = 0.0f;
+			if (!nsvg__rastIsFiniteFloat(dashLen) || dashLen < 0.0f) dashLen = 0.0f;
 
 			for (j = 1; j < r->npoints2; ) {
 				float dx = r->points2[j].x - cur.x;
 				float dy = r->points2[j].y - cur.y;
 				float dist = sqrtf(dx*dx + dy*dy);
 
-				if (!isfinite(dist) || dist <= 0.0f) {
+				if (!nsvg__rastIsFiniteFloat(dist) || dist <= 0.0f) {
 					cur = r->points2[j];
 					j++;
 					continue;
 				}
 				// #290: Guard against CPU exhaustion DoS on huge coordinates / tiny dash periods.
-				if (dashIters >= maxDashIters || dist > allDashLen * scale * 2048.0f) {
+				if (dashIters >= NSVG__MAX_DASH_ITERS || dist > allDashLen * scale * 2048.0f) {
 					cur = r->points2[j];
 					nsvg__appendPathPoint(r, cur);
 					totalDist = 0.0f;
@@ -876,7 +927,7 @@ static void nsvg__flattenShapeStroke(NSVGrasterizer* r, NSVGshape* shape, float 
 					dashState = !dashState;
 					idash = (idash+1) % shape->strokeDashCount;
 					dashLen = shape->strokeDashArray[idash] * scale;
-					if (!isfinite(dashLen) || dashLen < 0.0f) dashLen = 0.0f;
+					if (!nsvg__rastIsFiniteFloat(dashLen) || dashLen < 0.0f) dashLen = 0.0f;
 					// Restart
 					cur.x = x;
 					cur.y = y;
@@ -918,25 +969,26 @@ static NSVGactiveEdge* nsvg__addActive(NSVGrasterizer* r, NSVGedge* e, float sta
 {
 	NSVGactiveEdge* z;
 	double dy, dxdy, fdx, fx;
-	const double kMaxFix = 268435456.0; // 2^28: safe well inside 32-bit int even after scanline stepping
+	const double kMaxFix = (double)NSVG__FIX_CLAMP;
 
-	if (!isfinite(e->x0) || !isfinite(e->y0) || !isfinite(e->x1) || !isfinite(e->y1))
+	if (!nsvg__rastIsFiniteFloat(e->x0) || !nsvg__rastIsFiniteFloat(e->y0) ||
+		!nsvg__rastIsFiniteFloat(e->x1) || !nsvg__rastIsFiniteFloat(e->y1))
 		return NULL;
 	dy = (double)e->y1 - (double)e->y0;
 	if (!(dy > 0.0))
 		return NULL;
 	dxdy = ((double)e->x1 - (double)e->x0) / dy;
-	if (!isfinite(dxdy))
+	if (!nsvg__rastIsFiniteDouble(dxdy))
 		return NULL;
 
 	// CVE-2026-88368 (#292): Clamp fixed-point edge coordinates/slopes before int conversion.
 	fdx = (double)NSVG__FIX * dxdy;
-	if (!isfinite(fdx)) return NULL;
+	if (!nsvg__rastIsFiniteDouble(fdx)) return NULL;
 	if (fdx < -kMaxFix) fdx = -kMaxFix;
 	if (fdx > kMaxFix) fdx = kMaxFix;
 
 	fx = (double)NSVG__FIX * ((double)e->x0 + dxdy * ((double)startPoint - (double)e->y0));
-	if (!isfinite(fx)) return NULL;
+	if (!nsvg__rastIsFiniteDouble(fx)) return NULL;
 	if (fx < -kMaxFix) fx = -kMaxFix;
 	if (fx > kMaxFix) fx = kMaxFix;
 
@@ -951,10 +1003,10 @@ static NSVGactiveEdge* nsvg__addActive(NSVGrasterizer* r, NSVGedge* e, float sta
 	}
 
 	if (fdx < 0.0)
-		z->dx = -(int)floor(-fdx + 0.5);
+		z->dx = -(int)nsvg__round(-fdx);
 	else
-		z->dx = (int)floor(fdx + 0.5);
-	z->x = (fx >= 0.0) ? (int)floor(fx + 0.5) : (int)ceil(fx - 0.5);
+		z->dx = (int)nsvg__round(fdx);
+	z->x = (int)nsvg__round(fx);
 	z->ey = e->y1;
 	z->next = 0;
 	z->dir = e->dir;
@@ -1225,10 +1277,10 @@ static void nsvg__rasterizeSortedEdges(NSVGrasterizer *r, float tx, float ty, fl
 //					NSVG__assert(z->valid);
 					nsvg__freeActive(r, z);
 				} else {
-					long long nx = (long long)z->x + (long long)z->dx;
-					if (nx < -536870912LL) nx = -536870912LL;
-					if (nx > 536870912LL) nx = 536870912LL;
-					z->x = (int)nx; // advance to position for current scanline without signed overflow
+					int nx = nsvg__saturatingAdd(z->x, z->dx);
+					if (nx < -NSVG__FIX_STEP_CLAMP) nx = -NSVG__FIX_STEP_CLAMP;
+					if (nx > NSVG__FIX_STEP_CLAMP) nx = NSVG__FIX_STEP_CLAMP;
+					z->x = nx; // advance to position for current scanline without signed overflow
 					step = &((*step)->next); // advance through list
 				}
 			}
@@ -1478,8 +1530,9 @@ void nsvgRasterize(NSVGrasterizer* r,
     int j;
     unsigned char paintOrder;
 
-	if (!r || !image || !dst || w <= 0 || h <= 0 || stride < w * 4 ||
-		!isfinite(scale) || scale <= 0.0f || !isfinite(tx) || !isfinite(ty))
+	if (!r || !image || !dst || w <= 0 || h <= 0 || w > INT_MAX / 4 || stride < w * 4 ||
+		!nsvg__rastIsFiniteFloat(scale) || scale <= 0.0f ||
+		!nsvg__rastIsFiniteFloat(tx) || !nsvg__rastIsFiniteFloat(ty))
 		return;
 
 	r->bitmap = dst;
