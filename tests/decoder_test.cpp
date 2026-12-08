@@ -18,6 +18,7 @@
 #include "gui/thumbnail_pipeline.h"
 #include "stb_image_write.h"
 #include <cassert>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <unistd.h>
@@ -549,6 +550,172 @@ int main() {
         heif_context_free(ctx);
     }
 #endif
+    // Camera RAW embedded JPEG preview extraction (.dng TIFF/SubIFD, .raf Fuji, .cr3 Canon ISO BMFF)
+    {
+        auto wr_le16 = [](std::vector<uint8_t>& v, size_t off, uint16_t x) {
+            v[off] = uint8_t(x & 0xFF);
+            v[off + 1] = uint8_t((x >> 8) & 0xFF);
+        };
+        auto wr_le32 = [](std::vector<uint8_t>& v, size_t off, uint32_t x) {
+            v[off] = uint8_t(x & 0xFF);
+            v[off + 1] = uint8_t((x >> 8) & 0xFF);
+            v[off + 2] = uint8_t((x >> 16) & 0xFF);
+            v[off + 3] = uint8_t((x >> 24) & 0xFF);
+        };
+        auto wr_be32 = [](std::vector<uint8_t>& v, size_t off, uint32_t x) {
+            v[off] = uint8_t((x >> 24) & 0xFF);
+            v[off + 1] = uint8_t((x >> 16) & 0xFF);
+            v[off + 2] = uint8_t((x >> 8) & 0xFF);
+            v[off + 3] = uint8_t(x & 0xFF);
+        };
+
+        // Small green 16x16 thumbnail JPEG + larger red/blue 80x40 preview JPEG
+        std::vector<uint8_t> small_rgb(16 * 16 * 3, 0);
+        for (size_t i = 0; i < 16 * 16; ++i) small_rgb[i * 3 + 1] = 220;
+        auto small_jpg = encode_jpeg(small_rgb.data(), 16, 16, 85);
+
+        std::vector<uint8_t> big_rgb(80 * 40 * 3, 0);
+        for (int y = 0; y < 40; ++y) {
+            for (int x = 0; x < 80; ++x) {
+                big_rgb[(y * 80 + x) * 3 + 0] = (x < 40) ? 230 : 20;
+                big_rgb[(y * 80 + x) * 3 + 1] = 30;
+                big_rgb[(y * 80 + x) * 3 + 2] = (x < 40) ? 20 : 230;
+            }
+        }
+        auto big_jpg = encode_jpeg(big_rgb.data(), 80, 40, 92);
+        assert(big_jpg.size() > small_jpg.size());
+
+        // 1) Synthetic TIFF/IFD .dng with IFD0 (Orientation=6, small thumbnail, SubIFDs -> sub_ifd with big preview)
+        const std::string dng_path = root + "/sample.dng";
+        {
+            const uint32_t ifd0_off = 8;
+            // IFD0: 4 entries (Orientation, JPEGInterchangeFormat, JPEGInterchangeFormatLength, SubIFDs) = 2 + 48 + 4 = 54 bytes
+            const uint32_t sub_off = ifd0_off + 54;
+            // SubIFD: 2 entries (StripOffsets, StripByteCounts) = 2 + 24 + 4 = 30 bytes
+            const uint32_t small_off = sub_off + 30;
+            const uint32_t big_off = small_off + static_cast<uint32_t>(small_jpg.size());
+            std::vector<uint8_t> dng(big_off + big_jpg.size(), 0);
+            dng[0] = 'I'; dng[1] = 'I'; wr_le16(dng, 2, 42); wr_le32(dng, 4, ifd0_off);
+            wr_le16(dng, ifd0_off, 4);
+            // Entry 0: Orientation (0x0112), SHORT (3), count 1, val 6 (90 CW)
+            size_t e = ifd0_off + 2;
+            wr_le16(dng, e, 0x0112); wr_le16(dng, e + 2, 3); wr_le32(dng, e + 4, 1); wr_le16(dng, e + 8, 6);
+            // Entry 1: SubIFDs (0x014A), LONG (4), count 1, val sub_off
+            e += 12;
+            wr_le16(dng, e, 0x014A); wr_le16(dng, e + 2, 4); wr_le32(dng, e + 4, 1); wr_le32(dng, e + 8, sub_off);
+            // Entry 2: JPEGInterchangeFormat (0x0201), LONG (4), count 1, val small_off
+            e += 12;
+            wr_le16(dng, e, 0x0201); wr_le16(dng, e + 2, 4); wr_le32(dng, e + 4, 1); wr_le32(dng, e + 8, small_off);
+            // Entry 3: JPEGInterchangeFormatLength (0x0202), LONG (4), count 1, val small_jpg.size()
+            e += 12;
+            wr_le16(dng, e, 0x0202); wr_le16(dng, e + 2, 4); wr_le32(dng, e + 4, 1);
+            wr_le32(dng, e + 8, static_cast<uint32_t>(small_jpg.size()));
+
+            wr_le16(dng, sub_off, 2);
+            size_t se = sub_off + 2;
+            wr_le16(dng, se, 0x0111); wr_le16(dng, se + 2, 4); wr_le32(dng, se + 4, 1); wr_le32(dng, se + 8, big_off);
+            se += 12;
+            wr_le16(dng, se, 0x0117); wr_le16(dng, se + 2, 4); wr_le32(dng, se + 4, 1);
+            wr_le32(dng, se + 8, static_cast<uint32_t>(big_jpg.size()));
+
+            std::copy(small_jpg.begin(), small_jpg.end(), dng.begin() + small_off);
+            std::copy(big_jpg.begin(), big_jpg.end(), dng.begin() + big_off);
+
+            write(dng_path, dng);
+            assert(is_image_file(dng_path));
+
+            const auto dp = probe_image(dng_path);
+            assert(dp && dp.format == ImageFormat::RAW && dp.orientation == 6 && dp.width == 40 && dp.height == 80);
+            auto dd = decode_image(dng_path);
+            assert(dd && dd.width == 40 && dd.height == 80);
+            // After 90 CW rotation, left red half becomes top red half
+            assert(dd.rgb[(10 * 40 + 20) * 3 + 0] > 180);
+            assert(dd.rgb[(70 * 40 + 20) * 3 + 2] > 180);
+
+            auto dmd = decode_image_memory(dng.data(), dng.size(), "dng", 40, 40);
+            assert(dmd && dmd.width == 20 && dmd.height == 40);
+        }
+
+        // 2) Synthetic Fujifilm .raf
+        const std::string raf_path = root + "/sample.raf";
+        {
+            const uint32_t jpg_off = 0xA0;
+            std::vector<uint8_t> raf(jpg_off + big_jpg.size(), 0);
+            std::memcpy(raf.data(), "FUJIFILMCCD-RAW ", 16);
+            wr_be32(raf, 0x54, jpg_off);
+            wr_be32(raf, 0x58, static_cast<uint32_t>(big_jpg.size()));
+            std::copy(big_jpg.begin(), big_jpg.end(), raf.begin() + jpg_off);
+
+            write(raf_path, raf);
+            assert(is_image_file(raf_path));
+
+            const auto rp = probe_image(raf_path);
+            assert(rp && rp.format == ImageFormat::RAW && rp.width == 80 && rp.height == 40);
+            auto rd = decode_image(raf_path);
+            assert(rd && rd.width == 80 && rd.height == 40);
+            assert(rd.rgb[(20 * 80 + 10) * 3 + 0] > 180);
+            assert(rd.rgb[(20 * 80 + 70) * 3 + 2] > 180);
+        }
+
+        // 3) Synthetic Canon .cr3 (ftyp crx  + moov -> uuid(Canon) -> PRVW)
+        const std::string cr3_path = root + "/sample.cr3";
+        {
+            const uint8_t canon_uuid[16] = {
+                0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0,
+                0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48
+            };
+            // PRVW box: 8 hdr + 16 PRVW meta (incl 4-byte jpeg size) + big_jpg
+            const uint32_t prvw_sz = 8 + 16 + static_cast<uint32_t>(big_jpg.size());
+            const uint32_t uuid_sz = 8 + 16 + prvw_sz;
+            const uint32_t moov_sz = 8 + uuid_sz;
+            const uint32_t ftyp_sz = 16;
+            std::vector<uint8_t> cr3(ftyp_sz + moov_sz, 0);
+            size_t p = 0;
+            wr_be32(cr3, p, ftyp_sz); std::memcpy(cr3.data() + p + 4, "ftypcrx ", 8); p += ftyp_sz;
+            wr_be32(cr3, p, moov_sz); std::memcpy(cr3.data() + p + 4, "moov", 4); p += 8;
+            wr_be32(cr3, p, uuid_sz); std::memcpy(cr3.data() + p + 4, "uuid", 4);
+            std::memcpy(cr3.data() + p + 8, canon_uuid, 16); p += 24;
+            wr_be32(cr3, p, prvw_sz); std::memcpy(cr3.data() + p + 4, "PRVW", 4);
+            wr_be32(cr3, p + 8 + 12, static_cast<uint32_t>(big_jpg.size()));
+            std::copy(big_jpg.begin(), big_jpg.end(), cr3.begin() + static_cast<std::ptrdiff_t>(p + 24));
+
+            write(cr3_path, cr3);
+            assert(is_image_file(cr3_path));
+
+            const auto cp = probe_image(cr3_path);
+            assert(cp && cp.format == ImageFormat::RAW && cp.width == 80 && cp.height == 40);
+            auto cd = decode_image(cr3_path, 40, 40);
+            assert(cd && cd.width == 40 && cd.height == 20);
+        }
+    }
+    // SVG vector probing and rasterization via NanoSVG
+    {
+        const std::string svg_path = root + "/vector.svg";
+        const std::string svg_xml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\">\n"
+            "  <rect x=\"0\" y=\"0\" width=\"100\" height=\"100\" fill=\"#e61919\"/>\n"
+            "  <rect x=\"100\" y=\"0\" width=\"100\" height=\"100\" fill=\"#193ce6\"/>\n"
+            "</svg>\n";
+        {
+            std::ofstream out(svg_path, std::ios::binary);
+            out << svg_xml;
+        }
+        assert(is_image_file(svg_path));
+        const auto sp = probe_image(svg_path);
+        assert(sp && sp.format == ImageFormat::SVG && sp.width == 200 && sp.height == 100);
+        auto sd = decode_image(svg_path);
+        assert(sd && sd.width == 200 && sd.height == 100);
+        assert(sd.rgb[(50 * 200 + 30) * 3 + 0] > 200 && sd.rgb[(50 * 200 + 30) * 3 + 2] < 50);
+        assert(sd.rgb[(50 * 200 + 170) * 3 + 2] > 200 && sd.rgb[(50 * 200 + 170) * 3 + 0] < 50);
+
+        auto sd_small = decode_image(svg_path, 100, 100);
+        assert(sd_small && sd_small.width == 100 && sd_small.height == 50);
+
+        auto sd_mem = decode_image_memory(reinterpret_cast<const uint8_t*>(svg_xml.data()),
+                                          svg_xml.size(), "svg", 400, 400);
+        assert(sd_mem && sd_mem.width == 400 && sd_mem.height == 200);
+    }
     moodycamel::ConcurrentQueue<UpdateEvent> queue;
     {
         FullResLoader loader(queue, 4);

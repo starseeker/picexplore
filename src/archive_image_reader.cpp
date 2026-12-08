@@ -67,7 +67,12 @@ bool is_supported_member_image_ext(const std::string& lower_ext) {
            lower_ext == "gif" || lower_ext == "ppm" ||
            lower_ext == "pgm" || lower_ext == "pnm" ||
            lower_ext == "psd" || lower_ext == "hdr" ||
-           lower_ext == "djvu" || lower_ext == "djv"
+           lower_ext == "djvu" || lower_ext == "djv" ||
+           lower_ext == "svg" ||
+           lower_ext == "dng" || lower_ext == "cr2" || lower_ext == "cr3" ||
+           lower_ext == "nef" || lower_ext == "arw" || lower_ext == "orf" ||
+           lower_ext == "rw2" || lower_ext == "pef" || lower_ext == "srw" ||
+           lower_ext == "raf"
 #ifdef PICEXPLORE_HAVE_OPENJPEG
            || lower_ext == "jp2" || lower_ext == "j2k" ||
            lower_ext == "j2c" || lower_ext == "jpx"

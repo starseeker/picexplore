@@ -56,7 +56,11 @@ bool is_raster_image_ext_lower(std::string_view ext) {
     return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "bmp" ||
            ext == "tga" || ext == "webp" || ext == "tif" || ext == "tiff" ||
            ext == "gif" || ext == "ppm" || ext == "pgm" || ext == "pnm" ||
-           ext == "psd" || ext == "hdr" || ext == "djvu" || ext == "djv"
+           ext == "psd" || ext == "hdr" || ext == "djvu" || ext == "djv" ||
+           ext == "svg" ||
+           ext == "dng" || ext == "cr2" || ext == "cr3" || ext == "nef" ||
+           ext == "arw" || ext == "orf" || ext == "rw2" || ext == "pef" ||
+           ext == "srw" || ext == "raf"
 #ifdef PICEXPLORE_HAVE_OPENJPEG
            || ext == "jp2" || ext == "j2k" || ext == "j2c" || ext == "jpx"
 #endif
@@ -366,7 +370,10 @@ bool is_image_file(const std::string& filepath) {
     return (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" ||
             ext == ".tga" || ext == ".webp" || ext == ".tif" || ext == ".tiff" ||
             ext == ".gif" || ext == ".ppm" || ext == ".pgm" || ext == ".pnm" ||
-            ext == ".psd" || ext == ".hdr"
+            ext == ".psd" || ext == ".hdr" || ext == ".svg" ||
+            ext == ".dng" || ext == ".cr2" || ext == ".cr3" || ext == ".nef" ||
+            ext == ".arw" || ext == ".orf" || ext == ".rw2" || ext == ".pef" ||
+            ext == ".srw" || ext == ".raf"
 #ifdef PICEXPLORE_HAVE_OPENJPEG
             || ext == ".jp2" || ext == ".j2k" || ext == ".j2c" || ext == ".jpx"
 #endif

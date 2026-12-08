@@ -28,7 +28,10 @@
 #include "djvu_image_reader.h"
 #include "djvu_document.h"
 #include "pdf_image_provider.h"
+#include "raw_preview.h"
 #include "work_budget.h"
+#include "nanosvg/nanosvg.h"
+#include "nanosvg/nanosvgrast.h"
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -1904,19 +1907,258 @@ static bool load_heif_memory(const uint8_t* data, size_t size, std::vector<uint8
 }
 #endif
 
+static std::string lower_ext_no_dot(std::string_view s) {
+    if (s.empty()) return {};
+    size_t slash = s.find_last_of("/\\");
+    std::string_view tail = (slash == std::string_view::npos) ? s : s.substr(slash + 1);
+    size_t dot = tail.find_last_of('.');
+    std::string_view ext = (dot == std::string_view::npos) ? tail : tail.substr(dot + 1);
+    std::string out;
+    out.reserve(ext.size());
+    for (char c : ext) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return out;
+}
+
+static bool has_unique_raw_magic(const uint8_t* data, size_t size) {
+    if (size >= 16 && std::memcmp(data, "FUJIFILMCCD-RAW ", 16) == 0) return true;
+    if (size >= 12 && std::memcmp(data + 4, "ftyp", 4) == 0 && std::memcmp(data + 8, "crx ", 4) == 0) return true;
+    if (size >= 4 && data[0] == 'I' && data[1] == 'I' &&
+        ((data[2] == 0x55 && data[3] == 0x00) ||
+         (data[2] == 'R' && (data[3] == 'O' || data[3] == 'S')))) return true;
+    return false;
+}
+
+static bool probe_raw_jpeg_bytes(const uint8_t* jpg, size_t jlen, int raw_orient, ImageProbe& out) {
+    int w = 0, h = 0;
+    if (!parse_jpeg_sof_dimensions(jpg, jlen, w, h)) {
+        int ch = 0;
+        if (jlen <= static_cast<size_t>(INT_MAX)) {
+            stbi_info_from_memory(jpg, static_cast<int>(jlen), &w, &h, &ch);
+        }
+    }
+    if (w <= 0 || h <= 0) return false;
+    out.format = ImageFormat::RAW;
+    out.width = w;
+    out.height = h;
+    int orient = raw_orient;
+    if (orient <= 1) {
+        TinyEXIF::EXIFInfo exif(jpg, static_cast<unsigned>(std::min<size_t>(jlen, 256 * 1024)));
+        if (exif.Orientation >= 1 && exif.Orientation <= 8) orient = exif.Orientation;
+    }
+    out.orientation = (orient >= 1 && orient <= 8) ? orient : 1;
+    return true;
+}
+
+static bool probe_raw_file(const std::string& path, ImageProbe& out) {
+    RawPreviewSlice slice;
+    if (!locate_raw_jpeg_preview_file(path, slice)) return false;
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    const size_t head_len = static_cast<size_t>(std::min<uint64_t>(slice.length, 65536ULL));
+    std::vector<uint8_t> head(head_len);
+    bool ok = (std::fseek(fp, static_cast<long>(slice.offset), SEEK_SET) == 0 &&
+               std::fread(head.data(), 1, head_len, fp) == head_len);
+    if (ok && probe_raw_jpeg_bytes(head.data(), head.size(), slice.orientation, out)) {
+        std::fclose(fp);
+        return true;
+    }
+    if (ok && slice.length > head_len && slice.length <= 64ULL * 1024 * 1024) {
+        std::vector<uint8_t> full(static_cast<size_t>(slice.length));
+        if (std::fseek(fp, static_cast<long>(slice.offset), SEEK_SET) == 0 &&
+            std::fread(full.data(), 1, full.size(), fp) == full.size()) {
+            ok = probe_raw_jpeg_bytes(full.data(), full.size(), slice.orientation, out);
+            std::fclose(fp);
+            return ok;
+        }
+    }
+    std::fclose(fp);
+    return false;
+}
+
+static bool load_raw_file(const std::string& path, int target_w, int target_h,
+                          std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    std::vector<uint8_t> jpg;
+    int orient = 1;
+    if (!extract_raw_jpeg_preview_file(path, jpg, orient) || jpg.empty()) return false;
+    return load_jpeg_memory_scaled(jpg.data(), jpg.size(), target_w, target_h, rgb_out, out_w, out_h);
+}
+
+static bool load_raw_memory(const uint8_t* data, size_t size, int target_w, int target_h,
+                            std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    RawPreviewSlice slice;
+    if (!locate_raw_jpeg_preview_memory(data, size, slice)) return false;
+    return load_jpeg_memory_scaled(data + slice.offset, static_cast<size_t>(slice.length),
+                                   target_w, target_h, rgb_out, out_w, out_h);
+}
+
+static constexpr size_t kMaxSvgFileBytes = 32ULL * 1024 * 1024;
+
+static bool looks_like_svg_bytes(const uint8_t* data, size_t size) {
+    if (!data || size < 10) return false;
+    size_t i = 0;
+    if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) i = 3;
+    while (i < size && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n')) ++i;
+    if (i >= size || data[i] != '<') return false;
+    const size_t scan_end = std::min<size_t>(size, i + 4096);
+    for (size_t pos = i; pos + 4 <= scan_end; ++pos) {
+        if (data[pos] == '<' &&
+            (data[pos + 1] == 's' || data[pos + 1] == 'S') &&
+            (data[pos + 2] == 'v' || data[pos + 2] == 'V') &&
+            (data[pos + 3] == 'g' || data[pos + 3] == 'G')) {
+            if (pos + 4 == scan_end || data[pos + 4] == ' ' || data[pos + 4] == '\t' ||
+                data[pos + 4] == '\r' || data[pos + 4] == '\n' || data[pos + 4] == '>' ||
+                data[pos + 4] == '/') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool compute_svg_dimensions(const NSVGimage* img, float& w_out, float& h_out) {
+    if (!img) return false;
+    float w = img->width;
+    float h = img->height;
+    if ((w <= 0.0f || h <= 0.0f) && img->shapes) {
+        float max_x = 0.0f, max_y = 0.0f;
+        for (const NSVGshape* s = img->shapes; s; s = s->next) {
+            if (s->bounds[2] > max_x) max_x = s->bounds[2];
+            if (s->bounds[3] > max_y) max_y = s->bounds[3];
+        }
+        if (w <= 0.0f) w = max_x;
+        if (h <= 0.0f) h = max_y;
+    }
+    if (w <= 0.0f || h <= 0.0f || !std::isfinite(w) || !std::isfinite(h)) return false;
+    w_out = w;
+    h_out = h;
+    return true;
+}
+
+static bool probe_svg_memory(const uint8_t* data, size_t size, int& out_w, int& out_h) {
+    if (!data || size == 0 || size > kMaxSvgFileBytes) return false;
+    std::string copy(reinterpret_cast<const char*>(data), size);
+    NSVGimage* img = nsvgParse(copy.data(), "px", 96.0f);
+    if (!img) return false;
+    float fw = 0.0f, fh = 0.0f;
+    bool ok = compute_svg_dimensions(img, fw, fh);
+    nsvgDelete(img);
+    if (!ok) return false;
+    out_w = std::max(1, static_cast<int>(std::lround(fw)));
+    out_h = std::max(1, static_cast<int>(std::lround(fh)));
+    return out_w <= 1000000 && out_h <= 1000000;
+}
+
+static bool read_svg_file_bytes(const std::string& path, std::string& out) {
+    out.clear();
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return false;
+    std::streamsize sz = f.tellg();
+    if (sz <= 0 || static_cast<size_t>(sz) > kMaxSvgFileBytes) return false;
+    f.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    return bool(f.read(out.data(), sz));
+}
+
+static bool probe_svg_file(const std::string& path, int& out_w, int& out_h) {
+    std::string buf;
+    if (!read_svg_file_bytes(path, buf)) return false;
+    return probe_svg_memory(reinterpret_cast<const uint8_t*>(buf.data()), buf.size(), out_w, out_h);
+}
+
+static bool load_svg_memory(const uint8_t* data, size_t size, int target_w, int target_h,
+                            std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    if (!data || size == 0 || size > kMaxSvgFileBytes) return false;
+    std::string copy(reinterpret_cast<const char*>(data), size);
+    NSVGimage* img = nsvgParse(copy.data(), "px", 96.0f);
+    if (!img) return false;
+    float fw = 0.0f, fh = 0.0f;
+    if (!compute_svg_dimensions(img, fw, fh)) {
+        nsvgDelete(img);
+        return false;
+    }
+
+    double scale = 1.0;
+    if (target_w > 0 && target_h > 0) {
+        scale = std::min(double(target_w) / double(fw), double(target_h) / double(fh));
+    } else {
+        const double max_dim = 4096.0;
+        if (fw > max_dim || fh > max_dim) {
+            scale = std::min(max_dim / double(fw), max_dim / double(fh));
+        }
+    }
+    if (scale <= 0.0 || !std::isfinite(scale)) {
+        nsvgDelete(img);
+        return false;
+    }
+    int rw = std::max(1, static_cast<int>(std::lround(double(fw) * scale)));
+    int rh = std::max(1, static_cast<int>(std::lround(double(fh) * scale)));
+    if (uint64_t(rw) * uint64_t(rh) > 64000000ULL) {
+        const double clamp = std::sqrt(64000000.0 / (double(rw) * double(rh)));
+        scale *= clamp;
+        rw = std::max(1, static_cast<int>(std::lround(double(fw) * scale)));
+        rh = std::max(1, static_cast<int>(std::lround(double(fh) * scale)));
+    }
+
+    NSVGrasterizer* rast = nsvgCreateRasterizer();
+    if (!rast) {
+        nsvgDelete(img);
+        return false;
+    }
+    std::vector<uint8_t> rgba(size_t(rw) * size_t(rh) * 4, 0);
+    nsvgRasterize(rast, img, 0.0f, 0.0f, static_cast<float>(scale),
+                  rgba.data(), rw, rh, rw * 4);
+    nsvgDeleteRasterizer(rast);
+    nsvgDelete(img);
+
+    rgb_out.resize(size_t(rw) * size_t(rh) * 3);
+    const size_t npix = size_t(rw) * size_t(rh);
+    for (size_t i = 0; i < npix; ++i) {
+        const uint32_t r = rgba[i * 4 + 0];
+        const uint32_t g = rgba[i * 4 + 1];
+        const uint32_t b = rgba[i * 4 + 2];
+        const uint32_t a = rgba[i * 4 + 3];
+        const uint32_t inv_a = 255u - a;
+        rgb_out[i * 3 + 0] = static_cast<uint8_t>((r * a + 255u * inv_a + 127u) / 255u);
+        rgb_out[i * 3 + 1] = static_cast<uint8_t>((g * a + 255u * inv_a + 127u) / 255u);
+        rgb_out[i * 3 + 2] = static_cast<uint8_t>((b * a + 255u * inv_a + 127u) / 255u);
+    }
+    out_w = rw;
+    out_h = rh;
+    return true;
+}
+
+static bool load_svg_file(const std::string& path, int target_w, int target_h,
+                          std::vector<uint8_t>& rgb_out, int& out_w, int& out_h) {
+    std::string buf;
+    if (!read_svg_file_bytes(path, buf)) return false;
+    return load_svg_memory(reinterpret_cast<const uint8_t*>(buf.data()), buf.size(),
+                           target_w, target_h, rgb_out, out_w, out_h);
+}
+
 } // namespace
 
 ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::string& ext_hint) {
-    (void)ext_hint;
     ImageProbe result;
     if (!data || size < 8) {
         result.error = "Empty image buffer";
         return result;
     }
     result.encoded_size = size;
+    const std::string hint_ext = lower_ext_no_dot(ext_hint);
+    const bool raw_hint = is_camera_raw_ext_lower(hint_ext) || has_unique_raw_magic(data, size);
     int channels = 0;
 
-    if (size >= 8 && !png_sig_cmp(data, 0, 8)) {
+    if (raw_hint) {
+        RawPreviewSlice slice;
+        if (locate_raw_jpeg_preview_memory(data, size, slice)) {
+            probe_raw_jpeg_bytes(data + slice.offset, static_cast<size_t>(slice.length),
+                                 slice.orientation, result);
+        }
+    }
+
+    if (result.format == ImageFormat::RAW) {
+        // Already identified via embedded RAW JPEG preview
+    } else if (size >= 8 && !png_sig_cmp(data, 0, 8)) {
         result.format = ImageFormat::PNG;
         result.supports_tiles = size >= 29 && data[28] == PNG_INTERLACE_NONE;
     } else if (size >= 2 && data[0] == 0xff && data[1] == 0xd8) {
@@ -1999,6 +2241,9 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
             result.width = static_cast<int>(p0.info.display_width());
             result.height = static_cast<int>(p0.info.display_height());
         }
+    } else if (hint_ext == "svg" || looks_like_svg_bytes(data, size)) {
+        result.format = ImageFormat::SVG;
+        probe_svg_memory(data, size, result.width, result.height);
     } else {
         result.format = ImageFormat::OTHER;
         UncompressedBmpInfo binfo;
@@ -2012,7 +2257,8 @@ ImageProbe probe_image_memory(const uint8_t* data, size_t size, const std::strin
     if (result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF &&
         result.format != ImageFormat::JP2 && result.format != ImageFormat::AVIF &&
         result.format != ImageFormat::JXL && result.format != ImageFormat::HEIF &&
-        result.format != ImageFormat::DJVU) {
+        result.format != ImageFormat::DJVU && result.format != ImageFormat::RAW &&
+        result.format != ImageFormat::SVG) {
         if (size <= static_cast<size_t>(INT_MAX)) {
             stbi_info_from_memory(data, static_cast<int>(size), &result.width, &result.height, &channels);
         }
@@ -2036,7 +2282,7 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
     const auto& source = result.source;
     const uint64_t pixels = uint64_t(source.width) * source.height;
     const bool scaled = max_w > 0 && max_h > 0;
-    if ((!scaled && pixels > 64000000ULL) ||
+    if ((!scaled && pixels > 64000000ULL && source.format != ImageFormat::SVG) ||
         (!scaled && source.format == ImageFormat::TIFF && pixels > 16000000ULL) ||
         ((source.format == ImageFormat::AVIF || source.format == ImageFormat::JXL ||
           source.format == ImageFormat::HEIF) && pixels > 64000000ULL) ||
@@ -2046,11 +2292,15 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
         return result;
     }
     uint64_t estimate = pixels * 6 + size + 1024 * 1024;
-    if (source.format == ImageFormat::JPEG && scaled) {
+    if ((source.format == ImageFormat::JPEG || source.format == ImageFormat::RAW) && scaled) {
         unsigned scale = 1;
         while (scale < 8 && source.width / (scale * 2) >= unsigned(max_w) &&
                source.height / (scale * 2) >= unsigned(max_h)) scale *= 2;
         estimate = pixels / (scale * scale) * 6 + size + 1024 * 1024;
+    } else if (source.format == ImageFormat::SVG) {
+        const int rw = scaled ? max_w : std::min(source.width, 4096);
+        const int rh = scaled ? max_h : std::min(source.height, 4096);
+        estimate = uint64_t(rw) * uint64_t(rh) * 8 + size + 2 * 1024 * 1024;
     } else if ((source.format == ImageFormat::PNG || source.format == ImageFormat::TIFF ||
                 source.format == ImageFormat::WEBP || source.format == ImageFormat::JP2 ||
                 source.format == ImageFormat::OTHER) &&
@@ -2118,6 +2368,12 @@ DecodeResult decode_image_memory(const uint8_t* data, size_t size, const std::st
             }
             break;
         }
+        case ImageFormat::RAW:
+            ok = load_raw_memory(data, size, tw, th, result.rgb, result.width, result.height);
+            break;
+        case ImageFormat::SVG:
+            ok = load_svg_memory(data, size, tw, th, result.rgb, result.width, result.height);
+            break;
         default: {
             if (scaled && source.supports_tiles &&
                 load_bmp_scaled_streaming_memory(data, size, tw, th, result.rgb, result.width, result.height, cancelled)) {
@@ -2213,9 +2469,17 @@ ImageProbe probe_image(const std::string& path) {
     file.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     const size_t size = static_cast<size_t>(std::max<std::streamsize>(0, file.gcount()));
     const uint8_t* header = buf.data();
+    const std::string path_ext = lower_ext_no_dot(path);
+    const bool raw_hint = is_camera_raw_ext_lower(path_ext) || has_unique_raw_magic(header, size);
     int channels = 0;
 
-    if (size >= 24 && !png_sig_cmp(header, 0, 8)) {
+    if (raw_hint) {
+        probe_raw_file(path, result);
+    }
+
+    if (result.format == ImageFormat::RAW) {
+        // Already identified via embedded RAW JPEG preview
+    } else if (size >= 24 && !png_sig_cmp(header, 0, 8)) {
         result.format = ImageFormat::PNG;
         result.supports_tiles = size >= 29 && header[28] == PNG_INTERLACE_NONE;
         if (memcmp(header + 12, "IHDR", 4) == 0) {
@@ -2331,6 +2595,9 @@ ImageProbe probe_image(const std::string& path) {
                                          (uint32_t(header[16]) << 8) | uint32_t(header[17]));
         result.width = static_cast<int>((uint32_t(header[18]) << 24) | (uint32_t(header[19]) << 16) |
                                         (uint32_t(header[20]) << 8) | uint32_t(header[21]));
+    } else if (path_ext == "svg" || looks_like_svg_bytes(header, size)) {
+        result.format = ImageFormat::SVG;
+        probe_svg_file(path, result.width, result.height);
     } else {
         result.format = ImageFormat::OTHER;
     }
@@ -2340,7 +2607,8 @@ ImageProbe probe_image(const std::string& path) {
         result.format != ImageFormat::WEBP && result.format != ImageFormat::TIFF &&
         result.format != ImageFormat::JP2 && result.format != ImageFormat::AVIF &&
         result.format != ImageFormat::JXL && result.format != ImageFormat::HEIF &&
-        result.format != ImageFormat::DJVU) {
+        result.format != ImageFormat::DJVU && result.format != ImageFormat::RAW &&
+        result.format != ImageFormat::SVG) {
         stbi_info(path.c_str(), &result.width, &result.height, &channels);
     }
     if (result.orientation >= 5) std::swap(result.width, result.height);
@@ -2503,7 +2771,8 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
     const bool scaled = max_w > 0 && max_h > 0;
     // PNG and TIFF can stream strips/rows and JPEG/WebP support native reduction.
     // Unscaled full-size decodes still enforce bounded RAM limits (use TileManager for deep zoom).
-    if ((!scaled && pixels > 64000000) || (!scaled && source.format == ImageFormat::TIFF && pixels > 16000000) ||
+    if ((!scaled && pixels > 64000000 && source.format != ImageFormat::SVG) ||
+        (!scaled && source.format == ImageFormat::TIFF && pixels > 16000000) ||
         ((source.format == ImageFormat::AVIF || source.format == ImageFormat::JXL ||
           source.format == ImageFormat::HEIF) && pixels > 64000000) ||
         (source.format == ImageFormat::OTHER && (!scaled || !source.supports_tiles) && pixels > 32000000)) {
@@ -2512,10 +2781,14 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
         return result;
     }
     uint64_t estimate = pixels * 8 + 1024 * 1024;
-    if (source.format == ImageFormat::JPEG && scaled) {
+    if ((source.format == ImageFormat::JPEG || source.format == ImageFormat::RAW) && scaled) {
         unsigned scale = 1;
         while (scale < 8 && source.width / (scale * 2) >= unsigned(max_w) && source.height / (scale * 2) >= unsigned(max_h)) scale *= 2;
         estimate = pixels / (scale * scale) * 8 + 1024 * 1024;
+    } else if (source.format == ImageFormat::SVG) {
+        const int rw = scaled ? max_w : std::min(source.width, 4096);
+        const int rh = scaled ? max_h : std::min(source.height, 4096);
+        estimate = uint64_t(rw) * uint64_t(rh) * 8 + 2 * 1024 * 1024;
     } else if (source.format == ImageFormat::PNG && source.supports_tiles) {
         const double scale = scaled ? std::min({1.0, double(max_w) / source.width, double(max_h) / source.height}) : 1;
         estimate = uint64_t(std::max(1, int(source.width * scale))) * std::max(1, int(source.height * scale)) * 6 + uint64_t(source.width) * 40 + 1024 * 1024;
@@ -2583,6 +2856,12 @@ DecodeResult decode_image(const std::string& path, int max_w, int max_h, const s
 #endif
         case ImageFormat::DJVU:
             ok = default_djvu_image_provider().decode_page(path, 1, tw, th, result.rgb, result.width, result.height, cancelled);
+            break;
+        case ImageFormat::RAW:
+            ok = load_raw_file(path, tw, th, result.rgb, result.width, result.height);
+            break;
+        case ImageFormat::SVG:
+            ok = load_svg_file(path, tw, th, result.rgb, result.width, result.height);
             break;
         default: {
             if (scaled && source.supports_tiles &&

@@ -104,6 +104,7 @@ target_compile_definitions(lmdb PRIVATE MDB_MAXKEYSIZE=511)
 # Third-party compiled libraries (built without strict project warnings)
 add_library(picexplore_third_party STATIC
     third_party/TinyEXIF.cpp
+    third_party/nanosvg/nanosvg_impl.cpp
     third_party/vlsift/vl_sift.cpp
     third_party/jbig2/jbig2/JBig2_ArithIntDecoder.cpp
     third_party/jbig2/jbig2/JBig2_Context.cpp
@@ -167,6 +168,7 @@ add_library(picexplore_core STATIC
     src/image_codecs.cpp
     src/lok_bridge.cpp
     src/pdf_image_reader.cpp
+    src/raw_preview.cpp
     src/sift_feature.cpp
     src/utils.cpp
     src/virtual_paths.cpp

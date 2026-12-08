@@ -68,6 +68,10 @@ ColorRGB get_color_rgb(const std::string& filepath) {
         return {192, 57, 43};    // Terracotta / Rust (DjVu)
     } else if (ext == ".svg") {
         return {22, 160, 133};   // Deep Teal
+    } else if (ext == ".dng" || ext == ".cr2" || ext == ".cr3" || ext == ".nef" ||
+               ext == ".arw" || ext == ".orf" || ext == ".rw2" || ext == ".pef" ||
+               ext == ".srw" || ext == ".raf") {
+        return {183, 149, 11};   // Golden Ochre (Camera RAW)
     }
 
     return {116, 125, 140};      // Default Slate Gray
@@ -111,6 +115,7 @@ std::vector<LegendEntry> get_legend_entries() {
         {"BMP", {87, 96, 111}},
         {"PDF", {231, 76, 60}},
         {"DJVU", {192, 57, 43}},
+        {"RAW", {183, 149, 11}},
         {"SVG", {22, 160, 133}},
         {"OTHER", {116, 125, 140}}
     };
