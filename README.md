@@ -79,18 +79,18 @@ picexplore -d /path/to/photos --pdf hier.pdf --layout hierarchical-treemap --ori
 - **Triple Treemap Visual Styles**:
   - **All Thumbnails** *(Default)*: Center-cropped square thumbnail mosaic rendered across all tiles down to 1px with customizable hierarchy density thresholds (1px to 32px).
   - **Cushion Treemap**: 3D shaded cushion treemap based on the classic van Wijk & van de Wetering algorithm, accumulating multi-level parabolic height profiles down the directory tree with real-time Lambertian diffuse lighting.
-  - **File Type Colors**: Categorical color-coded cards with file extension badges (JPG, PNG, WebP, GIF, TIFF, BMP, TGA, PDF, SVG) and a live status-bar color key.
+  - **File Type Colors**: Categorical color-coded cards with file extension badges (JPG, PNG, WebP, AVIF, JXL, HEIC, GIF, TIFF, JP2, PSD, BMP, PDF, DJVU, SVG) and a live status-bar color key.
 - **Deep Zoom & LOD Tiling for Gigapixel Images**:
-  - Smooth single-image inspection mode with multi-resolution mipmap pyramid (`z0..z7`) JPEG tile streaming for PNG, JPEG, TIFF, and large embedded PDF images (`DCTDecode`, `CCITTFaxDecode`, `FlateDecode`, `JBIG2Decode`) at extreme resolutions (tested on 60,000+ pixel blueprints, 70+ MP PDF engineering foldouts, panoramas, and aerial scans).
+  - Smooth single-image inspection mode with multi-resolution mipmap pyramid (`z0..z7`) JPEG tile streaming for PNG, JPEG, TIFF, WebP, JPEG 2000 (`.jp2`), uncompressed BMP, and large embedded PDF images (`DCTDecode`, `CCITTFaxDecode`, `FlateDecode`, `JBIG2Decode`, `JPXDecode`, and reassembled stripped/tiled page mosaics) at extreme resolutions (tested on 60,000+ pixel blueprints, 29,700×16,500 JP2 maps, 70+ MP PDF engineering foldouts, panoramas, and aerial scans).
   - Viewport-clipped tile rendering with instant coarse-level fallback, smooth fixed-point bilinear interpolation for base overviews, and anti-aliased $2\times 2$ box downsampling for tiles to keep fine lines, text, and hatches razor sharp.
   - Bounded in-memory tile cache (384 MB / 512 tiles in RAM) with multi-threaded `libjpeg-turbo` tile decoding.
   - Interactive minimap navigator with draggable viewport indicator box and bounded panning.
 - **Progressive Multi-Resolution Streaming**: Generates and loads thumbnails asynchronously across canonical resolution tiers (64px &rarr; 128px &rarr; 256px &rarr; 512px &rarr; 1024px &rarr; 2048px), prioritizing visible viewport regions.
 - **Content-Based Deduplication**: Employs xxHash (XXH3 128-bit) content hashing to detect identical images across different folders or filenames without duplicate thumbnail generation. Includes a toggleable filter to hide redundant copies in flat views (GUI and PDF export) while keeping full duplicate paths accessible in the Info Panel.
-- **Container-as-Directory Browsing (PDFs, Office Docs & Archives)**:
-  - Automatically treats `.pdf`, modern Office/EPUB documents (`.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.odg`, `.epub`), optional LibreOffice-supported legacy documents (`.doc`, `.ppt`, `.xls`, `.rtf`, `.wpd`, `.pub`, `.vsd`, `.vsdx`, `.pages`, `.key`, `.numbers`, `.cdr`, `.sxw`, `.sxi`, `.sxc`, `.sxd`, `.abw`), and archives (`.zip`, `.cbz`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.7z`, `.cbt`) as virtual folders across Hierarchical Treemap, Flat Treemap, Justified Grid, SIFT similarity search, deduplication, and deep-zoom inspection.
-  - Color-coded hierarchy headers with crisp pill badges (`DIR`, `PDF`, `DOCX`/`ODT`/`DOC`/`PPT`/`XLS`/`RTF`, `ZIP`/`TAR.GZ`/`7Z`) distinguish container types at a glance, while preserving nested subfolder trees inside archives.
-  - Built-in MIT C++17 PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, vendored BSD-3-Clause `JBIG2Decode`, `ASCIIHex`/`ASCII85`/`RunLength`, PNG/TIFF predictors, `/SMask` alpha compositing, PDF 1.5+ xref/object streams, empty-password permissions-only RC4/AES-128/AES-256 decryption, and optional BSD-2-Clause `libopenjp2` for `JPXDecode`), built-in MIT random-access ZIP/ZIP64 reader over `zlib`, optional BSD-2-Clause `libarchive` with single-pass bounded extraction caching for sequential compressed archives, and an optional isolated persistent LibreOfficeKit helper (`picexplore-lok-helper`, dynamically loading system LibreOffice via MPL-2.0 headers with automatic idle shutdown and crash isolation) — keeping PicExplore strictly free of GPL/AGPL dependencies.
+- **Container-as-Directory Browsing (PDFs, DjVu, Office Docs & Archives)**:
+  - Automatically treats `.pdf`, `.djvu`/`.djv`, modern Office/EPUB/OpenOffice 1.x ZIP documents (`.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.odg`, `.epub`, `.sxw`, `.sxi`, `.sxc`, `.sxd`), optional LibreOffice-supported legacy documents (`.doc`, `.ppt`, `.xls`, `.rtf`, `.wpd`, `.pub`, `.vsd`, `.vsdx`, `.pages`, `.key`, `.numbers`, `.cdr`, `.abw`), and archives (`.zip`, `.cbz`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.7z`, `.cbt`) as virtual folders across Hierarchical Treemap, Flat Treemap, Justified Grid, SIFT similarity search, deduplication, and deep-zoom inspection.
+  - Color-coded hierarchy headers with crisp pill badges (`DIR`, `PDF`, `DJVU`, `DOCX`/`ODT`/`DOC`/`PPT`/`XLS`/`RTF`, `ZIP`/`TAR.GZ`/`7Z`) distinguish container types at a glance, while preserving nested subfolder trees inside archives.
+  - Built-in MIT C++17 PDF XObject reader (`DCTDecode`, `FlateDecode` incl. >128 MB direct streaming, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, vendored BSD-3-Clause `JBIG2Decode`, `ASCIIHex`/`ASCII85`/`RunLength`, PNG/TIFF predictors, `/SMask` alpha compositing, stripped/tiled page mosaic reassembly, PDF 1.5+ xref/object streams, >2 GiB wrapped-xref recovery, empty-password permissions-only RC4/AES-128/AES-256 decryption, and optional BSD-2-Clause `libopenjp2` for `JPXDecode`), built-in MIT C++17 DjVu decoder (`third_party/djvu/`, translated from `matyushkin/djvu-rs`: ZP, BZZ, IFF85, IW44, JB2, FGbz, bundled & indirect `DJVM`), built-in MIT random-access ZIP/ZIP64 reader over `zlib`, optional BSD-2-Clause `libarchive` with single-pass bounded extraction caching for sequential compressed archives, and an optional isolated persistent LibreOfficeKit helper (`picexplore-lok-helper`, dynamically loading system LibreOffice via MPL-2.0 headers with automatic idle shutdown and crash isolation) — keeping PicExplore strictly free of GPL/AGPL dependencies (optional `libheif` is LGPL and strictly dynamically linked only, opt-out via `-DPICEXPLORE_ENABLE_LIBHEIF=OFF`).
   - Prioritizes uncompressed images first, documents (PDFs, Office/EPUB ZIPs, then legacy LibreOffice docs) second, and generic archives (`.zip`/`.cbz`, then sequential `.tar.*`/`.7z`) last in the background. Enabled by default with independent toggles in `View` (`Include Images Inside PDFs` / `Office Docs` / `Archives`) and CLI flags (`--no-pdfs`, `--no-office`, `--no-archives`, `--no-containers`).
   - Context menu actions for embedded container images include **Extract Image As...**, **Open Source PDF / Document / Archive**, and transparent temporary extraction for **Open in External Editor**; standalone files and embedded copies deduplicate byte-for-byte via XXH3-128 hashing.
 - **High-Performance LMDB Database**: Fast embedded LMDB storage (schema v4 with dedicated named sub-databases including a PDF container index cache) caches paths, hashes, versioned metadata, aspect-ratio thumbnails, pre-cropped square thumbnails (`sq128`, `sq64`), and resolution-tagged SIFT descriptor vectors with lock-free parallel read concurrency across all CPU cores.
@@ -176,15 +176,20 @@ Options:
 
 | Format | Extension | Decoding Pipeline |
 | :--- | :--- | :--- |
-| **JPEG** | `.jpg`, `.jpeg` | `libjpeg-turbo` with DCT-domain downscaling, custom error logging, and TinyEXIF orientation |
-| **PNG** | `.png` | Native `libpng` decoder with fast color space conversions |
-| **WebP** | `.webp` | Native `libwebp` decoder with hardware-accelerated scaling |
-| **TIFF** | `.tif`, `.tiff` | `libtiff` with RGBA converter and floating-point fallback |
-| **BMP** | `.bmp` | High-performance `stb_image` decoding |
-| **TGA** | `.tga` | High-performance `stb_image` decoding |
-| **PDF (Embedded Images)** | `.pdf` | Built-in MIT PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode` via `libtiff`, vendored BSD `JBIG2Decode`, optional `JPXDecode` via `libopenjp2`) with streaming row tiling |
-| **Office / EPUB** | `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.odg`, `.epub` | Built-in MIT random-access ZIP/ZIP64 reader over `zlib` with native format decoders and tiling |
-| **Legacy Office (Optional)** | `.doc`, `.ppt`, `.xls`, `.rtf`, `.wpd`, `.pub`, `.vsd`, `.pages`, `.key`, `.cdr`, `.sxw`, ... | Optional isolated persistent `picexplore-lok-helper` (runtime `dlopen` of system LibreOfficeKit) converting to cached ODF ZIP |
+| **JPEG** | `.jpg`, `.jpeg` | `libjpeg-turbo` with DCT-domain downscaling, streaming tiling, and TinyEXIF orientation |
+| **PNG** | `.png` | Native `libpng` decoder with row-streaming downscaling and tiling |
+| **WebP** | `.webp` | Native `libwebp` + optional `libwebpdemux` (animated WebP first frame), banded tiling |
+| **TIFF** | `.tif`, `.tiff` | `libtiff` with streaming strip/tile/scanline downscaling and tiling |
+| **JPEG 2000 (Optional)** | `.jp2`, `.j2k`, `.j2c`, `.jpx` | `libopenjp2` (BSD-2-Clause) with wavelet `cp_reduce` downscaling and banded tiling |
+| **AVIF (Optional)** | `.avif` | `libavif` (BSD-2-Clause) with `irot`/`imir` transform handling |
+| **JPEG XL (Optional)** | `.jxl` | `libjxl` (BSD-3-Clause) with automatic orientation |
+| **HEIF / HEIC (Optional)** | `.heic`, `.heif`, `.hif` | Dynamically linked shared `libheif` only (LGPL; disable with `-DPICEXPLORE_ENABLE_LIBHEIF=OFF`) |
+| **BMP** | `.bmp` | Streaming uncompressed BMP decoder + `stb_image` fallback, banded tiling |
+| **GIF / PNM / PSD / HDR / TGA** | `.gif`, `.ppm`, `.pgm`, `.pnm`, `.psd`, `.hdr`, `.tga` | Fast header probing + zero-dep `stb_image` decoding |
+| **DjVu** | `.djvu`, `.djv` | Built-in pure C++17 MIT decoder (`third_party/djvu/`: IW44, JB2, BZZ, FGbz, bundled & indirect `DJVM`) |
+| **PDF (Embedded Images)** | `.pdf` | Built-in MIT PDF XObject reader (`DCTDecode`, `FlateDecode`, `LZWDecode`, `CCITTFaxDecode`, BSD `JBIG2Decode`, optional `JPXDecode`, strip/tile mosaic reassembly) with streaming row tiling |
+| **Office / EPUB / OOo 1.x** | `.docx`, `.pptx`, `.xlsx`, `.odt`, `.odp`, `.ods`, `.odg`, `.epub`, `.sxw`, `.sxi`, `.sxc`, `.sxd` | Built-in MIT random-access ZIP/ZIP64 reader over `zlib` with native format decoders and tiling |
+| **Legacy Office (Optional)** | `.doc`, `.ppt`, `.xls`, `.rtf`, `.wpd`, `.pub`, `.vsd`, `.pages`, `.key`, `.cdr`, `.abw`, ... | Optional isolated persistent `picexplore-lok-helper` (runtime `dlopen` of system LibreOfficeKit) converting to cached ODF ZIP |
 | **Archives** | `.zip`, `.cbz`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.7z`, `.cbt` | Built-in MIT ZIP reader + optional BSD `libarchive` with single-pass bounded extraction cache |
 
 ---
@@ -198,6 +203,7 @@ Options:
 - **DCT-Domain JPEG Decoding**: Uses `libjpeg-turbo`'s IDCT scaling factors (1/1, 1/2, 1/4, 1/8) to decode JPEGs directly at requested thumbnail resolutions, saving significant CPU time and memory bandwidth.
 - **Dedicated Square Thumbnail Cache**: Automatically generates and stores center-cropped square thumbnails (`hash:sq128`, `hash:sq64`) in LMDB for instant treemap mosaic rendering.
 - **$O(1)$ LRU Memory Management**: Visibility and memory eviction use constant-time hash set checks and incremental size tracking, eliminating UI thread latency spikes.
+- **Rotational HDD & Slow-I/O Optimization**: Detects rotational block devices (`/sys/block/*/queue/rotational`), serializes disk reads per physical device while keeping CPU decoding parallel across cores, sorts scan batches in elevator/inode order, hints `POSIX_FADV_SEQUENTIAL`, and uses stat-first progressive discovery so large HDD collections display immediately.
 - **Priority Queue & Scroll Stabilization**: Prioritizes thumbnail generation for items currently visible in the viewport, waiting 500ms after scrolling stops to prevent pipeline thrashing.
 
 ---
@@ -213,9 +219,10 @@ Ensure you have CMake 3.12+, a C++17 compiler, and the required development libr
 sudo apt-get update
 sudo apt-get install cmake build-essential pkg-config \
     libfltk1.3-dev libjpeg-turbo8-dev libpng-dev \
-    libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev libarchive-dev libreofficekit-dev
+    libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev \
+    libavif-dev libjxl-dev libheif-dev libarchive-dev libreofficekit-dev
 ```
-*(Note: `libopenjp2-7-dev`, `libarchive-dev`, and `libreofficekit-dev` are all optional — they enable PDF `JPXDecode`, `.tar.*`/`.7z` archives, and the isolated `picexplore-lok-helper` for legacy `.doc`/`.ppt`/`.xls`/`.rtf`/`.vsd`/`.pub` documents respectively.)*
+*(Note: `libopenjp2-7-dev`, `libavif-dev`, `libjxl-dev`, `libheif-dev`, `libarchive-dev`, and `libreofficekit-dev` are all optional — `libheif` is linked strictly as a shared library and can be opted out via `-DPICEXPLORE_ENABLE_LIBHEIF=OFF`; LibreOfficeKit can be disabled via `-DPICEXPLORE_ENABLE_LIBREOFFICE=OFF`.)*
 
 **Fedora / RHEL:**
 ```bash
