@@ -169,7 +169,9 @@ add_library(picexplore_core STATIC
     src/file_discovery.cpp
     src/image_codecs.cpp
     src/lok_bridge.cpp
+    src/pdf_filters.cpp
     src/pdf_image_reader.cpp
+    src/pdf_security.cpp
     src/raw_preview.cpp
     src/sift_feature.cpp
     src/utils.cpp
@@ -283,6 +285,8 @@ target_compile_options(picexplore_services PRIVATE -g -O2 -Wall -Wextra -Wno-unu
 # GUI presentation components (shared by main executable and GUI tests)
 add_library(picexplore_ui STATIC
     src/gui/main_window.cpp
+    src/gui/main_window_actions.cpp
+    src/gui/main_window_menus.cpp
     src/gui/thumbnail_scheduler.cpp
     src/gui/virtual_viewport.cpp
     src/gui/info_panel.cpp

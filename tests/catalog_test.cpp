@@ -163,6 +163,44 @@ int main() {
         assert(sub.get(e_new_exif).exif_timestamp == t2024);
     }
 
+    // Two-stage High-Accuracy SIFT search (> 512 items) must rank matching image #1 ahead of dissimilar items
+    {
+        ImageStore sstore;
+        auto make_checker = [](int step) {
+            std::vector<uint8_t> rgb(128 * 128 * 3);
+            for (int y = 0; y < 128; ++y) {
+                for (int x = 0; x < 128; ++x) {
+                    uint8_t v = (((x / step) + (y / step)) % 2 == 0) ? 240 : 15;
+                    const size_t p = (size_t(y) * 128 + x) * 3;
+                    rgb[p] = v; rgb[p + 1] = v; rgb[p + 2] = v;
+                }
+            }
+            return rgb;
+        };
+        auto checker_rgb = make_checker(16);
+        auto q_id = sstore.add_image("/sift/query.png", 1.0, 128, 128);
+        sstore.get(q_id).decoded = {checker_rgb, 128, 128, ThumbQuality::MEDIUM};
+
+        auto match_id = sstore.add_image("/sift/match.png", 1.0, 128, 128);
+        sstore.get(match_id).decoded = {checker_rgb, 128, 128, ThumbQuality::MEDIUM};
+
+        // Add 550 orthogonal dummy vectors (simulating a large catalog > 512) so Stage 1 pre-filter triggers
+        for (int i = 0; i < 550; ++i) {
+            auto id = sstore.add_image("/sift/other_" + std::to_string(i) + ".png", 1.0, 128, 128);
+            auto& e = sstore.get(id);
+            e.sift_global_vector.fill(0.0f);
+            e.sift_global_vector[i % 64] = -1.0f;
+            e.sift_vector_loaded = true;
+        }
+        assert(sstore.size() > 512);
+        std::atomic<size_t> done{0};
+        assert(sstore.sort_by_similarity(q_id, true, nullptr, &done, 256, nullptr));
+        assert(done.load() == sstore.size());
+        assert(sstore.order()[0] == q_id);
+        assert(sstore.order()[1] == match_id);
+        assert(sstore.get(match_id).similarity_score > 0.8);
+    }
+
     LayoutEngine engine;
     auto jres = engine.compute_justified({{0, 1.5}}, 800.0, 150.0);
     assert(jres.boxes.size() == 1);

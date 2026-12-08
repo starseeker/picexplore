@@ -539,16 +539,60 @@ bool ImageStore::sort_by_similarity(size_t query_index, bool high_accuracy, Data
     results[query_position].global_vec = query_sift.global_vector;
     results[query_position].loaded = true;
 
+    constexpr size_t TWO_STAGE_THRESHOLD = 512;
+    constexpr size_t RERANK_TOP_K = 512;
+    const bool two_stage = high_accuracy && total > TWO_STAGE_THRESHOLD;
+
+    auto load_entry_sift = [&](const ImageEntry& entry, SiftFeatureData& out_sift) -> bool {
+        std::string hash = entry.content_hash;
+        if (hash.empty() && db) {
+            db->get_valid_hash_for_path(entry.filepath, hash);
+        }
+        if (db && !hash.empty()) {
+            if (db->get_sift_features(hash, target_res, out_sift)) {
+                return true;
+            }
+            if (db->extract_sift_from_cached_thumbnail(hash, out_sift, target_res)) {
+                return true;
+            }
+        }
+        if (!entry.decoded.rgb_data.empty()) {
+            if (SiftFeatureEngine::extract_from_rgb(entry.decoded.rgb_data.data(),
+                                                    entry.decoded.width,
+                                                    entry.decoded.height,
+                                                    out_sift)) {
+                return true;
+            }
+        }
+        FileStamp current;
+        bool stamp_ok = !entry.file_stamp.valid ||
+                        (read_file_stamp(entry.filepath, current) && current == entry.file_stamp);
+        if (stamp_ok) {
+            auto decoded = decode_image(entry.filepath, target_res, target_res, stop_requested);
+            if (decoded && SiftFeatureEngine::extract_from_rgb(decoded.rgb.data(),
+                                                               decoded.width,
+                                                               decoded.height,
+                                                               out_sift)) {
+                if (db && !hash.empty()) {
+                    db->store_sift_features(hash, target_res, out_sift);
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+
     unsigned int num_threads = WorkPermit::limit();
     std::vector<std::thread> workers;
     size_t chunk_size = (total + num_threads - 1) / num_threads;
 
+    // Stage 1: Exact matching for small catalogs (<= 512) or Fast mode; coarse 64-D pre-filter for large High-Accuracy catalogs.
     for (unsigned int t = 0; t < num_threads; ++t) {
         size_t start = t * chunk_size;
         size_t end = std::min(total, start + chunk_size);
         if (start >= end) continue;
 
-        workers.emplace_back([this, start, end, &query_sift, db, progress_counter, query_index, target_res, &results, high_accuracy, stop_requested]() {
+        workers.emplace_back([&, start, end]() {
             for (size_t i = start; i < end; ++i) {
                 if (stop_requested && stop_requested->load(std::memory_order_relaxed)) {
                     break;
@@ -559,63 +603,30 @@ bool ImageStore::sort_by_similarity(size_t query_index, bool high_accuracy, Data
                     continue;
                 }
 
+                const auto& entry = at_position(i);
+                const bool need_keypoints_now = high_accuracy && !two_stage;
+
+                // Fast path: reuse already-loaded 64-D global vector without disk I/O or decoding.
+                if (!need_keypoints_now && entry.sift_vector_loaded) {
+                    results[i].score = SiftFeatureEngine::compute_fast_similarity(
+                        query_sift.global_vector, entry.sift_global_vector);
+                    results[i].global_vec = entry.sift_global_vector;
+                    results[i].loaded = true;
+                    if (progress_counter) progress_counter->fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+
                 WorkPermit work(stop_requested);
                 if (!work) break;
-                const auto& entry = at_position(i);
                 SiftFeatureData entry_sift;
-                bool has_sift = false;
-                std::string hash = entry.content_hash;
-                if (hash.empty() && db) {
-                    db->get_valid_hash_for_path(entry.filepath, hash);
-                }
-
-                if (db && !hash.empty()) {
-                    if (db->get_sift_features(hash, target_res, entry_sift)) {
-                        has_sift = true;
-                    } else if (db->extract_sift_from_cached_thumbnail(hash, entry_sift, target_res)) {
-                        has_sift = true;
-                    }
-                }
-
-                if (!has_sift && !entry.decoded.rgb_data.empty()) {
-                    if (SiftFeatureEngine::extract_from_rgb(entry.decoded.rgb_data.data(),
-                                                           entry.decoded.width,
-                                                           entry.decoded.height,
-                                                           entry_sift)) {
-                        has_sift = true;
-                    }
-                }
-
-                if (!has_sift && (!entry.sift_vector_loaded || high_accuracy)) {
-                    FileStamp current;
-                    bool stamp_ok = !entry.file_stamp.valid ||
-                                    (read_file_stamp(entry.filepath, current) && current == entry.file_stamp);
-                    if (stamp_ok) {
-                        auto decoded = decode_image(entry.filepath, target_res, target_res, stop_requested);
-                        if (decoded && SiftFeatureEngine::extract_from_rgb(decoded.rgb.data(),
-                                                                           decoded.width,
-                                                                           decoded.height,
-                                                                           entry_sift)) {
-                            has_sift = true;
-                            if (db && !hash.empty()) {
-                                db->store_sift_features(hash, target_res, entry_sift);
-                            }
-                        }
-                    }
-                }
-
-                if (has_sift && entry_sift.valid) {
+                if (load_entry_sift(entry, entry_sift) && entry_sift.valid) {
                     results[i].global_vec = entry_sift.global_vector;
                     results[i].loaded = true;
-                    if (high_accuracy) {
+                    if (need_keypoints_now) {
                         results[i].score = SiftFeatureEngine::compute_keypoint_similarity(query_sift, entry_sift);
                     } else {
                         results[i].score = SiftFeatureEngine::compute_fast_similarity(query_sift.global_vector, entry_sift.global_vector);
                     }
-                } else if (entry.sift_vector_loaded && !high_accuracy) {
-                    results[i].score = SiftFeatureEngine::compute_fast_similarity(query_sift.global_vector, entry.sift_global_vector);
-                    results[i].global_vec = entry.sift_global_vector;
-                    results[i].loaded = true;
                 } else {
                     results[i].score = 0.0;
                 }
@@ -630,9 +641,60 @@ bool ImageStore::sort_by_similarity(size_t query_index, bool high_accuracy, Data
     for (auto& w : workers) {
         if (w.joinable()) w.join();
     }
+    workers.clear();
 
     if (stop_requested && stop_requested->load(std::memory_order_relaxed)) {
         return false;
+    }
+
+    // Stage 2 (Large High-Accuracy catalogs): Re-rank only the top-K coarse candidates with full Root-SIFT keypoint matching.
+    if (two_stage) {
+        std::vector<size_t> candidates;
+        candidates.reserve(total > 0 ? total - 1 : 0);
+        for (size_t i = 0; i < total; ++i) {
+            if (order_[i] != query_index) candidates.push_back(i);
+        }
+        const size_t top_k = std::min<size_t>(candidates.size(), RERANK_TOP_K);
+        std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(top_k),
+                          candidates.end(), [&](size_t a, size_t b) {
+                              return results[a].score > results[b].score;
+                          });
+
+        // Scale non-candidate tail scores into [0, 0.15] so keypoint-verified top-K matches stay cleanly ranked above the tail.
+        for (size_t ci = top_k; ci < candidates.size(); ++ci) {
+            results[candidates[ci]].score *= 0.15;
+        }
+
+        std::atomic<size_t> next_cand{0};
+        const size_t rerank_threads = std::min<size_t>(num_threads, top_k);
+        for (size_t t = 0; t < rerank_threads; ++t) {
+            workers.emplace_back([&]() {
+                while (!stop_requested || !stop_requested->load(std::memory_order_relaxed)) {
+                    const size_t ci = next_cand.fetch_add(1, std::memory_order_relaxed);
+                    if (ci >= top_k) break;
+                    const size_t idx = candidates[ci];
+                    WorkPermit work(stop_requested);
+                    if (!work) break;
+
+                    const double coarse_score = results[idx].score;
+                    SiftFeatureData entry_sift;
+                    if (load_entry_sift(at_position(idx), entry_sift) && entry_sift.valid) {
+                        const double kp_score = SiftFeatureEngine::compute_keypoint_similarity(query_sift, entry_sift);
+                        results[idx].score = 0.85 * kp_score + 0.15 * coarse_score;
+                        results[idx].global_vec = entry_sift.global_vector;
+                        results[idx].loaded = true;
+                    } else {
+                        results[idx].score = 0.15 * coarse_score;
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        if (stop_requested && stop_requested->load(std::memory_order_relaxed)) {
+            return false;
+        }
     }
 
     // Apply computed scores to ImageStore entries
