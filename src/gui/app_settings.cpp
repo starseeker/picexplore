@@ -13,7 +13,7 @@ std::string AppSettings::get_cache_dir() {
 }
 
 std::string AppSettings::get_settings_path() {
-    return (fs::path(get_cache_dir()) / "config.json").string();
+    return (fs::path(get_cache_dir()) / "config.json").generic_string();
 }
 
 std::string AppSettings::resolve_db_path(const std::string& explicit_db, const std::string& directory) {
@@ -24,12 +24,12 @@ std::string AppSettings::resolve_db_path(const std::string& explicit_db, const s
     if (!directory.empty()) {
         std::string canon_dir = directory;
         try {
-            canon_dir = fs::canonical(directory).string();
+            canon_dir = fs::canonical(directory).generic_string();
         } catch (...) {}
 
         fs::path local_db = fs::path(canon_dir) / "images.db";
         if (fs::exists(local_db)) {
-            return local_db.string();
+            return local_db.generic_string();
         }
     }
 
@@ -37,7 +37,7 @@ std::string AppSettings::resolve_db_path(const std::string& explicit_db, const s
         return "./images.db";
     }
 
-    return (fs::path(get_cache_dir()) / "cache.db").string();
+    return (fs::path(get_cache_dir()) / "cache.db").generic_string();
 }
 
 namespace {

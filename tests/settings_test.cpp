@@ -85,11 +85,11 @@ int main() {
     }
 
     // Verify resolve_db_path honors PICEXPLORE_CACHE_DIR and XDG_CACHE_HOME
-    assert(AppSettings::resolve_db_path("", "") == (std::filesystem::path(test_cache) / "cache.db").string());
+    assert(AppSettings::resolve_db_path("", "") == (std::filesystem::path(test_cache) / "cache.db").generic_string());
     assert(AppSettings::resolve_db_path("/custom/path.db", "") == "/custom/path.db");
     platform::unset_env("PICEXPLORE_CACHE_DIR");
-    platform::set_env("XDG_CACHE_HOME", (std::filesystem::path(test_cache) / "xdg").string().c_str());
-    assert(AppSettings::resolve_db_path("", "") == (std::filesystem::path(test_cache) / "xdg" / "picexplore" / "cache.db").string());
+    platform::set_env("XDG_CACHE_HOME", (std::filesystem::path(test_cache) / "xdg").generic_string().c_str());
+    assert(AppSettings::resolve_db_path("", "") == (std::filesystem::path(test_cache) / "xdg" / "picexplore" / "cache.db").generic_string());
     platform::unset_env("XDG_CACHE_HOME");
 
     platform::set_env("PICEXPLORE_CACHE_DIR", test_cache.c_str());

@@ -335,29 +335,30 @@ int main() {
     if (fs::exists(filter_db_path)) fs::remove(filter_db_path);
     if (fs::exists(filter_db_path + "-lock")) fs::remove(filter_db_path + "-lock");
 
+    const std::string filter_root = tmp_root + "/filter_photos";
     DatabaseManager db_filter;
     assert(db_filter.open(filter_db_path));
     {
         DatabaseManager::WriteTransaction tx(db_filter);
         assert(tx);
-        assert(tx.store_file_record("/photos/dirA/img1.jpg", "hash_1", make_dummy_stamp(10)));
+        assert(tx.store_file_record(filter_root + "/dirA/img1.jpg", "hash_1", make_dummy_stamp(10)));
         assert(tx.store_image_metadata("hash_1", ImageMetadata{123456, 1700000000, 1920, 1080}));
-        assert(tx.store_file_record("/photos/dirB/img2.jpg", "hash_2", make_dummy_stamp(11)));
+        assert(tx.store_file_record(filter_root + "/dirB/img2.jpg", "hash_2", make_dummy_stamp(11)));
         assert(tx.store_image_metadata("hash_2", ImageMetadata{0, 0, 800, 600}));
         assert(tx.commit());
     }
 
-    auto dirA_images = db_filter.get_images_for_directory("/photos/dirA");
+    auto dirA_images = db_filter.get_images_for_directory(filter_root + "/dirA");
     assert(dirA_images.size() == 1);
-    assert(dirA_images[0].path == "/photos/dirA/img1.jpg");
+    assert(dirA_images[0].path == filter_root + "/dirA/img1.jpg");
     assert(dirA_images[0].orig_width == 1920);
     assert(dirA_images[0].orig_height == 1080);
     assert(dirA_images[0].file_size == 123456);
 
-    auto dirB_images = db_filter.get_images_for_directory("/photos/dirB");
-    assert(dirB_images.size() == 1 && dirB_images[0].path == "/photos/dirB/img2.jpg");
+    auto dirB_images = db_filter.get_images_for_directory(filter_root + "/dirB");
+    assert(dirB_images.size() == 1 && dirB_images[0].path == filter_root + "/dirB/img2.jpg");
 
-    auto all_images = db_filter.get_images_for_directory("/photos");
+    auto all_images = db_filter.get_images_for_directory(filter_root);
     assert(all_images.size() == 2);
 
     db_filter.close();

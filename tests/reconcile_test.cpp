@@ -127,12 +127,14 @@ int main() {
     reopened.start(); scan();
     assert(catalog.get(id).original_width == 7);
     assert(catalog.get(id).original_height == 9);
+#ifndef _WIN32
     // An unreadable subtree is an incomplete scan, not evidence that its files vanished.
     fs::permissions(root, fs::perms::none);
     reopened.request_rescan(); scan();
     assert(catalog.contains(id));
     assert(db.get_hash_for_path(file, hash));
     fs::permissions(root, fs::perms::owner_all);
+#endif
     reopened.stop();
     assert(path_is_within("/tmp/dir/file.jpg", "/tmp/dir"));
     assert(!path_is_within("/tmp/dir-other/file.jpg", "/tmp/dir"));
@@ -299,5 +301,7 @@ int main() {
         assert(probed == 512 && deferred == 18);
     }
 
-    fs::remove_all(base);
+    db.close();
+    std::error_code rm_ec;
+    fs::remove_all(base, rm_ec);
 }
