@@ -22,7 +22,7 @@ jobs:
             cmake build-essential pkg-config xvfb \
             libfltk1.3-dev libjpeg-turbo8-dev libpng-dev \
             libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev \
-            libavif-dev liblcms2-dev libarchive-dev
+            libavif-dev libjxl-dev liblcms2-dev libarchive-dev
 
       - name: Configure & Build
         run: |
@@ -48,7 +48,7 @@ jobs:
             cmake build-essential pkg-config \
             libfltk1.3-dev libjpeg-turbo8-dev libpng-dev \
             libwebp-dev libtiff-dev zlib1g-dev libopenjp2-7-dev \
-            liblcms2-dev libarchive-dev
+            libavif-dev libjxl-dev liblcms2-dev libarchive-dev
 
       - name: Configure & Build (ASan + UBSan)
         run: |
