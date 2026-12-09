@@ -409,7 +409,8 @@ bool read_file_stamp(const std::string& path, FileStamp& stamp) {
 std::string normalize_path(const std::string& path) {
     std::error_code error;
     auto absolute = std::filesystem::absolute(path, error);
-    return error ? std::filesystem::path(path).lexically_normal().string() : absolute.lexically_normal().string();
+    return error ? std::filesystem::path(path).lexically_normal().generic_string()
+                 : absolute.lexically_normal().generic_string();
 }
 
 bool path_is_within(const std::string& path, const std::string& directory) {

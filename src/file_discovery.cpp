@@ -55,7 +55,7 @@ void collect_directory_images(const std::string& dir, bool recursive,
         fs::recursive_directory_iterator it(dir, fs::directory_options::none, ec), end;
         while (it != end && !ec) {
             const auto& entry = *it;
-            std::string p = entry.path().lexically_normal().string();
+            std::string p = entry.path().lexically_normal().generic_string();
             std::error_code type_ec;
             if (entry.is_directory(type_ec)) {
                 if (is_cache_or_db_path(p) ||
@@ -74,7 +74,7 @@ void collect_directory_images(const std::string& dir, bool recursive,
         fs::directory_iterator it(dir, fs::directory_options::none, ec), end;
         while (it != end && !ec) {
             const auto& entry = *it;
-            std::string p = entry.path().lexically_normal().string();
+            std::string p = entry.path().lexically_normal().generic_string();
             std::error_code type_ec;
             if (entry.is_regular_file(type_ec) && accepts(p)) {
                 std::string norm = normalize_path(p);
@@ -102,7 +102,7 @@ void expand_glob_pattern(const std::string& pattern, std::vector<std::string>& m
         std::error_code ec;
         fs::recursive_directory_iterator it(base_dir, fs::directory_options::none, ec), end;
         while (it != end && !ec) {
-            std::string full = it->path().lexically_normal().string();
+            std::string full = it->path().lexically_normal().generic_string();
             if (is_cache_or_db_path(full)) {
                 std::error_code tec;
                 if (it->is_directory(tec)) it.disable_recursion_pending();
@@ -152,7 +152,7 @@ std::string common_parent_directory(const std::vector<std::string>& files) {
         }
         common = prefix;
     }
-    return common.empty() ? normalize_path(".") : common.lexically_normal().string();
+    return common.empty() ? normalize_path(".") : common.lexically_normal().generic_string();
 }
 } // namespace
 

@@ -276,10 +276,10 @@ MainWindow::MainWindow(int w, int h, const char* title, const std::string& direc
         if (idx != (size_t)-1) {
             namespace fs = std::filesystem;
             if (!directory_filter_.empty()) {
-                std::string prefix = fs::path(directory_filter_).lexically_normal().string();
+                std::string prefix = fs::path(directory_filter_).lexically_normal().generic_string();
                 if (!prefix.empty() && prefix.back() != '/' && prefix.back() != '\\') prefix += '/';
-                std::string norm = fs::path(path).lexically_normal().string();
-                if (norm.find(prefix) != 0 && norm != fs::path(directory_filter_).lexically_normal().string()) {
+                std::string norm = fs::path(path).lexically_normal().generic_string();
+                if (norm.find(prefix) != 0 && norm != fs::path(directory_filter_).lexically_normal().generic_string()) {
                     reset_directory_filter();
                 }
             }

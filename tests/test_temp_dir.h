@@ -13,5 +13,5 @@ inline std::string make_test_temp_dir(const std::string& prefix) {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir, ec);
-    return dir.string();
+    return dir.lexically_normal().generic_string();
 }

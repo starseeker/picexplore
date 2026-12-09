@@ -1011,7 +1011,7 @@ int run_headless_pdf(const std::string& pdf_path, const InputSelection& selectio
                 const auto vp = parse_virtual_image_path(img.path);
                 if (!container_allowed(vp)) continue;
                 const std::string& scope_path = vp.is_virtual ? vp.container_path : img.path;
-                if (fs::path(scope_path).parent_path().lexically_normal().string() == norm_root) {
+                if (fs::path(scope_path).parent_path().lexically_normal().generic_string() == norm_root) {
                     images.push_back(std::move(img));
                 }
             }

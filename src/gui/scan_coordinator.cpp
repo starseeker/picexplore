@@ -49,7 +49,7 @@ void ScanCoordinator::rename(DatabaseManager& db, const std::string& from, const
         bool target_in_scope = path_is_within(target, directory_);
         if (!recursive_ && !has_explicit_files_) {
             const std::string& scope_path = target_vp.is_virtual ? target_vp.container_path : target;
-            target_in_scope = (fs::path(scope_path).parent_path().lexically_normal().string() == directory_);
+            target_in_scope = (fs::path(scope_path).parent_path().lexically_normal().generic_string() == directory_);
         }
         if (!target_in_scope || !is_image_file(target) ||
             !read_file_stamp(target, stamp) || stamp.device != item.second.stamp.device ||
@@ -837,7 +837,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                 if (vp.is_virtual && !container_enabled(vp.kind)) continue;
                 if (!recursive_) {
                     const std::string& scope_path = vp.is_virtual ? vp.container_path : image.path;
-                    if (fs::path(scope_path).parent_path().lexically_normal().string() != directory_) {
+                    if (fs::path(scope_path).parent_path().lexically_normal().generic_string() != directory_) {
                         continue;
                     }
                 }

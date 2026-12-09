@@ -227,7 +227,7 @@ bool expand_glob(const std::string& pattern, std::vector<std::string>& matches_o
     if (read_directory(parent.string(), entries) != DirReadStatus::OK) return false;
     for (const auto& e : entries) {
         if (wildcard_match(leaf, e.name)) {
-            matches_out.push_back((parent / e.name).lexically_normal().string());
+            matches_out.push_back((parent / e.name).lexically_normal().generic_string());
         }
     }
     std::sort(matches_out.begin(), matches_out.end());
