@@ -35,7 +35,7 @@ enum class DirReadStatus {
     OK,
     PERMISSION_DENIED,
     NOT_FOUND,
-    ERROR
+    IO_ERROR
 };
 
 struct DeviceStorageInfo {
@@ -57,6 +57,14 @@ bool spawn_detached(const std::vector<std::string>& args, std::string* error_out
 bool open_with_system_default(const std::string& path, std::string* error_out = nullptr);
 bool set_env(const char* name, const char* value);
 void unset_env(const char* name);
+
+inline int seek_file64(std::FILE* fp, int64_t offset, int origin) {
+#if defined(_WIN32)
+    return _fseeki64(fp, offset, origin);
+#else
+    return ::fseeko(fp, static_cast<off_t>(offset), origin);
+#endif
+}
 
 // Storage characteristics & rotational-HDD I/O helpers (cached per device_id).
 bool is_device_rotational(uint64_t device_id);

@@ -1474,7 +1474,7 @@ bool load_bmp_scaled_streaming_file(const std::string& path, int target_w, int t
     const int dh = std::max(1, static_cast<int>(std::llround(info.height * sc)));
     if (static_cast<uint64_t>(dw) * dh > 16000000ULL) { fclose(fp); return false; }
 
-    if (fseeko(fp, static_cast<off_t>(info.data_offset), SEEK_SET) != 0) { fclose(fp); return false; }
+    if (platform::seek_file64(fp, static_cast<int64_t>(info.data_offset), SEEK_SET) != 0) { fclose(fp); return false; }
     std::vector<uint32_t> acc(static_cast<size_t>(dw) * dh * 4, 0);
     std::vector<uint8_t> row(info.row_stride);
     const int step = info.bpp / 8;

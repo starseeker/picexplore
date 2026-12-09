@@ -702,7 +702,7 @@ bool stream_bmp_to_pyramid(const std::string& path,
         if ((y & 31) == 0 && !keep_going()) { fclose(fp); return false; }
         const int file_row = top_down ? y : (abs_h - 1 - y);
         const off_t row_off = static_cast<off_t>(data_off) + static_cast<off_t>(file_row) * static_cast<off_t>(row_stride);
-        if (fseeko(fp, row_off, SEEK_SET) != 0 || fread(raw_row.data(), 1, row_stride, fp) != row_stride) {
+        if (platform::seek_file64(fp, static_cast<int64_t>(row_off), SEEK_SET) != 0 || fread(raw_row.data(), 1, row_stride, fp) != row_stride) {
             fclose(fp);
             return false;
         }

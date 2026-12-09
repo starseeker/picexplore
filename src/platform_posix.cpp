@@ -57,7 +57,7 @@ DirReadStatus read_directory(const std::string& dir_path, std::vector<DirEntry>&
     if (!dir) {
         if (errno == EACCES || errno == EPERM) return DirReadStatus::PERMISSION_DENIED;
         if (errno == ENOENT || errno == ENOTDIR) return DirReadStatus::NOT_FOUND;
-        return DirReadStatus::ERROR;
+        return DirReadStatus::IO_ERROR;
     }
 
     errno = 0;
@@ -84,7 +84,7 @@ DirReadStatus read_directory(const std::string& dir_path, std::vector<DirEntry>&
     if (read_err != 0) {
         return (read_err == EACCES || read_err == EPERM)
             ? DirReadStatus::PERMISSION_DENIED
-            : DirReadStatus::ERROR;
+            : DirReadStatus::IO_ERROR;
     }
     return DirReadStatus::OK;
 }

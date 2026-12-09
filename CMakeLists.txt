@@ -187,6 +187,7 @@ target_include_directories(xxhash PUBLIC ${XXHASH_DIR})
 add_library(lmdb STATIC ${LMDB_DIR}/mdb.c ${LMDB_DIR}/midl.c)
 target_include_directories(lmdb PUBLIC ${LMDB_DIR})
 target_compile_definitions(lmdb PRIVATE MDB_MAXKEYSIZE=511)
+target_compile_options(lmdb PRIVATE ${PICEXPLORE_THIRD_PARTY_FLAGS})
 
 # Third-party compiled libraries (built without strict project warnings)
 add_library(picexplore_third_party STATIC

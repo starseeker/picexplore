@@ -187,7 +187,7 @@ DirReadStatus read_directory(const std::string& dir_path, std::vector<DirEntry>&
         const DWORD err = GetLastError();
         if (err == ERROR_ACCESS_DENIED) return DirReadStatus::PERMISSION_DENIED;
         if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return DirReadStatus::NOT_FOUND;
-        return DirReadStatus::ERROR;
+        return DirReadStatus::IO_ERROR;
     }
 
     do {
