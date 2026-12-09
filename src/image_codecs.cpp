@@ -1912,12 +1912,14 @@ static IsoBmffKind detect_isobmff_image_kind(const uint8_t* data, size_t size) {
     return saw_heif ? IsoBmffKind::HEIF : IsoBmffKind::NONE;
 }
 
+#ifdef PICEXPLORE_HAVE_JXL
 static bool detect_jxl_signature(const uint8_t* data, size_t size) {
     if (!data) return false;
     if (size >= 2 && data[0] == 0xFF && data[1] == 0x0A) return true;
     static constexpr uint8_t JXL_BOX[12] = {0x00,0x00,0x00,0x0C,0x4A,0x58,0x4C,0x20,0x0D,0x0A,0x87,0x0A};
     return size >= 12 && std::memcmp(data, JXL_BOX, 12) == 0;
 }
+#endif
 
 #ifdef PICEXPLORE_HAVE_AVIF
 static void apply_avif_transforms(const avifImage* image, std::vector<uint8_t>& rgb, int& w, int& h) {
