@@ -59,6 +59,11 @@
 #include <zlib.h>
 #include "../utils.h"
 
+// X11's <X11/X.h> defines `#define None 0L`, which collides with CompressionType::None.
+#ifdef None
+#undef None
+#endif
+
 namespace pdfimg {
 
 // Image compression types

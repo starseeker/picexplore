@@ -7,6 +7,9 @@
 #include <FL/Fl_Hold_Browser.H>
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Button.H>
+#ifdef None
+#undef None
+#endif
 #include <string>
 #include <functional>
 #include <vector>
