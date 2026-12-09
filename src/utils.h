@@ -95,7 +95,7 @@ std::vector<uint8_t> encode_jpeg(const unsigned char* rgb_data, int width, int h
 bool decode_jpeg_memory(const uint8_t* jpeg_data, size_t jpeg_size, std::vector<uint8_t>& rgb_data,
                         int& width, int& height, bool fast = false);
 enum class ContainerKind {
-    None,
+    NotContainer,
     Pdf,        // .pdf
     Djvu,       // .djvu, .djv
     MultiTiff,  // multi-page .tif / .tiff
@@ -120,7 +120,7 @@ std::string container_badge_label(const std::string& filepath);
 //   Office/Archive: <normalized_container_path>/<relative/member/path.jpg>
 struct VirtualImagePath {
     bool is_virtual = false;
-    ContainerKind kind = ContainerKind::None;
+    ContainerKind kind = ContainerKind::NotContainer;
     std::string container_path;
     std::string member_path; // Relative path inside archive/office container
     int page = 0;            // PDF 1-based page number

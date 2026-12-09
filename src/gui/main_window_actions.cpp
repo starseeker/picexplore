@@ -432,7 +432,7 @@ void MainWindow::show_context_menu(int screen_x, int screen_y, const std::string
                 items.push_back({zoom_label, 0, 0, [this, target_drill_dir]() {
                     apply_directory_filter(target_drill_dir);
                 }});
-                if (target_ck != ContainerKind::None && hit_image.empty()) {
+                if (target_ck != ContainerKind::NotContainer && hit_image.empty()) {
                     const char* open_lbl = (target_ck == ContainerKind::Pdf) ? "Open Source PDF"
                         : (target_ck == ContainerKind::Djvu) ? "Open Source DjVu"
                         : ((target_ck == ContainerKind::OfficeZip || target_ck == ContainerKind::LegacyDoc)

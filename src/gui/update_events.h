@@ -346,6 +346,18 @@ struct UpdateEvent {
         e.rename.new_filepath = new_path;
         return e;
     }
+
+    static UpdateEvent make_filesystem_changed(const std::string& path = "") {
+        return make_message(Type::FILESYSTEM_CHANGED, path);
+    }
+
+    static UpdateEvent make_filesystem_renamed(const std::string& old_path, const std::string& new_path) {
+        UpdateEvent e{};
+        e.type = Type::FILESYSTEM_RENAMED;
+        e.rename.old_filepath = old_path;
+        e.rename.new_filepath = new_path;
+        return e;
+    }
 };
 
 // Each producer keeps its session even after the UI opens another directory.

@@ -803,7 +803,7 @@ void InfoPanel::rebuild_breadcrumb() {
         int by = panel_y + ROW_GAP + static_cast<int>(i) * (ROW_H + ROW_GAP);
         int bw = std::max(panel_w - MARGIN * 2 - indent, 20);
 
-        const ContainerKind ck = is_dir ? classify_container_file(abs_path) : ContainerKind::None;
+        const ContainerKind ck = is_dir ? classify_container_file(abs_path) : ContainerKind::NotContainer;
         std::string display_name;
         Fl_Color crumb_color = fl_rgb_color(100, 180, 255);
         if (!is_dir) {

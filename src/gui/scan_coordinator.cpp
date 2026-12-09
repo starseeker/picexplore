@@ -602,7 +602,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
     //  3. Generic archives LAST (.zip/.cbz first, then sequential .tar.*/.7z, smallest first)
     struct DeferredContainer {
         std::string path;
-        ContainerKind kind = ContainerKind::None;
+        ContainerKind kind = ContainerKind::NotContainer;
         bool is_explicit = false;
         uint64_t size = 0;
     };
@@ -654,7 +654,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                     if (!process_image_or_multitiff(path, true)) break;
                 } else {
                     const ContainerKind ck = classify_container_file(path);
-                    if (ck != ContainerKind::None) enqueue_container(path, ck, true);
+                    if (ck != ContainerKind::NotContainer) enqueue_container(path, ck, true);
                 }
             }
             if (++found % 1000 == 0) update_queue_.enqueue(UpdateEvent::make_scan_progress(static_cast<int>(found)));
@@ -740,7 +740,7 @@ bool ScanCoordinator::reconcile(DatabaseManager& db) {
                         }
                     } else {
                         const ContainerKind ck = classify_container_file(child);
-                        if (ck != ContainerKind::None) enqueue_container(child, ck, false);
+                        if (ck != ContainerKind::NotContainer) enqueue_container(child, ck, false);
                     }
                 }
 

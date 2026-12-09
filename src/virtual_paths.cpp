@@ -86,7 +86,7 @@ ContainerKind classify_container_file(const std::string& filepath) {
     while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.remove_suffix(1);
     size_t slash = p.find_last_of("/\\");
     std::string_view name = (slash == std::string_view::npos) ? p : p.substr(slash + 1);
-    if (name.size() < 4) return ContainerKind::None;
+    if (name.size() < 4) return ContainerKind::NotContainer;
 
     if (ends_with_ci(name, ".pdf")) return ContainerKind::Pdf;
     if (ends_with_ci(name, ".djvu") || ends_with_ci(name, ".djv")) return ContainerKind::Djvu;
@@ -132,7 +132,7 @@ ContainerKind classify_container_file(const std::string& filepath) {
     }
 #endif
 
-    return ContainerKind::None;
+    return ContainerKind::NotContainer;
 }
 
 bool is_pdf_file(const std::string& filepath) {
@@ -159,7 +159,7 @@ bool is_archive_file(const std::string& filepath) {
 }
 
 bool is_container_file(const std::string& filepath) {
-    return classify_container_file(filepath) != ContainerKind::None;
+    return classify_container_file(filepath) != ContainerKind::NotContainer;
 }
 
 bool is_sequential_archive_file(const std::string& filepath) {

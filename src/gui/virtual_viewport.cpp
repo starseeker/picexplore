@@ -576,7 +576,7 @@ void VirtualViewport::draw_treemap() {
             }
 
             ContainerKind ckind = classify_container_file(cbox.dir_path);
-            if (ckind == ContainerKind::None) ckind = classify_container_file(cbox.dir_name);
+            if (ckind == ContainerKind::NotContainer) ckind = classify_container_file(cbox.dir_name);
 
             Fl_Color bg_tone;
             Fl_Color border_tone;
